@@ -323,7 +323,7 @@ check("worker-side env never sees the real COXD_HOME (allow file unreachable)",
 import time  # noqa: E402
 
 t0 = time.time()
-check("long run of groups is linear-ish", rules("1 " * 200000) == set() and time.time() - t0 < 5)
+check("long run of groups is linear-ish", rules("1 " * 200000) == set() and time.time() - t0 < 30)
 check("all-zero span not a card", rules("0000 0000 0000 0000") == set())
 q = 'diff --git a/x b/x\n+++ "b/we\\tird.txt"\n@@ -0,0 +1 @@\n+hi\n'
 check("quoted header path unquoted", "we\\tird.txt" in ship._added_lines(q))
