@@ -9,7 +9,7 @@ services:
     container_name: coxd
     restart: unless-stopped
     # No host port publish: the board is reachable ONLY through Traefik
-    # (coxd.home.manikantar.com). Publishing 8791 on the NAS bypassed Traefik entirely.
+    # (the COXD_HOSTNAME name). Publishing 8791 on the NAS bypassed Traefik entirely.
     # Ops from the NAS shell: `docker exec coxd curl -s localhost:8791/api/tasks`.
     environment:
       # gh + git use this. A PAT (repo scope) or a fine-grained token for the target repos.
@@ -66,13 +66,13 @@ services:
       # every app's .env lives under /volume1/docker. The board's Deploy button calls the separate deployer container below; it works once the
       # deployer is running and COXD_DEPLOYER_TOKEN matches its DEPLOYER_TOKEN.
     networks:
-      - traefik-public               # so Traefik (10.140.1.3) can reach the board
+      - traefik-public               # so Traefik can reach the board
       - deployer-internal            # coxd -> http://deployer:8792
     labels:
       # LAN-only board behind Traefik. v1 = NO auth (home network); wildcard cert
-      # covers *.home.manikantar.com, AdGuard resolves it internally to Traefik.
+      # covers the lab's wildcard domain, AdGuard resolves it internally to Traefik.
       - 'traefik.enable=true'
-      - 'traefik.http.routers.coxd.rule=Host(`coxd.home.manikantar.com`)'
+      - 'traefik.http.routers.coxd.rule=Host(`${COXD_HOSTNAME:?set COXD_HOSTNAME in deploy/.env}`)'
       - 'traefik.http.routers.coxd.entrypoints=websecure'
       - 'traefik.http.routers.coxd.tls=true'
       - 'traefik.http.services.coxd.loadbalancer.server.port=8791'
@@ -80,7 +80,7 @@ services:
       - 'homepage.group=Applications'
       - 'homepage.name=coxd'
       - 'homepage.icon=mdi-ship-wheel'
-      - 'homepage.href=https://coxd.home.manikantar.com'
+      - 'homepage.href=${COXD_BOARD_URL:-}'
       - 'homepage.description=Autonomous coding orchestrator (coxswain)'
 
   # The ONLY service with docker.sock. Reachable only from coxd over the internal
