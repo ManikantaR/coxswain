@@ -488,7 +488,7 @@ def test_model_constants_and_prices() -> None:
     ]
     for name, lbs in label_cases:
         model = agy_handoff.suggest_model(lbs)
-        tid = f"t_no_argon_{name}"
+        tid = f"t_model_{name}"
         t = _task(tid, issue=200)
         evs = {tid: [_plan_ev([f"{tid}.py"])]}
         label_map = None if lbs is None else {tid: lbs}
