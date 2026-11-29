@@ -82,5 +82,5 @@ def test_ensure_labels_skips_create_when_all_exist(monkeypatch):
 
 def test_skill_md_documents_agy_queue_ordering_rules():
     text = (ROOT / "plugins" / "coxd" / "skills" / "coxd" / "SKILL.md").read_text()
-    for phrase in ("size:S", "size:M", "Hydrogen", "Argon", "Depends on #N"):
+    for phrase in ("size:S", "size:M", "Hydrogen", "Neon", "Depends on #N"):
         assert phrase in text
