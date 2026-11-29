@@ -1056,9 +1056,13 @@ HUMAN_RESUME = "human-resume"  # queued by /resume; supervisor reads the note fr
 
 
 def _allowed_hosts() -> set[str]:
-    """Hostnames the board answers to. COXD_ALLOWED_HOSTS (comma-separated) adds to the
-    defaults — e.g. the Traefik name. Ports are ignored."""
-    hosts = {"localhost", "127.0.0.1", "coxd.home.manikantar.com"}
+    """Hostnames the board answers to: localhost, the host in COXD_BOARD_URL (the
+    board's own public name, e.g. via Traefik), plus COXD_ALLOWED_HOSTS
+    (comma-separated). Ports are ignored. No deployment hostname is hard-coded."""
+    hosts = {"localhost", "127.0.0.1"}
+    board_url = os.environ.get("COXD_BOARD_URL", "").strip()
+    if board_url:
+        hosts.add(_hostname(board_url))
     extra = os.environ.get("COXD_ALLOWED_HOSTS", "")
     hosts.update(h.strip().lower() for h in extra.split(",") if h.strip())
     return hosts

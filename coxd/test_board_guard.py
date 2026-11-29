@@ -13,6 +13,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 os.environ["COXD_HOME"] = tempfile.mkdtemp(prefix="coxd-guard-")
 os.environ.pop("COXD_OWNER_USER", None)
 os.environ.pop("COXD_PROXY_SECRET", None)
+os.environ["COXD_BOARD_URL"] = "https://coxd.example.test"  # the board's own name
 
 import board  # noqa: E402
 from starlette.testclient import TestClient  # noqa: E402
@@ -30,7 +31,7 @@ def check(name: str, resp, want: int) -> None:
 
 # reads from our own hosts work
 check("GET via localhost", c.get("/api/repos"), 200)
-TRAEFIK = "coxd.home.manikantar.com"
+TRAEFIK = "coxd.example.test"  # matches COXD_BOARD_URL set at the top
 check("GET via traefik name", c.get("/api/repos", headers={"host": TRAEFIK}), 200)
 # DNS rebinding: attacker's hostname resolves to the NAS
 check("GET with foreign Host", c.get("/api/repos", headers={"host": "evil.example"}), 403)
