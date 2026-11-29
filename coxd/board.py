@@ -940,6 +940,11 @@ async def api_repos(_: Request) -> JSONResponse:
     return JSONResponse({"repos": repos.list_repos()})
 
 
+async def api_ci(_: Request) -> JSONResponse:
+    import ci_view
+    return JSONResponse(await asyncio.to_thread(ci_view.get_ci))
+
+
 async def api_issues(req: Request) -> JSONResponse:
     import repos
     out = repos.list_issues(req.query_params.get("repo", ""))
@@ -1173,6 +1178,7 @@ app = Starlette(middleware=[Middleware(_GuardMiddleware)], routes=[
     Route("/api/tasks", api_tasks),
     Route("/api/task/{tid}/events", api_events),
     Route("/api/repos", api_repos),
+    Route("/api/ci", api_ci),
     Route("/api/issues", api_issues),
     Route("/api/dispatch", api_dispatch, methods=["POST"]),
     Route("/api/task/{tid}/plan", api_task_plan),
@@ -1243,11 +1249,12 @@ textarea{resize:vertical}.drow{display:flex;gap:8px}.drow input{flex:1}#dgo.go{b
 #foff{background:#b3261e;color:#fff;font-weight:600;text-align:center;padding:6px;letter-spacing:.05em}#foff[hidden]{display:none}
 #fspend{background:#b8860b;color:#fff;font-weight:600;text-align:center;padding:6px}#fspend[hidden]{display:none}
 #nextup{max-width:820px;margin:12px auto 0;padding:0 16px}#nextup[hidden]{display:none}.nup{background:var(--panel);border:2px solid #138d90;border-radius:12px;padding:12px 14px;display:grid;gap:8px}.nuprow{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.nuprow code{font-family:ui-monospace,monospace;font-size:13px;padding:4px 8px;background:#0006;border-radius:6px;user-select:all}.nuprow button{margin-top:0}
+#board[hidden],#ciwrap[hidden]{display:none}#cib.on{border-color:var(--acc);color:var(--fg)}.cisum{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}.cilist{margin-top:6px;display:grid;gap:4px;font-size:12.5px}.cihdr{font-size:11px;text-transform:uppercase;color:var(--dim);margin-top:10px}.cidot{display:inline-block;width:8px;height:8px;border-radius:50%;flex:0 0 auto}.cidot.idle{background:var(--ok)}.cidot.busy{background:var(--acc)}.cidot.off{background:var(--bad)}.cilnk{color:#6cb6ff;text-decoration:none}.cilnk:hover{text-decoration:underline}
 .offline{text-align:center;padding:40px 16px}.offline h2{margin:0 0 8px}</style></head><body>
 <div id=fspend hidden></div>
 <div id=foff hidden>⏸ FACTORY OFF — nothing new will start; running tasks finish</div>
 <header><h1>▟ coxd</h1><span class=pill id=hostchip hidden></span><span class=pill id=pn>needs you <b>0</b></span><span class=pill id=pa>running <b>0</b><span id=pcap></span></span><span class=pill id=pi hidden></span><span class=pill id=pd hidden></span><span class=pill id=pm hidden></span><button class=pill id=lf title="Filter by lane">lane: all</button>
-<button id=ab class=pill hidden>archived <b>0</b></button>
+<button id=ab class=pill hidden>archived <b>0</b></button><button id=cib class=pill>CI</button>
 <span class=spacer></span><button id=fb title="Factory ON = picks up queued work. OFF = starts nothing new; running tasks finish.">Factory …</button><button id=rb title="Restart the coxd process in place — refuses while anything is active">↻ Restart cox</button><button id=nb>+ Dispatch</button><span id=conn class=pill>connecting…</span></header>
 <section id=dp hidden><div class=dform>
 <select id=drepo><option value="">— pick a repo —</option></select>
@@ -1264,6 +1271,7 @@ textarea{resize:vertical}.drow{display:flex;gap:8px}.drow input{flex:1}#dgo.go{b
 <div id=suglist></div>
 </div></section>
 <section id=nextup hidden></section>
+<section id=ciwrap hidden><div class=dform id=cibody><div class=empty>Loading CI…</div></div></section>
 <main id=board><div class=empty>Loading…</div></main>
 <script>
 const open=new Set(),esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));let STAGES=['implement','gate','review','merge'],sig=null,spSig=null,scSig=null;
@@ -1425,6 +1433,44 @@ document.getElementById('fb').onclick=async()=>{const turnOff=!FACTORY_PAUSED;if
 try{const r=await(await fetch('/api/factory',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({paused:turnOff})})).json();if(r.error){alert(r.error)}else{renderFactory(r)}}catch(e){alert(e)}};
 document.getElementById('rb').onclick=async()=>{if(!confirm('Restart coxd now? Refuses if anything is active.'))return;
 try{const r=await(await fetch('/api/restart',{method:'POST'})).json();if(r.error){alert(r.error)}else{alert('Restarting — the board will go blank for a few seconds.')}}catch(e){}};
+// --- read-only CI status tab (issue #169) ---
+function ciGhUrl(u){return typeof u==='string'&&u.startsWith('https://github.com/')?u:null}
+function ciLink(u,label){const s=ciGhUrl(u);return s?'<a class=cilnk href="'+esc(s)+'" target=_blank rel=noopener>'+esc(label)+'</a>':esc(label)}
+function ciPrLink(slug,n){if(n==null)return '';const ok=typeof slug==='string'&&/^[\\w.-]+\\/[\\w.-]+$/.test(slug);return ok?ciLink('https://github.com/'+slug+'/pull/'+encodeURIComponent(String(n)),'#'+String(n)):esc('#'+String(n))}
+function renderCi(d){const el=document.getElementById('cibody');if(!d||typeof d!=='object'){el.innerHTML='<div class=empty>Could not load CI status.</div>';return}
+if(d.loading&&!(d.repos&&d.repos.length)){el.innerHTML='<div class=empty>Loading CI status…</div>';return}
+const rs=Array.isArray(d.repos)?d.repos:[];
+const upd=d.generated_at?'updated '+fmtTime(d.generated_at):'';
+let h='<div class=row><b>CI status</b><span class=spacer></span><span class=meta>'+esc(upd)+'</span></div>';
+if(!rs.length){el.innerHTML=h+'<div class=empty>No GitHub repos found.</div>';return}
+for(const repo of rs){const sum=repo.summary||{};const slugOk=typeof repo.slug==='string'&&/^[\\w.-]+\\/[\\w.-]+$/.test(repo.slug);
+const hdr=slugOk?ciLink('https://github.com/'+repo.slug+'/actions',repo.slug):esc(repo.slug);
+h+='<div class=card><div class=row><b>'+hdr+'</b>'+(!repo.runners_visible?'<span class=pill>runners not visible</span>':repo.hosted?'<span class=pill>GitHub-hosted</span>':'')+'</div>';
+h+='<div class=cisum>';
+if(repo.runners_visible&&!repo.hosted){h+='<span class=pill>idle <b>'+esc(String(Number(sum.idle)||0))+'</b></span><span class=pill>busy <b>'+esc(String(Number(sum.busy)||0))+'</b></span><span class=pill>offline <b>'+esc(String(Number(sum.offline)||0))+'</b></span>'}
+h+='<span class=pill>running <b>'+esc(String(Number(sum.jobs_running)||0))+'</b></span><span class=pill>waiting <b>'+esc(String(Number(sum.jobs_waiting)||0))+'</b></span></div>';
+if(repo.runs_error){h+='<div class=meta style="color:var(--bad);margin-top:6px">'+esc(repo.runs_error)+'</div>'}
+if(!repo.runners_visible){h+='<div class=meta style="margin-top:8px">runners not visible</div>'}
+else if(repo.hosted){h+='<div class=meta style="margin-top:8px">GitHub-hosted</div>'}
+else{const rlist=Array.isArray(repo.runners)?repo.runners:[];h+='<div class=cihdr>Runners</div><div class=cilist>';
+for(const r of rlist){const st=r.status==='offline'?'offline':(r.busy?'busy':'idle');const dc=r.status==='offline'?'off':(r.busy?'busy':'idle');
+h+='<div class=row><span class="cidot '+dc+'"></span><span>'+esc(r.name)+'</span><span class=meta>'+esc(st)+'</span>';
+if(r.job){h+='<span>'+ciLink(r.url,r.job)+'</span>';if(r.run_name&&r.run_name!==r.job)h+='<span class=meta>('+esc(r.run_name)+')</span>';if(r.pr!=null)h+=ciPrLink(repo.slug,r.pr);if(r.minutes!=null)h+='<span class=meta>'+esc(String(r.minutes))+'m</span>'}
+h+='</div>'}h+='</div>'}
+const running=Array.isArray(repo.running)?repo.running:[];
+if((!repo.runners_visible||repo.hosted)&&running.length){h+='<div class=cihdr>Running</div><div class=cilist>';
+for(const rn of running){h+='<div class=row><span>'+ciLink(rn.url,rn.name)+'</span>'+(rn.branch?'<span class=meta>'+esc(rn.branch)+'</span>':'')+((rn.prs||[]).map(p=>ciPrLink(repo.slug,p)).join(' '))+(rn.elapsed_s!=null?'<span class=meta>'+esc(dur(rn.elapsed_s))+'</span>':'')+(ciGhUrl(rn.url)?ciLink(rn.url,'logs'):'')+'</div>'}
+h+='</div>'}
+const queue=Array.isArray(repo.queue)?repo.queue:[];
+h+='<div class=cihdr>Queue</div>';
+if(!queue.length){h+='<div class=meta>no waiting runs</div>'}
+else{h+='<div class=cilist>';for(const q of queue){h+='<div class=row><span>'+esc(q.name)+'</span>'+(q.branch?'<span class=meta>'+esc(q.branch)+'</span>':'')+((q.prs||[]).map(p=>ciPrLink(repo.slug,p)).join(' '))+'<span class=meta>waited '+esc(dur(q.waited_s))+'</span>'+(ciGhUrl(q.url)?ciLink(q.url,'logs'):'')+'</div>'}h+='</div>'}
+h+='</div>'}
+el.innerHTML=h}
+let ciOpen=false,ciTimer=null;
+async function loadCi(){try{const r=await fetch('/api/ci');if(!r.ok)throw 0;const d=await r.json();if(ciOpen)renderCi(d)}catch(e){if(ciOpen)document.getElementById('cibody').innerHTML='<div class=empty>Could not load CI status.</div>'}}
+function setCiOpen(on){ciOpen=!!on;const w=document.getElementById('ciwrap'),b=document.getElementById('board'),btn=document.getElementById('cib');w.hidden=!ciOpen;b.hidden=ciOpen;btn.classList.toggle('on',ciOpen);if(ciTimer){clearInterval(ciTimer);ciTimer=null}if(ciOpen){loadCi();ciTimer=setInterval(loadCi,15000)}}
+document.getElementById('cib').onclick=()=>setCiOpen(!ciOpen);
 startWatch();
 </script></body></html>"""
 
