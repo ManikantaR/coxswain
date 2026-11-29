@@ -198,13 +198,13 @@ def test_batched_unblocks() -> None:
         msg = calls[0]["message"]
         expected = (
             "#41 merged -> ready: "
-            "agy-next task-test-a --model gemini-4-argon-high, "
-            "agy-next task-test-b --model gemini-4-argon-high"
+            "agy-next task-test-a --model gemini-4-neon-high, "
+            "agy-next task-test-b --model gemini-4-neon-high"
         )
         check("batched unblock message matches", expected in msg)
         check(
             "copy_text is first ready cmd",
-            calls[0]["copy_text"] == "agy-next task-test-a --model gemini-4-argon-high",
+            calls[0]["copy_text"] == "agy-next task-test-a --model gemini-4-neon-high",
         )
 
 
@@ -405,7 +405,7 @@ def test_ntfy_copy_action_and_telegram() -> None:
         ):
             sent = agy_handoff.notify_queue(now=100.0)
 
-        expected_cmd = "agy-next task-test-c --model gemini-4-argon-high"
+        expected_cmd = "agy-next task-test-c --model gemini-4-neon-high"
         check("ntfy and telegram sent", sent == ["ntfy", "telegram"] and len(reqs) == 2)
         ntfy_req = reqs[0][0]
         check(

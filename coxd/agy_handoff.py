@@ -74,7 +74,8 @@ def plan_files(task: dict | str) -> set[str]:
 
 
 MODEL_SMALL = "gemini-4-hydrogen-high"
-MODEL_DEFAULT = "gemini-4-argon-high"
+MODEL_DEFAULT = "gemini-4-neon-high"
+MODEL_FALLBACK = "gemini-4-neon-xhigh"
 _ISSUE_LABEL = {"size:S": MODEL_SMALL}
 _STARTED_STATES = {
     "queued", "planning", "provisioning", "working", "fixing", "gating",
@@ -106,7 +107,7 @@ def _round_events(evs: list[dict]) -> list[dict]:
 
 
 def suggest_model(labels: set[str] | list[str] | tuple[str, ...] | None = None) -> str:
-    """Suggest an agy model from issue labels (size:S -> Hydrogen, else Argon)."""
+    """Suggest an agy model from issue labels (size:S -> Hydrogen, else Neon)."""
     if labels:
         for label, model in _ISSUE_LABEL.items():
             if label in labels:
