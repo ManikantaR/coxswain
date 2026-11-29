@@ -77,7 +77,7 @@ When queuing issues for the `coxd-agy` (`agy-handoff`) lane, follow these lead-o
 - **Order `size:S` before `size:M`.** Queue small tasks ahead of medium tasks.
 - **Never queue complex work for agy.** There is no `size:L` label; complex work stays on the Claude lane.
 - **Never queue repos outside the agy allow-list.**
-- **Model sizing:** Hydrogen takes `size:S`; Argon takes `size:M`.
+- **Model sizing:** Hydrogen takes `size:S`; Neon takes `size:M`.
 - **Keep 2-3 agy plans queued at a time.**
 - **Prefer non-overlapping areas across queued issues.**
 - **Dependencies:** Add the `coxd-agy` label to an issue containing `Depends on #N` only after #N has merged.

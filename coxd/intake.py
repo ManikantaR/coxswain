@@ -40,7 +40,7 @@ LABELS = {
     PII_BLOCK: ("coxd blocked: possible sensitive data", "b60205"),
     NEEDS_HUMAN: ("coxd task needs a human look", "d93f0b"),
     "size:S": ("agy queue: small task (Hydrogen)", "c5def5"),
-    "size:M": ("agy queue: medium task (Argon)", "bfd4f2"),
+    "size:M": ("agy queue: medium task (Neon)", "bfd4f2"),
 }
 MAX_PER_REPO = 3
 _TRUSTED_PERMS = {"write", "maintain", "admin"}
