@@ -75,7 +75,6 @@ def plan_files(task: dict | str) -> set[str]:
 
 MODEL_SMALL = "gemini-4-hydrogen-high"
 MODEL_DEFAULT = "gemini-4-neon-high"
-MODEL_FALLBACK = "gemini-4-neon-xhigh"
 _ISSUE_LABEL = {"size:S": MODEL_SMALL}
 _STARTED_STATES = {
     "queued", "planning", "provisioning", "working", "fixing", "gating",

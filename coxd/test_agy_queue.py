@@ -462,7 +462,6 @@ def test_queue_inputs_open_prs_and_label_ttl() -> None:
 
 def test_model_constants_and_prices() -> None:
     check("MODEL_DEFAULT is neon-high", agy_handoff.MODEL_DEFAULT == "gemini-4-neon-high")
-    check("MODEL_FALLBACK is neon-xhigh", agy_handoff.MODEL_FALLBACK == "gemini-4-neon-xhigh")
 
     check("suggest_model(None) -> neon", agy_handoff.suggest_model(None) == "gemini-4-neon-high")
     check("suggest_model(empty) -> neon", agy_handoff.suggest_model(set()) == "gemini-4-neon-high")
