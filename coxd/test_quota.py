@@ -109,7 +109,7 @@ async def run_for(seconds: float) -> None:
 asyncio.run(run_for(1.5))
 check("q1 parked", store.get_task("q1")["state"] == "waiting_quota")
 check("q2 NOT started while blocked", ("run", "q2") not in calls)
-asyncio.run(run_for(10))
+asyncio.run(run_for(4))
 check("q1 resumed its session after reset", ("resume", "q1", True) in calls)
 check("q2 ran after the block lifted", ("run", "q2") in calls)
 
