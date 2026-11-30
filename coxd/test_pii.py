@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -320,7 +321,6 @@ check("worker-side env never sees the real COXD_HOME (allow file unreachable)",
 
 
 # --- review round: long group runs don't hang; pinned sha; quoted/UTF-8 paths
-import time  # noqa: E402
 
 def _best_of_3(n: int) -> tuple[float, set[str]]:
     best, res = float("inf"), set()
