@@ -102,3 +102,13 @@ def test_whole_script_parses():
             with open(f, "w", encoding="utf-8") as fh:
                 fh.write(js)
             subprocess.run([NODE, "--check", f], check=True, capture_output=True, timeout=30)
+
+
+if __name__ == "__main__":
+    # coxd tests are also run as plain scripts: `python coxd/test_board_live_update.py`
+    for _name, _fn_ in sorted(globals().items()):
+        if _name.startswith("test_") and callable(_fn_):
+            if NODE is None and _name != "test_static_structure":
+                continue
+            _fn_()
+            print("ok", _name)
