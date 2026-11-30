@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import time
 from pathlib import Path
@@ -162,6 +163,85 @@ def backfill_best_streaks(c: sqlite3.Connection) -> int:
     except BaseException:
         c.rollback()
         raise
+
+
+def has_meta(key: str) -> bool:
+    """Return True if a migration/marker key exists in the `meta` table."""
+    with _conn() as c:
+        c.execute("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY)")
+        return bool(c.execute("SELECT 1 FROM meta WHERE key=?", (key,)).fetchone())
+
+
+def set_meta(key: str) -> None:
+    """Record a migration/marker key in the `meta` table (idempotent)."""
+    with _conn() as c:
+        c.execute("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY)")
+        c.execute("INSERT OR IGNORE INTO meta(key) VALUES(?)", (key,))
+
+
+_ISSUE_URL_RE = re.compile(
+    r"^GitHub issue: https://github\.com/([\w.-]+/[\w.-]+)/issues/(\d+)\s*$",
+    re.MULTILINE,
+)
+
+
+def size_of_labels(labels) -> str | None:
+    """Return 'small', 'medium', or None from issue labels.
+
+    Recognizes `size:S`/`size:small` -> 'small' and `size:M`/`size:medium` -> 'medium'.
+    Ignores all other labels; returns None when both or neither are present.
+    """
+    names: set[str] = set()
+    for lb in labels or ():
+        if isinstance(lb, dict):
+            n = lb.get("name")
+            if isinstance(n, str):
+                names.add(n)
+        elif isinstance(lb, str):
+            names.add(lb)
+    has_small = bool(names & {"size:S", "size:small"})
+    has_medium = bool(names & {"size:M", "size:medium"})
+    if has_small and has_medium:
+        return None
+    if has_small:
+        return "small"
+    if has_medium:
+        return "medium"
+    return None
+
+
+def backfill_task_sizes(fetch_labels, size_of=None) -> int:
+    """Backfill NULL `tasks.size` via `fetch_labels(slug, number)`.
+
+    Only updates rows where `size IS NULL` and does not touch `updated`. Returns count filled.
+    """
+    resolve = size_of or size_of_labels
+    with _conn() as c:
+        rows = c.execute(
+            "SELECT id, brief FROM tasks WHERE size IS NULL AND brief IS NOT NULL"
+        ).fetchall()
+    filled = 0
+    for r in rows:
+        m = _ISSUE_URL_RE.search(r["brief"] or "")
+        if not m:
+            continue
+        slug, num = m.group(1), int(m.group(2))
+        try:
+            labels = fetch_labels(slug, num)
+            if labels is None:
+                continue
+            sz = resolve(labels)
+            if sz is None:
+                continue
+            with _conn() as c:
+                cur = c.execute(
+                    "UPDATE tasks SET size=? WHERE id=? AND size IS NULL",
+                    (sz, r["id"]),
+                )
+                filled += cur.rowcount
+        except Exception:  # noqa: BLE001 - one failing lookup must not abort backfill
+            continue
+    return filled
 
 
 def create_task(task_id: str, repo: str, brief: str, worktree: str,

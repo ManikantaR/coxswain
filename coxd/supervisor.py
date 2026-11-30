@@ -305,6 +305,13 @@ async def serve(host: str | None = None, port: int = 8791, concurrency: int = 2,
     config = uvicorn.Config(board.app, host=host, port=port, log_level="warning")
     server = uvicorn.Server(config)
     print(f"coxd → http://{host}:{port}/  (concurrency {concurrency}, effort {effort})")
+    try:
+        if not store.has_meta("size_backfill_v1"):
+            await asyncio.to_thread(intake.backfill_sizes)
+            if intake.last_backfill_clean():
+                store.set_meta("size_backfill_v1")
+    except Exception as e:  # noqa: BLE001 - never block or fail startup
+        print(f"size backfill failed: {type(e).__name__}")
     await asyncio.gather(server.serve(),
                          _runner(concurrency, worker_model, review_model, effort),
                          _cleanup_loop(concurrency),
