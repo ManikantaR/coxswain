@@ -453,7 +453,7 @@ def test_next_cli_usage_errors(tmp_path):
         for bad_args in (
             ["--next", "task-test-1"],
             ["--next", "--prune"],
-            ["--next", "--model", "gemini-4-argon-high"],
+            ["--next", "--model", "gemini-4-neon-high"],
             ["task-test-1", "--next"],
             ["--prune", "--next"],
         ):

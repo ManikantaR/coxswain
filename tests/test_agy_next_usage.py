@@ -38,7 +38,7 @@ def test_usage_posted_once_on_publish(tmp_path):
     assert body["input_tokens"] == 3 and body["output_tokens"] == 4
     assert body["thinking_tokens"] == 0 and body["cache_read_tokens"] == 0
     assert isinstance(body["duration_seconds"], (int, float)) and body["duration_seconds"] >= 0
-    assert body["model"] == "gemini-4-argon-high"
+    assert body["model"] == "gemini-4-neon-high"
 
 
 def test_usage_reads_full_result_and_custom_model(tmp_path):
