@@ -83,25 +83,11 @@ def clean(text: str) -> str:
 
 
 def size_of(labels) -> str | None:
-    """Return 'small', 'medium', or None from issue labels (`size:small` / `size:medium`).
+    """Return 'small', 'medium', or None from issue labels.
+
+    Recognizes `size:S`/`size:small` -> 'small' and `size:M`/`size:medium` -> 'medium'.
     Ignores all other labels; returns None when both or neither are present."""
-    names: set[str] = set()
-    for lb in labels or ():
-        if isinstance(lb, dict):
-            n = lb.get("name")
-            if isinstance(n, str):
-                names.add(n)
-        elif isinstance(lb, str):
-            names.add(lb)
-    has_small = "size:small" in names
-    has_medium = "size:medium" in names
-    if has_small and has_medium:
-        return None
-    if has_small:
-        return "small"
-    if has_medium:
-        return "medium"
-    return None
+    return store.size_of_labels(labels)
 
 
 def _relabel(slug: str, number: int, add: str | None = None,
@@ -255,15 +241,12 @@ def _process_repo(name: str, path: str, label: str = READY) -> int:
                 continue
             brief = f"{title}\n\n{body}\n\nGitHub issue: {url}".strip()
             size = size_of(it.get("labels"))
+            kw: dict = {}
             if label == AGY:
-                if size is not None:
-                    dispatch.dispatch(path, brief, lane=LANE_AGY, size=size)
-                else:
-                    dispatch.dispatch(path, brief, lane=LANE_AGY)
-            elif size is not None:
-                dispatch.dispatch(path, brief, size=size)
-            else:
-                dispatch.dispatch(path, brief)
+                kw["lane"] = LANE_AGY
+            if size is not None:
+                kw["size"] = size
+            dispatch.dispatch(path, brief, **kw)
             taken += 1
             _relabel(slug, n, add=WORKING, remove=label)
             if WAITING in {lb.get("name") for lb in it.get("labels") or []}:
@@ -354,6 +337,65 @@ def clear_working(repo_name: str, slug: str, brief: str) -> None:
     if n is not None:
         _ensure_labels(slug)
         _relabel(slug, n, remove=[WORKING, NEEDS_HUMAN])
+
+
+_last_backfill_clean = True
+
+
+def last_backfill_clean() -> bool:
+    """Whether the most recent `backfill_sizes()` finished without network/lookup errors."""
+    return _last_backfill_clean
+
+
+def backfill_sizes() -> int:
+    """Backfill NULL `tasks.size` from GitHub issue labels via `gh api`."""
+    global _last_backfill_clean
+    cache: dict[tuple[str, int], list | None] = {}
+    had_error = False
+
+    def fetch_labels(slug: str, number: int) -> list | None:
+        nonlocal had_error
+        key = (slug, number)
+        if key in cache:
+            return cache[key]
+        try:
+            r = subprocess.run(
+                ["gh", "api", f"repos/{slug}/issues/{number}"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        except Exception as e:  # noqa: BLE001
+            had_error = True
+            print(f"intake: size backfill failed for {slug}#{number}: {type(e).__name__}")
+            cache[key] = None
+            return None
+        if r.returncode != 0:
+            err = r.stderr or ""
+            if "404" in err or "not found" in err.lower():
+                cache[key] = None
+                return None
+            had_error = True
+            print(f"intake: size backfill failed for {slug}#{number} (rc={r.returncode})")
+            cache[key] = None
+            return None
+        try:
+            data = json.loads(r.stdout or "{}")
+        except Exception as e:  # noqa: BLE001
+            had_error = True
+            print(f"intake: size backfill parse error for {slug}#{number}: {type(e).__name__}")
+            cache[key] = None
+            return None
+        labels = data.get("labels") if isinstance(data, dict) else None
+        if not isinstance(labels, list):
+            labels = []
+        cache[key] = labels
+        return labels
+
+    try:
+        return store.backfill_task_sizes(fetch_labels, size_of=size_of)
+    finally:
+        _last_backfill_clean = not had_error
 
 
 async def run() -> None:

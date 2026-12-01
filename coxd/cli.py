@@ -61,6 +61,8 @@ def main(argv: list[str] | None = None) -> int:
     m.add_argument("--model", default=None,
                    help="model for --deep (default: COX_MODEL_REVIEW or claude-opus-5-5)")
 
+    sub.add_parser("backfill-size", help="backfill missing task sizes from GitHub issue labels")
+
     a = p.parse_args(argv)
 
     if a.cmd == "dispatch":
@@ -96,6 +98,11 @@ def main(argv: list[str] | None = None) -> int:
         else:
             n = session_miner.run_lightweight(since=a.since)
         print(f"wrote {n} pending rule suggestion(s)")
+        return 0
+    if a.cmd == "backfill-size":
+        import intake
+        n = intake.backfill_sizes()
+        print(f"backfilled {n} task size(s)")
         return 0
     return 1
 

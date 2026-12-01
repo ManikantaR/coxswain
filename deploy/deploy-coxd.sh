@@ -36,5 +36,5 @@ fi
 echo "[coxd-deploy] mode: ${MODE}"
 ssh "${NAS_HOST}" "cd ${REMOTE_DIR}/deploy && docker compose ${COMPOSE_FILES} --env-file .env up -d --build"
 
-echo "[coxd-deploy] done → board https://coxd.home.manikantar.com/"
+echo "[coxd-deploy] done → board ${COXD_BOARD_URL:-(set COXD_BOARD_URL in deploy/.env)}"
 echo "[coxd-deploy] first time? run the auth + clone steps in deploy/README.md (claude login is yours)."

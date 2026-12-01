@@ -260,11 +260,13 @@ try:
           and len(ac["groups"]) == 4
           and ac.get("hint") == {"state": "collecting", "n": 0, "need": 5})
     agy_groups = [g for g in ac["groups"] if g["lane"] == "agy"]
-    check("zero agy tasks -> agy groups have 0 tasks and None metrics",
+    check("zero agy tasks -> agy groups have 0 tasks, 0 finished, and None metrics",
           len(agy_groups) == 2
-          and all(g["tasks"] == 0 and g["first_pass_pct"] is None
+          and all(g["tasks"] == 0 and g["finished"] == 0 and g["first_pass_pct"] is None
                   and g["median_claude_usd"] is None and g["spark"] == []
                   for g in agy_groups))
+    check("all agy_compare groups carry finished",
+          all("finished" in g and isinstance(g["finished"], int) for g in ac["groups"]))
 finally:
     if prev_home is None:
         os.environ.pop("COXD_HOME", None)
@@ -272,10 +274,12 @@ finally:
         os.environ["COXD_HOME"] = prev_home
     board._reset_agy_queue_cache()
 
-check("board HTML contains agycmp panel and renderAgyCompare",
+check("board HTML contains agycmp panel, renderAgyCompare, and collecting (",
       "agycmp" in board._HTML
       and "agycmp" in html_text
       and "renderAgyCompare" in board._HTML
+      and "collecting (" in board._HTML
+      and "collecting (" in html_text
       and "agy lane (plan+review)" in board._HTML)
 
 print("FAILED" if fails else "all passed")
