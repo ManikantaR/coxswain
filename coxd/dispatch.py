@@ -17,8 +17,9 @@ import worktree
 
 
 def _slug(brief: str, limit: int = 28) -> str:
-    """Task-id slug of the brief, cut at a word boundary (never mid-word, so a
-    truncated fragment can't accidentally equal a PII denylist entry)."""
+    """Task-id slug of the brief, cut at a word boundary so a truncated fragment can't
+    accidentally equal a PII denylist entry. Only a single over-long first word is
+    hard-cut (the PII gate scans the resulting branch name and blocks on a hit)."""
     full = re.sub(r"[^a-z0-9]+", "-", brief.lower()).strip("-")
     if len(full) <= limit:
         return full or "task"

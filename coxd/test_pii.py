@@ -323,7 +323,7 @@ check("worker-side env never sees the real COXD_HOME (allow file unreachable)",
 import time  # noqa: E402
 
 t0 = time.time()
-check("long run of groups is linear-ish", rules("1 " * 50000) == set() and time.time() - t0 < 5)
+check("long run of groups is linear-ish", rules("1 " * 200000) == set() and time.time() - t0 < 5)
 check("all-zero span not a card", rules("0000 0000 0000 0000") == set())
 q = 'diff --git a/x b/x\n+++ "b/we\\tird.txt"\n@@ -0,0 +1 @@\n+hi\n'
 check("quoted header path unquoted", "we\\tird.txt" in ship._added_lines(q))
@@ -378,28 +378,25 @@ out, _ = ship.ship("t4")
 check("hit survives redaction → pii-block", out == "pii-block" and not pushed()
       and "pii-body-redacted" not in evs("t4"))
 
-# --- task id in coxd's own footer trips the denylist → id dropped from the footer, PR opens
+# --- a denylisted term in the task id is in the pushed branch name (coxd/<id>): blocks
 Path(os.environ["COXD_HOME"], "pii-denylist.txt").write_text("# c\nzork\n")
 store.create_task("t-zork-1", "repo", "brief", "/wt", repo_path="/repo/x")
 state["diff"] = ""
 calls.clear()
-out, url = ship.ship("t-zork-1")
-create = [c for c in calls if c[:3] == ["gh", "pr", "create"]]
-body = create[-1][create[-1].index("--body") + 1] if create else ""
+out, _ = ship.ship("t-zork-1")
 ev = evs("t-zork-1")
-check("footer id hit: PR opens", out == "pr" and bool(create))
-check("footer id dropped, rest of footer kept",
-      "zork" not in body.lower() and "Dispatched via coxd" in body and "cost $" in body)
-check("footer id hit: pii-body-redacted, no pii-block, no term logged",
-      "pii-body-redacted" in ev and "pii-block" not in ev and "zork" not in ev.lower())
+check("term in task id (footer + branch) → pii-block, nothing pushed",
+      out == "pii-block" and not pushed() and "pii-body-redacted" not in ev)
+check("no term logged", "zork" not in ev.lower())
 
-# the same term in the summary (not the footer) still blocks
+# the same term in the summary (not the id) still blocks
 store.create_task("t-zork-2", "repo", "brief", "/wt", repo_path="/repo/x")
 with store._conn() as c:
     c.execute("UPDATE tasks SET summary=? WHERE id=?", ("done for zork", "t-zork-2"))
 calls.clear()
 out, _ = ship.ship("t-zork-2")
 check("term in summary still pii-block", out == "pii-block" and not pushed())
+Path(os.environ["COXD_HOME"], "pii-denylist.txt").write_text("# c\nzorblax\n")
 
 # --- slug cut at a word boundary
 import dispatch  # noqa: E402
