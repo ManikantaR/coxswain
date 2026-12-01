@@ -230,6 +230,7 @@ def _summarize_group(
             "lane": lane,
             "size": size,
             "tasks": 0,
+            "finished": 0,
             "first_pass_pct": None,
             "median_fix_rounds": None,
             "crit_major_per_task": None,
@@ -240,6 +241,7 @@ def _summarize_group(
 
     ordered = sorted(items, key=lambda x: (x[0], x[1]))
     recs = [r for _, _, r in ordered]
+    finished = sum(1 for r in recs if r["outcome"] in ("merged", "closed"))
 
     gated = [r["gate_first_pass"] for r in recs if r["gate_first_pass"] is not None]
     first_pass_pct = (
@@ -258,6 +260,7 @@ def _summarize_group(
         "lane": lane,
         "size": size,
         "tasks": n,
+        "finished": finished,
         "first_pass_pct": first_pass_pct,
         "median_fix_rounds": median_fix_rounds,
         "crit_major_per_task": crit_major_per_task,

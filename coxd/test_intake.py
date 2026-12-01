@@ -52,8 +52,9 @@ def fake_gh(args):
     if a[0] == "label":
         return 0, ""
     if a[0] == "issue" and a[1] == "list":
+        lbl = a[a.index("--label") + 1] if "--label" in a else "coxd-ready"
         return 0, json.dumps([i for i in issues.values()
-                              if "coxd-ready" in [lb["name"] for lb in i["labels"]]
+                              if lbl in [lb["name"] for lb in i["labels"]]
                               and i["state"] == "OPEN"])
     if a[0] == "issue" and a[1] == "view":
         i = issues[int(a[2])]
@@ -70,8 +71,11 @@ def fake_gh(args):
         return 0, ""
     if a[0] == "api" and a[1].endswith("/timeline"):
         n = int(a[1].split("/")[4])
-        evs = [{"event": "labeled", "label": {"name": "coxd-ready"},
-                "created_at": "2026-03-01T00:00:00Z", "actor": actors[n]}]
+        lbls = [lb["name"] for lb in issues[n]["labels"]
+                if lb["name"] in ("coxd-ready", "coxd-agy")] or ["coxd-ready"]
+        evs = [{"event": "labeled", "label": {"name": lb},
+                "created_at": "2026-03-01T00:00:00Z", "actor": actors[n]}
+               for lb in lbls]
         if n in renames:
             evs.append({"event": "renamed", "created_at": "2026-03-02T00:00:00Z",
                         "actor": {"login": renames[n], "type": "User"}})
@@ -242,14 +246,20 @@ add(21, labels=("coxd-working",))
 intake.clear_working("widgets", SLUG, f"x\n\nGitHub issue: {URL}21")
 check("working cleared on land", names(21) == [])
 
-# --- size:small / size:medium label handling (issue #106) --------------------
+# --- size:S / size:M and size:small / size:medium label handling ------------
+check("size_of S", intake.size_of([{"name": "size:S"}]) == "small")
+check("size_of M", intake.size_of([{"name": "size:M"}]) == "medium")
+check("size_of S+M -> None",
+      intake.size_of([{"name": "size:S"}, {"name": "size:M"}]) is None)
 check("size_of small", intake.size_of([{"name": "size:small"}]) == "small")
 check("size_of medium", intake.size_of([{"name": "size:medium"}]) == "medium")
 check("size_of both -> None",
       intake.size_of([{"name": "size:small"}, {"name": "size:medium"}]) is None)
+check("size_of S+medium -> None",
+      intake.size_of([{"name": "size:S"}, {"name": "size:medium"}]) is None)
 check("size_of none -> None", intake.size_of([]) is None and intake.size_of(None) is None)
 check("size_of unrelated -> None",
-      intake.size_of([{"name": "bug"}, {"name": "size:S"}, {"name": "size:large"}]) is None)
+      intake.size_of([{"name": "bug"}, {"name": "size:L"}, {"name": "size:large"}]) is None)
 
 dispatch_calls: list[tuple[tuple, dict]] = []
 
@@ -282,6 +292,90 @@ check("size:small passed to dispatch and stored",
       dispatch_calls[-1][1] == {"size": "small"}
       and store.get_task(f"widgets-sz-{len(dispatch_calls)}")["size"] == "small")
 issues[51]["state"] = "CLOSED"
+
+# Poll Claude lane (coxd-ready) and agy lane (coxd-agy) with size:S, size:M, and unlabelled
+tid_by_url: dict[str, str] = {}
+
+
+def track_dispatch(*args, **kwargs):
+    tid = spy_dispatch(*args, **kwargs)
+    tid_by_url[args[1].splitlines()[-1]] = tid
+    return tid
+
+
+dispatch.dispatch = track_dispatch
+
+for offset, lane_label in ((60, "coxd-ready"), (70, "coxd-agy")):
+    add(offset + 1, labels=(lane_label, "size:S"), created="2026-04-01T00:00:00Z")
+    add(offset + 2, labels=(lane_label, "size:M"), created="2026-04-02T00:00:00Z")
+    add(offset + 3, labels=(lane_label,), created="2026-04-03T00:00:00Z")
+
+check("poll takes all 6 across claude and agy lanes", intake.poll_once() == 6)
+for offset, lane_name in ((60, "claude"), (70, "agy")):
+    t_s = store.get_task(tid_by_url[f"GitHub issue: {URL}{offset + 1}"])
+    t_m = store.get_task(tid_by_url[f"GitHub issue: {URL}{offset + 2}"])
+    t_u = store.get_task(tid_by_url[f"GitHub issue: {URL}{offset + 3}"])
+    check(f"{lane_name} lane size:S stored", t_s["size"] == "small")
+    check(f"{lane_name} lane size:M stored", t_m["size"] == "medium")
+    check(f"{lane_name} lane unlabelled stored as None", t_u["size"] is None)
+    for num in (offset + 1, offset + 2, offset + 3):
+        issues[num]["state"] = "CLOSED"
+
+# --- intake.backfill_sizes() with subprocess mocked ------------------------
+import subprocess as _subproc  # noqa: E402
+
+prev_home_bf = os.environ.get("COXD_HOME")
+os.environ["COXD_HOME"] = tempfile.mkdtemp(prefix="coxd-intake-bf-")
+try:
+    store.create_task("bf-1", "widgets", f"A\n\nGitHub issue: {URL}301", "/tmp/x")
+    # same issue -> cached within a single backfill run
+    store.create_task("bf-2", "widgets", f"B\n\nGitHub issue: {URL}301", "/tmp/x")
+    store.create_task("bf-3", "widgets", f"C\n\nGitHub issue: {URL}302", "/tmp/x")
+    sub_calls: list[list[str]] = []
+
+    class _FakeProc:
+        def __init__(self, rc: int, out: str = "", err: str = "") -> None:
+            self.returncode = rc
+            self.stdout = out
+            self.stderr = err
+
+    def fake_run_ok(cmd, **_kw):
+        sub_calls.append(cmd)
+        if cmd[-1].endswith("/301"):
+            return _FakeProc(0, json.dumps({"labels": [{"name": "size:S"}]}))
+        return _FakeProc(1, "", "gh: Not Found (HTTP 404)")
+
+    orig_run = _subproc.run
+    _subproc.run = fake_run_ok
+    try:
+        n_filled = intake.backfill_sizes()
+    finally:
+        _subproc.run = orig_run
+
+    check("backfill_sizes fills 2 cached tasks and skips 404 cleanly",
+          n_filled == 2
+          and len(sub_calls) == 2
+          and store.get_task("bf-1")["size"] == "small"
+          and store.get_task("bf-2")["size"] == "small"
+          and store.get_task("bf-3")["size"] is None
+          and intake.last_backfill_clean() is True)
+
+    def fake_run_net_err(cmd, **_kw):
+        return _FakeProc(1, "", "connection timed out")
+
+    _subproc.run = fake_run_net_err
+    try:
+        n_err = intake.backfill_sizes()
+    finally:
+        _subproc.run = orig_run
+
+    check("backfill_sizes marks non-404 failure unclean without raising",
+          n_err == 0 and intake.last_backfill_clean() is False)
+finally:
+    if prev_home_bf is None:
+        os.environ.pop("COXD_HOME", None)
+    else:
+        os.environ["COXD_HOME"] = prev_home_bf
 
 print("FAILED" if fails else "all passed")
 sys.exit(1 if fails else 0)

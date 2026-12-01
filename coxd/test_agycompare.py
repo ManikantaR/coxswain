@@ -432,6 +432,7 @@ def test_zero_agy_tasks() -> None:
     assert empty["unsized"] == 0
     for g in empty["groups"]:
         assert g["tasks"] == 0
+        assert g["finished"] == 0
         assert g["first_pass_pct"] is None
         assert g["median_fix_rounds"] is None
         assert g["crit_major_per_task"] is None
@@ -457,9 +458,27 @@ def test_zero_agy_tasks() -> None:
     for sz in ("small", "medium"):
         ag = _group(claude_only, "agy", sz)
         assert ag["tasks"] == 0
+        assert ag["finished"] == 0
         assert ag["first_pass_pct"] is None
         assert ag["median_claude_usd"] is None
         assert ag["spark"] == []
+
+
+def test_build_exposes_finished_per_group() -> None:
+    tasks = [
+        {"id": "t-m1", "repo": "repo-test", "lane": None, "size": "small",
+         "state": "landed", "created": 1.0},
+        {"id": "t-m2", "repo": "repo-test", "lane": None, "size": "small",
+         "state": "failed", "created": 2.0},
+        {"id": "t-m3", "repo": "repo-test", "lane": None, "size": "small",
+         "state": "needs_human", "archived_at": 100.0, "created": 3.0},
+        {"id": "t-o1", "repo": "repo-test", "lane": None, "size": "small",
+         "state": "working", "created": 4.0},
+    ]
+    res = agycompare.build(tasks, {})
+    g = _group(res, "claude", "small")
+    assert g["tasks"] == 4
+    assert g["finished"] == 3
 
 
 def test_store_size_column() -> None:
@@ -480,11 +499,70 @@ def test_store_size_column() -> None:
             os.environ["COXD_HOME"] = prev
 
 
+def test_backfill_task_sizes() -> None:
+    prev = os.environ.get("COXD_HOME")
+    os.environ["COXD_HOME"] = tempfile.mkdtemp(prefix="coxd-backfill-sz-")
+    try:
+        base_url = "https://github.com/acme/widgets/issues"
+        store.create_task("bf-s", "widgets", f"A\n\nGitHub issue: {base_url}/101", "/tmp/wt")
+        store.create_task("bf-m", "widgets", f"B\n\nGitHub issue: {base_url}/102", "/tmp/wt")
+        store.create_task("bf-404", "widgets", f"C\n\nGitHub issue: {base_url}/103", "/tmp/wt")
+        store.create_task(
+            "bf-existing",
+            "widgets",
+            f"D\n\nGitHub issue: {base_url}/104",
+            "/tmp/wt",
+            size="medium",
+        )
+        store.create_task("bf-nourl", "widgets", "Local task with no issue link", "/tmp/wt")
+
+        seen: list[tuple[str, int]] = []
+
+        def fake_fetch(slug: str, num: int):
+            seen.append((slug, num))
+            if num == 101:
+                return [{"name": "size:S"}, {"name": "coxd-ready"}]
+            if num == 102:
+                return [{"name": "size:M"}]
+            if num == 103:
+                return None  # 404
+            if num == 104:
+                return [{"name": "size:S"}]  # must not overwrite existing size
+            return []
+
+        filled1 = store.backfill_task_sizes(fake_fetch)
+        assert filled1 == 2
+        assert store.get_task("bf-s")["size"] == "small"
+        assert store.get_task("bf-m")["size"] == "medium"
+        assert store.get_task("bf-404")["size"] is None
+        assert store.get_task("bf-existing")["size"] == "medium"
+        assert store.get_task("bf-nourl")["size"] is None
+        assert ("acme/widgets", 104) not in seen
+
+        filled2 = store.backfill_task_sizes(fake_fetch)
+        assert filled2 == 0
+        assert store.get_task("bf-s")["size"] == "small"
+        assert store.get_task("bf-m")["size"] == "medium"
+
+        def raising_fetch(slug: str, num: int):
+            raise RuntimeError("boom")
+
+        assert store.backfill_task_sizes(raising_fetch) == 0
+        assert store.get_task("bf-404")["size"] is None
+    finally:
+        if prev is None:
+            os.environ.pop("COXD_HOME", None)
+        else:
+            os.environ["COXD_HOME"] = prev
+
+
 if __name__ == "__main__":
     test_task_record_full_events()
     test_task_record_outcomes_open_interval_and_cost_lanes()
     test_build_groups_metrics_and_sparkline()
     test_graduation_hint_cases()
     test_zero_agy_tasks()
+    test_build_exposes_finished_per_group()
     test_store_size_column()
+    test_backfill_task_sizes()
     print("ok test_agycompare")
