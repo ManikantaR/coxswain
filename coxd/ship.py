@@ -134,7 +134,8 @@ def _greenlight(t: dict, wt: Path) -> tuple[str, str, list[str]]:
         return "", "", []
 
 
-def _build_body(t: dict, wt: Path, gl_header: str = "", redact_findings: bool = False) -> str:
+def _build_body(t: dict, wt: Path, gl_header: str = "", redact_findings: bool = False,
+                redact_task_id: bool = False) -> str:
     summary = t.get("summary") or "_(worker produced no summary text)_"
     if len(summary) > _SUMMARY_MAX_CHARS:
         summary = summary[:_SUMMARY_MAX_CHARS].rstrip() + "\n\n_(summary truncated)_"
@@ -158,7 +159,8 @@ def _build_body(t: dict, wt: Path, gl_header: str = "", redact_findings: bool = 
               else _review_section(verdict, findings))
     if review:
         sections += ["\n### Review", review]
-    sections += [f"\n---\nDispatched via coxd (`{t['id']}`) · cost ${t['cost'] or 0:.3f} · 🤖 coxd"]
+    who = "" if redact_task_id else f" (`{t['id']}`)"
+    sections += [f"\n---\nDispatched via coxd{who} · cost ${t['cost'] or 0:.3f} · 🤖 coxd"]
     return "\n".join(sections)
 
 
@@ -302,19 +304,24 @@ def _pii_block(task_id: str, reason: str, data: dict) -> str:
     return reason
 
 
-def _redacted_body(t: dict, wt: Path, tier: str, reasons: list[str]) -> str:
-    """The PR body without the review-findings text: summary, gate results, greenlight
-    tier (header rebuilt with NO findings) and a per-severity count of findings."""
+def _redacted_body(t: dict, wt: Path, tier: str, reasons: list[str], gl_header: str = "",
+                   drop_findings: bool = True, drop_task_id: bool = False) -> str:
+    """The PR body with parts dropped. `drop_findings`: no review-findings text (summary,
+    gate results, greenlight tier header rebuilt with NO findings and a per-severity count
+    remain). `drop_task_id`: no task id in coxd's own footer line."""
+    if not drop_findings:
+        return _build_body(t, wt, gl_header, redact_task_id=drop_task_id)
     header = greenlight.header(tier, reasons, []) if tier else ""
-    return _build_body(t, wt, header, redact_findings=True)
+    return _build_body(t, wt, header, redact_findings=True, redact_task_id=drop_task_id)
 
 
 def _pii_gate(task_id: str, t: dict, repo_path: Path, branch: str, wt: Path,
               ctx: dict | None = None) -> str | None:
     """None if clean, else the block reason ('pii-block' | 'pii-scan-error').
     Fails closed on ANY error, including building the title/body. If the only hits are
-    in the PR body (not diff/branch/title/commits), retry once with the review findings
-    dropped from the body; if that scans clean, ship it and emit `pii-body-redacted`."""
+    in the PR body (not diff/branch/title/commits), retry with the task id dropped from the
+    footer, the review findings dropped, or both; if one scans clean, ship it and emit
+    `pii-body-redacted`."""
     try:
         title = _pr_title(t)
         _tier, gl_header, _reasons = _greenlight(t, wt)
@@ -358,18 +365,23 @@ def _pii_gate(task_id: str, t: dict, repo_path: Path, branch: str, wt: Path,
                 kept.append(h)
         hits = kept
         if hits and all(h.location == "pr-body" for h in hits):
-            body = _redacted_body(t, wt, _tier, _reasons)
-            skipped2: dict[str, str | None] = {}
-            again = pii.scan(_pii_items(repo_path, base, sha, title, body, deny, excl,
-                                        skipped2), deny, set(skipped2))
-            again = [h for h in again if not (
-                h.rule != "secret" and (h.rule, h.location, task_id) in allow)]
-            if not again:
-                if ctx is not None:
-                    ctx["body"] = body
-                store.append_event(task_id, "pii-body-redacted", {
-                    "hits": [{"rule": h.rule, "location": h.location} for h in hits]})
-                hits = []
+            # Least invasive first: footer task id dropped (findings kept), then findings
+            # dropped, then both. Events carry rule/location only, never the matched term.
+            for drop_findings, drop_id in ((False, True), (True, False), (True, True)):
+                cand = _redacted_body(t, wt, _tier, _reasons, gl_header,
+                                      drop_findings=drop_findings, drop_task_id=drop_id)
+                skipped2: dict[str, str | None] = {}
+                again = pii.scan(_pii_items(repo_path, base, sha, title, cand, deny, excl,
+                                            skipped2), deny, set(skipped2))
+                again = [h for h in again if not (
+                    h.rule != "secret" and (h.rule, h.location, task_id) in allow)]
+                if not again:
+                    if ctx is not None:
+                        ctx["body"] = cand
+                    store.append_event(task_id, "pii-body-redacted", {
+                        "hits": [{"rule": h.rule, "location": h.location} for h in hits]})
+                    hits = []
+                    break
     except Exception as e:  # noqa: BLE001 — fail closed
         return _pii_block(task_id, "pii-scan-error", {"error": type(e).__name__})
     if hits:

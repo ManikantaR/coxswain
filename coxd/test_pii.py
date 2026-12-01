@@ -378,6 +378,45 @@ out, _ = ship.ship("t4")
 check("hit survives redaction → pii-block", out == "pii-block" and not pushed()
       and "pii-body-redacted" not in evs("t4"))
 
+# --- task id in coxd's own footer trips the denylist → id dropped from the footer, PR opens
+Path(os.environ["COXD_HOME"], "pii-denylist.txt").write_text("# c\nzork\n")
+store.create_task("t-zork-1", "repo", "brief", "/wt", repo_path="/repo/x")
+state["diff"] = ""
+calls.clear()
+out, url = ship.ship("t-zork-1")
+create = [c for c in calls if c[:3] == ["gh", "pr", "create"]]
+body = create[-1][create[-1].index("--body") + 1] if create else ""
+ev = evs("t-zork-1")
+check("footer id hit: PR opens", out == "pr" and bool(create))
+check("footer id dropped, rest of footer kept",
+      "zork" not in body.lower() and "Dispatched via coxd" in body and "cost $" in body)
+check("footer id hit: pii-body-redacted, no pii-block, no term logged",
+      "pii-body-redacted" in ev and "pii-block" not in ev and "zork" not in ev.lower())
+
+# the same term in the summary (not the footer) still blocks
+store.create_task("t-zork-2", "repo", "brief", "/wt", repo_path="/repo/x")
+with store._conn() as c:
+    c.execute("UPDATE tasks SET summary=? WHERE id=?", ("done for zork", "t-zork-2"))
+calls.clear()
+out, _ = ship.ship("t-zork-2")
+check("term in summary still pii-block", out == "pii-block" and not pushed())
+
+# --- slug cut at a word boundary
+import dispatch  # noqa: E402
+
+title = "fix the handling intake zorkmid pipeline"
+naive = dispatch.re.sub(r"[^a-z0-9]+", "-", title.lower())[:28].strip("-")
+slug = dispatch._slug(title)
+check("naive cut would end mid-word on the fragment", naive.endswith("-zork"))
+check("slug ends on a whole word", slug != naive and not slug.endswith("zork")
+      and all(w in title.split() for w in slug.split("-")))
+check("slug within limit", len(slug) <= 28)
+check("slug cut exactly on a word end is kept",
+      dispatch._slug("aaaaaa bbbbbb cccccc ddddddd eeee") == "aaaaaa-bbbbbb-cccccc-ddddddd")
+check("short title kept whole", dispatch._slug("Fix the bug!") == "fix-the-bug")
+check("single long word hard-cut", dispatch._slug("x" * 40) == "x" * 28)
+check("empty title → task", dispatch._slug("") == "task" and dispatch._slug("!!!") == "task")
+
 ship._build_body = lambda t, wt, h="", **kw: "body"
 
 ship._build_body = lambda t, wt, h="", **kw: 1 / 0
