@@ -5,7 +5,7 @@
 set -euo pipefail
 
 usage() {
-  echo "usage: agy-next <task_id> [--model <agy-model-id>] [--no-sandbox]   (model default \$AGY_MODEL or gemini-4-argon-high; list: agy models)" >&2
+  echo "usage: agy-next <task_id> [--model <agy-model-id>] [--no-sandbox]   (model default \$AGY_MODEL or gemini-4-neon-high; list: agy models)" >&2
   echo "       agy-next --next [--no-sandbox]" >&2
   echo "       agy-next --prune [--dry-run]" >&2
   exit 2
@@ -39,7 +39,7 @@ else
     -*) usage ;;
   esac
   tid=$1; shift
-  model=${AGY_MODEL:-gemini-4-argon-high}
+  model=${AGY_MODEL:-gemini-4-neon-high}
   while [ $# -gt 0 ]; do
     case $1 in
       --model) [ $# -ge 2 ] || usage; model=$2; shift 2 ;;
@@ -406,7 +406,7 @@ PY
         continue
       fi
       chosen_id=$cand_id
-      chosen_model=${cand_model:-${AGY_MODEL:-gemini-4-argon-high}}
+      chosen_model=${cand_model:-${AGY_MODEL:-gemini-4-neon-high}}
       chosen_display=$cand_display
       break
     done < "$tmp/ready.txt"
