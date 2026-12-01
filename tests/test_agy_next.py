@@ -144,15 +144,15 @@ def run_args(env, *args, stdin=""):
                           capture_output=True, text=True)
 
 
-def test_default_model_is_argon_high_and_logged(tmp_path):
+def test_default_model_is_neon_high_and_logged(tmp_path):
     argv = tmp_path / "argv.txt"
     env, _ = setup(tmp_path, f'printf "%s\\n" "$@" > {argv}\necho hi > new.txt\n')
     env.pop("AGY_MODEL", None)
     assert run(env, "y\n").returncode == 0
     args = argv.read_text().splitlines()
-    assert args[args.index("--model") + 1] == "gemini-4-argon-high"
+    assert args[args.index("--model") + 1] == "gemini-4-neon-high"
     entry = json.loads((tmp_path / "log/agy.log").read_text().splitlines()[-1])
-    assert entry["model"] == "gemini-4-argon-high"
+    assert entry["model"] == "gemini-4-neon-high"
 
 
 def test_model_flag_overrides(tmp_path):
