@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from functools import lru_cache
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -43,16 +44,13 @@ _TEST_CARDS = {
 }
 
 
+_LUHN_DBL = str.maketrans("0123456789", "0246813579")  # digit doubled, digits summed
+
+
+@lru_cache(maxsize=65536)
 def _luhn(digits: str) -> bool:
-    total = 0
-    for i, ch in enumerate(reversed(digits)):
-        d = int(ch)
-        if i % 2:
-            d *= 2
-            if d > 9:
-                d -= 9
-        total += d
-    return total % 10 == 0
+    r = digits[::-1]
+    return (sum(map(int, r[0::2])) + sum(map(int, r[1::2].translate(_LUHN_DBL)))) % 10 == 0
 
 
 def _mask_timestamps(text: str) -> str:
