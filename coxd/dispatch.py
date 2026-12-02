@@ -16,13 +16,28 @@ import store
 import worktree
 
 
+def _slug(brief: str, limit: int = 28) -> str:
+    """Task-id slug of the brief, cut at a word boundary so a truncated fragment can't
+    accidentally equal a PII denylist entry. Only a single over-long first word is
+    hard-cut (the PII gate scans the resulting branch name and blocks on a hit)."""
+    full = re.sub(r"[^a-z0-9]+", "-", brief.lower()).strip("-")
+    if len(full) <= limit:
+        return full or "task"
+    if full[limit] == "-":  # the cut already lands on a word end
+        cut = full[:limit]
+    else:
+        cut = full[:limit + 1].rpartition("-")[0]
+    # One very long first word: hard cut so the slug is never empty.
+    return cut.strip("-") or full[:limit].strip("-") or "task"
+
+
 def dispatch(repo_path: str | Path, brief: str, lane: str | None = None,
              size: str | None = None) -> str:
     repo_path = Path(repo_path).expanduser().resolve()
     if not (repo_path / ".git").exists():
         raise ValueError(f"{repo_path} is not a git repo")
     repo_name = repo_path.name
-    slug = re.sub(r"[^a-z0-9]+", "-", brief.lower())[:28].strip("-") or "task"
+    slug = _slug(brief)
     task_id = f"{repo_name}-{slug}-{int(time.time())}"
     wt = worktree.create(repo_path, task_id)
     intent = brief  # the captain's raw one-liner — titles the PR (see ship.py)
