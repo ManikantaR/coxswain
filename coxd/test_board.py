@@ -152,6 +152,7 @@ assert sn["tz"] and {"at", "taken"} <= set(sn["intake"]), sn["intake"]
 assert {"text", "level"} <= set(sn["pii"]), sn["pii"]
 assert {"mtd", "limit", "banner"} <= set(sn["spend"]), sn["spend"]
 import intake as _intake  # noqa: E402
+
 _saved_status = dict(_intake._status)
 try:
     _intake._status.update(at=1700000000.0, taken=3)
