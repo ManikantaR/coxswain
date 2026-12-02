@@ -17,7 +17,7 @@ Install: `ln -sf "$PWD/tools/human/agy-next" ~/.local/bin/agy-next`
     agy-next --next [--no-sandbox]
     agy-next --prune [--dry-run]
 
-Model: `--model`, else `$AGY_MODEL`, else `gemini-4-argon-high`. See `agy models` for ids
+Model: `--model`, else `$AGY_MODEL`, else `gemini-4-neon-high`. See `agy models` for ids
 (Gemini models use the Gemini quota; Claude/GPT models inside Antigravity use a separate,
 smaller allowance). The model is printed and recorded in the log.
 

@@ -28,6 +28,10 @@ PRICES: dict[str, dict[str, float]] = {
     "gemini-4-hydrogen": {"input": 1.50, "output": 7.50, "cache_read": 0.15},
     "gemini-4-argon-high": {"input": 2.50, "output": 15.00, "cache_read": 0.25},
     "gemini-4-argon": {"input": 2.50, "output": 15.00, "cache_read": 0.25},
+    # Placeholder rates (copied from Argon) — verify against official Antigravity pricing.
+    "gemini-4-neon-high": {"input": 2.50, "output": 15.00, "cache_read": 0.25},
+    "gemini-4-neon-xhigh": {"input": 2.50, "output": 15.00, "cache_read": 0.25},
+    "gemini-4-carbon-high": {"input": 2.50, "output": 15.00, "cache_read": 0.25},
     "default": {"input": 1.50, "output": 7.50, "cache_read": 0.15},
 }
 

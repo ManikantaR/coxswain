@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -320,10 +321,21 @@ check("worker-side env never sees the real COXD_HOME (allow file unreachable)",
 
 
 # --- review round: long group runs don't hang; pinned sha; quoted/UTF-8 paths
-import time  # noqa: E402
 
-t0 = time.time()
-check("long run of groups is linear-ish", rules("1 " * 50000) == set() and time.time() - t0 < 5)
+def _best_of_3(n: int) -> tuple[float, set[str]]:
+    best, res = float("inf"), set()
+    for _ in range(3):
+        t0 = time.perf_counter()
+        res = rules("1 " * n)
+        best = min(best, time.perf_counter() - t0)
+    return best, res
+
+
+# Scaling check (machine-load independent): 4x the input must cost < 12x the time.
+# Catches quadratic-or-worse backtracking without an absolute wall-clock limit.
+_t1, _r1 = _best_of_3(50000)
+_t4, _r4 = _best_of_3(200000)
+check("long run of groups is linear-ish", _r1 == set() and _r4 == set() and _t4 < 12 * _t1 + 0.05)
 check("all-zero span not a card", rules("0000 0000 0000 0000") == set())
 q = 'diff --git a/x b/x\n+++ "b/we\\tird.txt"\n@@ -0,0 +1 @@\n+hi\n'
 check("quoted header path unquoted", "we\\tird.txt" in ship._added_lines(q))

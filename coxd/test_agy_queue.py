@@ -18,6 +18,7 @@ os.environ.pop("COXD_OWNER_USER", None)
 os.environ.pop("COXD_PROXY_SECRET", None)
 
 import agy_handoff  # noqa: E402
+import agyusage  # noqa: E402
 import board  # noqa: E402
 import ci_triage  # noqa: E402
 import store  # noqa: E402
@@ -92,8 +93,8 @@ def test_single_ready_candidate() -> None:
         "files": ["coxd/agy_handoff.py", "coxd/board.py"],
         "status": "ready",
         "blocked_by": [],
-        "model": "gemini-4-argon-high",
-        "cmd": "agy-next t1 --model gemini-4-argon-high",
+        "model": "gemini-4-neon-high",
+        "cmd": "agy-next t1 --model gemini-4-neon-high",
     })
 
 
@@ -284,15 +285,15 @@ def test_model_suggestion_and_title_truncation() -> None:
     check("size:S -> hydrogen + cmd",
           rows["t_s"]["model"] == "gemini-4-hydrogen-high"
           and rows["t_s"]["cmd"] == "agy-next t_s --model gemini-4-hydrogen-high")
-    check("size:M -> argon + cmd",
-          rows["t_m"]["model"] == "gemini-4-argon-high"
-          and rows["t_m"]["cmd"] == "agy-next t_m --model gemini-4-argon-high")
-    check("no label -> argon + cmd",
-          rows["t_none"]["model"] == "gemini-4-argon-high"
-          and rows["t_none"]["cmd"] == "agy-next t_none --model gemini-4-argon-high")
-    check("unknown label -> argon + cmd",
-          rows["t_unk"]["model"] == "gemini-4-argon-high"
-          and rows["t_unk"]["cmd"] == "agy-next t_unk --model gemini-4-argon-high")
+    check("size:M -> neon + cmd",
+          rows["t_m"]["model"] == "gemini-4-neon-high"
+          and rows["t_m"]["cmd"] == "agy-next t_m --model gemini-4-neon-high")
+    check("no label -> neon + cmd",
+          rows["t_none"]["model"] == "gemini-4-neon-high"
+          and rows["t_none"]["cmd"] == "agy-next t_none --model gemini-4-neon-high")
+    check("unknown label -> neon + cmd",
+          rows["t_unk"]["model"] == "gemini-4-neon-high"
+          and rows["t_unk"]["cmd"] == "agy-next t_unk --model gemini-4-neon-high")
     check("title stripped and truncated <=120",
           not rows["t_s"]["title"].startswith("#") and len(rows["t_s"]["title"]) == 120)
 
@@ -459,6 +460,64 @@ def test_queue_inputs_open_prs_and_label_ttl() -> None:
         check("label cache hits within TTL", lbs == {"size:S"} and after_view == before_view)
 
 
+def test_model_constants_and_prices() -> None:
+    check("MODEL_DEFAULT is neon-high", agy_handoff.MODEL_DEFAULT == "gemini-4-neon-high")
+
+    check("suggest_model(None) -> neon", agy_handoff.suggest_model(None) == "gemini-4-neon-high")
+    check("suggest_model(empty) -> neon", agy_handoff.suggest_model(set()) == "gemini-4-neon-high")
+    check(
+        "suggest_model(unknown) -> neon",
+        agy_handoff.suggest_model({"bug"}) == "gemini-4-neon-high",
+    )
+    check(
+        "suggest_model(size:M) -> neon",
+        agy_handoff.suggest_model({"size:M"}) == "gemini-4-neon-high",
+    )
+    check(
+        "suggest_model(size:S) -> hydrogen",
+        agy_handoff.suggest_model({"size:S"}) == "gemini-4-hydrogen-high",
+    )
+
+    label_cases: list[tuple[str, set[str] | None]] = [
+        ("none", None),
+        ("empty", set()),
+        ("size_s", {"size:S"}),
+        ("size_m", {"size:M"}),
+        ("unknown", {"bug"}),
+    ]
+    for name, lbs in label_cases:
+        model = agy_handoff.suggest_model(lbs)
+        tid = f"t_model_{name}"
+        t = _task(tid, issue=200)
+        evs = {tid: [_plan_ev([f"{tid}.py"])]}
+        label_map = None if lbs is None else {tid: lbs}
+        rows = agy_handoff.queue([t], evs, {}, label_map)
+        cmd = rows[0]["cmd"]
+        check(
+            f"no argon in model/cmd for {name}",
+            "argon" not in model.lower() and "argon" not in cmd.lower(),
+        )
+
+    expected_models = (
+        "gemini-4-neon-high",
+        "gemini-4-neon-xhigh",
+        "gemini-4-hydrogen-high",
+        "gemini-4-carbon-high",
+        "gemini-4-argon-high",
+        "gemini-4-argon",
+    )
+    check(
+        "PRICES includes neon, hydrogen, carbon, and argon models",
+        all(m in agyusage.PRICES for m in expected_models),
+    )
+    argon_rates = {"input": 2.50, "output": 15.00, "cache_read": 0.25}
+    check(
+        "Argon rates unchanged in PRICES",
+        agyusage.PRICES["gemini-4-argon-high"] == argon_rates
+        and agyusage.PRICES["gemini-4-argon"] == argon_rates,
+    )
+
+
 if __name__ == "__main__":
     for test_fn in (
         test_single_ready_candidate,
@@ -472,6 +531,7 @@ if __name__ == "__main__":
         test_pr_files_cache_and_gh_failures,
         test_endpoint_get_and_read_only,
         test_queue_inputs_open_prs_and_label_ttl,
+        test_model_constants_and_prices,
     ):
         test_fn()
     print("FAILED" if fails else "all passed")
