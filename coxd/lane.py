@@ -210,7 +210,8 @@ _PREAMBLE = (
     "names, or other row-level values, even if you inspected real data to verify a fix "
     "(describe verification structurally instead, e.g. 'confirmed against the schema/enum "
     "values' or 'reproduced with synthetic literals', not by quoting what you actually saw). "
-    "Keep it a concise root-cause-and-fix summary, not a blow-by-blow transcript.\n\n"
+    "Keep it a concise root-cause-and-fix summary, not a blow-by-blow transcript. "
+    "In your final summary, refer to issues and PRs as #N; don't paste GitHub URLs.\n\n"
     "Your code must clear this review bar before it can land:\n" + _RUBRIC + "\n"
 )
 
