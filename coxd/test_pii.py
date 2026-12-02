@@ -399,7 +399,8 @@ check("term in summary still pii-block", out == "pii-block" and not pushed())
 
 # --- GitHub URL / owner/repo#N references are normalised before the scan
 nr = ship._normalise_refs
-check("norm: own-repo URL → #N", nr("see https://github.com/zork/repo/pull/12.", "repo") == "see #12.")
+check("norm: own-repo URL → #N",
+      nr("see https://github.com/zork/repo/pull/12.", "repo") == "see #12.")
 check("norm: own-repo issues URL → #N",
       nr("https://github.com/zork/repo/issues/5", "repo") == "#5")
 check("norm: own-repo short → #N", nr("fixes zork/repo#12", "repo") == "fixes #12")
@@ -413,12 +414,14 @@ code = "```\nzork/repo#12\n```\nand `zork/repo#12` here"
 check("norm: fenced + inline code untouched", nr(code, "repo") == code)
 check("norm: unclosed fence is code", nr("a zork/repo#1\n```\nzork/repo#12", "repo")
       == "a #1\n```\nzork/repo#12")
-check("norm: prose without refs unchanged", nr("plain text #4 zork", "repo") == "plain text #4 zork")
+check("norm: prose without refs unchanged",
+      nr("plain text #4 zork", "repo") == "plain text #4 zork")
 check("norm: file path before # not a ref (preceded by slash)",
       nr("see x/a/b#3", "repo") == "see x/a/b#3")
 check("norm: empty text", nr("", "repo") == "")
 check("norm: non-github URL untouched",
-      nr("https://example.com/zork/repo/pull/12", "repo") == "https://example.com/zork/repo/pull/12")
+      nr("https://example.com/zork/repo/pull/12", "repo")
+      == "https://example.com/zork/repo/pull/12")
 
 ship._build_body = _real_build_body
 state["diff"] = ""
