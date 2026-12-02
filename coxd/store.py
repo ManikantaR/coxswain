@@ -26,7 +26,7 @@ def db_path() -> Path:
 def _conn() -> sqlite3.Connection:
     p = db_path()
     p.parent.mkdir(parents=True, exist_ok=True)
-    c = sqlite3.connect(p)
+    c = sqlite3.connect(p, timeout=30)
     c.row_factory = sqlite3.Row
     c.execute("PRAGMA journal_mode=WAL")
     c.executescript(
@@ -72,6 +72,16 @@ def _conn() -> sqlite3.Connection:
     return c
 
 
+def _migrated(c: sqlite3.Connection, key: str) -> bool:
+    """Read-only fast path: True if one-time migration `key` already ran. Lets every
+    connection skip the BEGIN IMMEDIATE write lock once the marker exists, so concurrent
+    readers (SSE ticks, /api/ci, workers) don't contend for it ("database is locked")."""
+    try:
+        return c.execute("SELECT 1 FROM meta WHERE key=?", (key,)).fetchone() is not None
+    except sqlite3.OperationalError:  # meta table not created yet
+        return False
+
+
 _MARGIN = 60.0  # seconds: result events are emitted just before their add_cost row
 
 
@@ -82,6 +92,8 @@ def backfill_ledger(c: sqlite3.Connection) -> int:
     _MARGIN before the earliest ledger row AND its task has no ledger row with the same
     delta within _MARGIN of the event. Runs in one BEGIN IMMEDIATE transaction with the
     marker check inside it, so concurrent first-openers produce exactly one backfill."""
+    if _migrated(c, "ledger_backfill_v1"):
+        return 0
     c.execute("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY)")
     c.commit()
     c.execute("BEGIN IMMEDIATE")
@@ -120,6 +132,8 @@ def backfill_ledger(c: sqlite3.Connection) -> int:
 def backfill_best_streaks(c: sqlite3.Connection) -> int:
     """One-time migration (marker 'best_streak_backfill_v1'): populate repo_streaks.best_streak
     from historical `streak` events and existing clean_streak values."""
+    if _migrated(c, "best_streak_backfill_v1"):
+        return 0
     c.execute("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY)")
     c.commit()
     c.execute("BEGIN IMMEDIATE")
