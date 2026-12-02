@@ -314,7 +314,9 @@ def _pii_gate(task_id: str, t: dict, repo_path: Path, branch: str, wt: Path,
     """None if clean, else the block reason ('pii-block' | 'pii-scan-error').
     Fails closed on ANY error, including building the title/body. If the only hits are
     in the PR body (not diff/branch/title/commits), retry once with the review findings
-    dropped from the body; if that scans clean, ship it and emit `pii-body-redacted`."""
+    dropped from the body; if that scans clean, ship it and emit `pii-body-redacted`.
+    The pushed branch name (`coxd/<task_id>`) is scanned too, so a denylisted term in the
+    task id blocks instead of leaking through the ref name."""
     try:
         title = _pr_title(t)
         _tier, gl_header, _reasons = _greenlight(t, wt)
@@ -337,6 +339,8 @@ def _pii_gate(task_id: str, t: dict, repo_path: Path, branch: str, wt: Path,
         skipped: dict[str, str | None] = {}
         hits = pii.scan(_pii_items(repo_path, base, sha, title, body, deny, excl, skipped),
                         deny, set(skipped))
+        remote = f"coxd-agy/{task_id}" if t.get("lane") == "agy-handoff" else branch
+        hits += pii.scan({"branch": remote}, deny, {"branch"})  # the ref name is published on push
         names = sorted({n[:gate._PATH_CLIP] for n in skipped.values() if n})
         if names:  # paths only, never content
             store.append_event(task_id, "pii-scan", {
