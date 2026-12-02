@@ -101,6 +101,39 @@ def _review_counts_section(verdict: str | None, findings: list[dict]) -> str:
 
 _SUMMARY_MAX_CHARS = 2000
 
+# Code to leave untouched: a fenced block (an unclosed fence runs to end of text), or an
+# inline backtick span on a single line.
+_CODE_RE = re.compile(r"```.*?(?:```|\Z)|`[^`\n]*`", re.DOTALL)
+_REF_URL_RE = re.compile(
+    r"https://github\.com/[A-Za-z0-9_.-]+/([A-Za-z0-9_.-]+)/(?:issues|pull)/(\d+)"
+    r"(?:/?(?:#[\w-]*)?)(?![\w/])", re.IGNORECASE)
+_REF_SHORT_RE = re.compile(
+    r"(?<![\w/.@-])[A-Za-z0-9_.-]+/([A-Za-z0-9_.-]+)#(\d+)\b")
+
+
+def _normalise_refs(text: str, own_repo: str) -> str:
+    """Rewrite GitHub issue/PR references (full URLs and `owner/repo#N`) to `#N` when the repo is
+    the task's own, else `repo#N`, so an owner/org name never reaches the PII scan via a
+    reference. Fenced blocks and inline code spans are left untouched."""
+    if not text:
+        return text
+    own = (own_repo or "").lower()
+
+    def sub(m: re.Match) -> str:
+        repo, n = m.group(1), m.group(2)
+        return f"#{n}" if repo.lower() == own else f"{repo}#{n}"
+
+    def norm(seg: str) -> str:
+        return _REF_SHORT_RE.sub(sub, _REF_URL_RE.sub(sub, seg))
+
+    out, pos = [], 0
+    for m in _CODE_RE.finditer(text):
+        out.append(norm(text[pos:m.start()]))
+        out.append(m.group(0))
+        pos = m.end()
+    out.append(norm(text[pos:]))
+    return "".join(out)
+
 
 def _diff_stat(wt: Path, base: str = "origin/main") -> tuple[list[str], int, int]:
     """Files changed + total +/- for the branch vs base — the greenlight diff-size
@@ -135,12 +168,16 @@ def _greenlight(t: dict, wt: Path) -> tuple[str, str, list[str]]:
 
 
 def _build_body(t: dict, wt: Path, gl_header: str = "", redact_findings: bool = False) -> str:
-    summary = t.get("summary") or "_(worker produced no summary text)_"
+    own_repo = t.get("repo") or ""
+    summary = _normalise_refs(t.get("summary") or "", own_repo) \
+        or "_(worker produced no summary text)_"
     if len(summary) > _SUMMARY_MAX_CHARS:
         summary = summary[:_SUMMARY_MAX_CHARS].rstrip() + "\n\n_(summary truncated)_"
     gate_steps = json.loads(t.get("gate_steps") or "{}")
     verdict = t.get("review_verdict")
     findings = json.loads(t.get("review_findings") or "[]")
+    findings = [{**f, "summary": _normalise_refs(str(f.get("summary", "")), own_repo)}
+                if isinstance(f, dict) and f.get("summary") else f for f in findings]
 
     sections = [
         *([gl_header, "\n---"] if gl_header else []),

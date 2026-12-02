@@ -396,6 +396,79 @@ with store._conn() as c:
 calls.clear()
 out, _ = ship.ship("t-zork-2")
 check("term in summary still pii-block", out == "pii-block" and not pushed())
+
+# --- GitHub URL / owner/repo#N references are normalised before the scan
+nr = ship._normalise_refs
+check("norm: own-repo URL → #N", nr("see https://github.com/zork/repo/pull/12.", "repo") == "see #12.")
+check("norm: own-repo issues URL → #N",
+      nr("https://github.com/zork/repo/issues/5", "repo") == "#5")
+check("norm: own-repo short → #N", nr("fixes zork/repo#12", "repo") == "fixes #12")
+check("norm: other repo → repo#N",
+      nr("https://github.com/zork/other/issues/7 and zork/other#7", "repo")
+      == "other#7 and other#7")
+check("norm: own repo compare is case-insensitive", nr("zork/Repo#3", "REPO") == "#3")
+check("norm: URL fragment dropped",
+      nr("https://github.com/zork/repo/pull/9#issuecomment-1", "repo") == "#9")
+code = "```\nzork/repo#12\n```\nand `zork/repo#12` here"
+check("norm: fenced + inline code untouched", nr(code, "repo") == code)
+check("norm: unclosed fence is code", nr("a zork/repo#1\n```\nzork/repo#12", "repo")
+      == "a #1\n```\nzork/repo#12")
+check("norm: prose without refs unchanged", nr("plain text #4 zork", "repo") == "plain text #4 zork")
+check("norm: file path before # not a ref (preceded by slash)",
+      nr("see x/a/b#3", "repo") == "see x/a/b#3")
+check("norm: empty text", nr("", "repo") == "")
+check("norm: non-github URL untouched",
+      nr("https://example.com/zork/repo/pull/12", "repo") == "https://example.com/zork/repo/pull/12")
+
+ship._build_body = _real_build_body
+state["diff"] = ""
+REFS = [{"severity": "low", "summary": "see zork/repo#12 and https://github.com/zork/other/pull/3"}]
+store.create_task("t-ref-1", "repo", "brief", "/wt", repo_path="/repo/x")
+store.set_review("t-ref-1", "approve", REFS)
+with store._conn() as c:
+    c.execute("UPDATE tasks SET summary=? WHERE id=?",
+              ("Fixes https://github.com/zork/repo/pull/12 and zork/repo#12.", "t-ref-1"))
+calls.clear()
+out, _ = ship.ship("t-ref-1")
+create = [c for c in calls if c[:3] == ["gh", "pr", "create"]]
+body = create[-1][create[-1].index("--body") + 1] if create else ""
+ev = evs("t-ref-1")
+check("refs with denylisted owner: PR opens, no block", out == "pr" and bool(create)
+      and "pii-block" not in ev and "pii-body-redacted" not in ev)
+check("refs normalised in summary + findings, owner gone",
+      "Fixes #12 and #12." in body and "see #12 and other#3" in body
+      and "zork" not in body.lower())
+
+# a reference plus a real (non-URL) hit in the summary still blocks
+store.create_task("t-ref-2", "repo", "brief", "/wt", repo_path="/repo/x")
+with store._conn() as c:
+    c.execute("UPDATE tasks SET summary=? WHERE id=?",
+              ("zork/repo#12 written for zork", "t-ref-2"))
+calls.clear()
+out, _ = ship.ship("t-ref-2")
+check("non-reference hit still blocks", out == "pii-block" and not pushed())
+
+# normalised ref in findings + a real hit elsewhere in findings → existing redaction path
+store.create_task("t-ref-3", "repo", "brief", "/wt", repo_path="/repo/x")
+store.set_review("t-ref-3", "approve", [
+    {"severity": "low", "summary": "see zork/repo#12"},
+    {"severity": "med", "summary": "mentions zork directly"}])
+calls.clear()
+out, _ = ship.ship("t-ref-3")
+create = [c for c in calls if c[:3] == ["gh", "pr", "create"]]
+body = create[-1][create[-1].index("--body") + 1] if create else ""
+check("finding hit still goes via pii-body-redacted",
+      out == "pr" and "pii-body-redacted" in evs("t-ref-3") and "zork" not in body.lower())
+
+# the redacted body also normalises the summary
+store.create_task("t-ref-4", "repo", "brief", "/wt", repo_path="/repo/x")
+rb = ship._redacted_body({**store.get_task("t-ref-4"), "summary": "zork/repo#12"},
+                         Path("/wt"), "", [])
+check("_redacted_body normalises refs", "#12" in rb and "zork" not in rb.lower())
+
+check("worker brief tells the worker to use #N, not URLs",
+      "#N" in lane._PREAMBLE and "GitHub URLs" in lane._PREAMBLE)
+ship._build_body = lambda t, wt, h="", **kw: "body"
 Path(os.environ["COXD_HOME"], "pii-denylist.txt").write_text("# c\nzorblax\n")
 
 # --- slug cut at a word boundary
