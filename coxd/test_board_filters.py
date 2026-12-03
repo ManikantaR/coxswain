@@ -31,7 +31,8 @@ def _fn(name: str) -> str:
 
 
 def _run(script: str):
-    prog = "\n".join(_fn(n) for n in ("applyFilters", "filterCounts", "parseFilters", "buildQuery")) + "\n" + script
+    names = ("applyFilters", "filterCounts", "parseFilters", "buildQuery")
+    prog = "\n".join(_fn(n) for n in names) + "\n" + script
     with tempfile.TemporaryDirectory() as d:
         f = os.path.join(d, "t.js")
         with open(f, "w", encoding="utf-8") as fh:
@@ -56,7 +57,10 @@ const F=(o)=>Object.assign({lane:'all',repos:[],archived:false},o||{});
 
 @needs_node
 def test_lane_filter_keeps_header_totals():
-    r = _run(_TASKS + "console.log(JSON.stringify([filterCounts(T,F()),filterCounts(T,F({lane:'agy'}))]))")
+    r = _run(
+        _TASKS
+        + "console.log(JSON.stringify([filterCounts(T,F()),filterCounts(T,F({lane:'agy'}))]))"
+    )
     base, agy = r
     assert agy["shown"] == 3 and agy["total"] == 7
     assert agy["lane"] == {"all": 7, "claude": 4, "agy": 3}
@@ -66,7 +70,10 @@ def test_lane_filter_keeps_header_totals():
 
 @needs_node
 def test_repo_and_lane_are_cross_faceted():
-    r = _run(_TASKS + "console.log(JSON.stringify(filterCounts(T,F({lane:'agy',repos:['repo-test-a']}))))")
+    r = _run(
+        _TASKS
+        + "console.log(JSON.stringify(filterCounts(T,F({lane:'agy',repos:['repo-test-a']}))))"
+    )
     assert r["shown"] == 1 and r["total"] == 7
     assert r["lane"] == {"all": 3, "claude": 2, "agy": 1}  # repo filter applied, lane not
     assert r["repos"] == {"repo-test-a": 1, "repo-test-b": 2}  # lane filter applied, repo not
@@ -74,15 +81,21 @@ def test_repo_and_lane_are_cross_faceted():
 
 @needs_node
 def test_no_match_keeps_total():
-    r = _run(_TASKS + "console.log(JSON.stringify([filterCounts(T,F({repos:['nope']})),applyFilters(T,F({repos:['nope']})).length]))")
+    r = _run(
+        _TASKS
+        + "console.log(JSON.stringify([filterCounts(T,F({repos:['nope']})),"
+        + "applyFilters(T,F({repos:['nope']})).length]))"
+    )
     assert r[0]["shown"] == 0 and r[0]["total"] == 7 and r[1] == 0
 
 
 @needs_node
 def test_archived_hidden_unless_enabled():
-    r = _run("const T=[{id:'a',lane:'claude',repo:'r'},{id:'b',lane:'claude',repo:'r',archived:true}];"
-             "console.log(JSON.stringify([filterCounts(T,{lane:'all',repos:[],archived:false}).total,"
-             "filterCounts(T,{lane:'all',repos:[],archived:true}).total]))")
+    r = _run(
+        "const T=[{id:'a',lane:'claude',repo:'r'},{id:'b',lane:'claude',repo:'r',archived:true}];"
+        "console.log(JSON.stringify([filterCounts(T,{lane:'all',repos:[],archived:false}).total,"
+        "filterCounts(T,{lane:'all',repos:[],archived:true}).total]))"
+    )
     assert r == [1, 2]
 
 
@@ -96,8 +109,10 @@ def test_parse_build_roundtrip():
 
 @needs_node
 def test_parse_edge_cases():
-    r = _run("console.log(JSON.stringify([parseFilters('?lane=bogus&repo=a,,%20b%20,'),parseFilters(''),"
-             "buildQuery(parseFilters('')),parseFilters('?archived=0').archived]))")
+    r = _run(
+        "console.log(JSON.stringify([parseFilters('?lane=bogus&repo=a,,%20b%20,'),"
+        "parseFilters(''),buildQuery(parseFilters('')),parseFilters('?archived=0').archived]))"
+    )
     assert r[0] == {"lane": "all", "repos": ["a", "b"], "archived": False}
     assert r[1] == {"lane": "all", "repos": [], "archived": False}
     assert r[2] == "" and r[3] is False
