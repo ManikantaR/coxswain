@@ -74,6 +74,7 @@ RUN useradd --uid 10001 --create-home --shell /bin/sh coxw
 ENV COXD_WORKER_USER=coxw
 COPY deploy/coxd-claude /usr/local/bin/coxd-claude
 COPY deploy/entrypoint.sh /usr/local/bin/coxd-entrypoint
+COPY deploy/git-perms.sh /usr/local/bin/coxd-git-perms.sh
 
 # The claude CLI keeps its account/onboarding state in ~/.claude.json, which sits
 # OUTSIDE the config dir — so every rebuild "logged it out". Point the whole config

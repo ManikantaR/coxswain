@@ -143,9 +143,17 @@ the gate's test/lint/build, `pnpm install`, and any git command inside a task wo
 See `coxd/sandbox.py` and `deploy/entrypoint.sh`.
 
 - `coxw` owns `/work` (task worktrees) and `/home/coxw/.claude` (the claude login).
-- `/repo/*/.git` objects and refs are group-writable; `.git`, `.git/config` and `.git/hooks`
-  stay root-only, so a worker cannot make root run its code.
+- `/repo/*/.git` objects and refs are group-writable. The `.git` root is `root:coxw` mode
+  `3775` (setgid + sticky): the worker can create and remove its own files there
+  (`index.lock`, `FETCH_HEAD`, `ORIG_HEAD`, `packed-refs.lock`) but cannot delete or replace the
+  root-owned `.git/config`, `.git/config.worktree`, `.git/hooks/`, `.git/modules/` and `.git/commondir` (pinned to `.`; a worker-planted
+  `commondir` would redirect root's git to a config/hooks the worker controls), so it cannot make
+  root run its code. The entrypoint re-applies this on every start; no manual `chgrp`/`chmod` repair is needed after a
+  restart (the smoke check below verifies fetch/worktree work and config/hooks are protected).
 - Root never runs git inside a worktree: push and `gh pr create` run from `/repo/<name>`.
+- Root's git runs with command-line-scope pins exported by the entrypoint (`GIT_CONFIG_*`):
+  `core.hooksPath=/dev/null`, `core.fsmonitor=false`, no submodule recursion, `protocol.ext.allow=never`.
+  They beat anything in a repo's config files.
 - No `docker.sock` and no `/volume1/docker` in the container; deploys go through the
   separate deployer container (see the Deploy button section).
 - `claude login` must now run as coxw (see the setup step above).
