@@ -170,7 +170,7 @@ def _is_trusted(slug: str, actor: dict | None) -> bool | None:
 
 
 def _open_deps(slug: str, body: str) -> bool:
-    """True while any `Depends on` issue is open (or cannot be looked up)."""
+    """True while any `Depends on` issue or PR is open (or cannot be looked up)."""
     for m in _DEP_RE.finditer(body):
         dep_slug, num = (slug, m.group(1)) if m.group(1) else (m.group(2), m.group(3))
         try:
@@ -178,7 +178,7 @@ def _open_deps(slug: str, body: str) -> bool:
                             "--json", "state"]) or {}).get("state")
         except Exception:  # noqa: BLE001
             return True
-        if state != "CLOSED":
+        if state not in ("CLOSED", "MERGED"):  # a merged PR reports MERGED
             return True
     return False
 
