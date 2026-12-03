@@ -151,6 +151,14 @@ issues[6]["state"] = "CLOSED"
 check("dep closed → dispatched", intake.poll_once() == 1 and names(5) == ["coxd-working"])
 issues[5]["state"] = "CLOSED"
 
+# a dependency on a merged PR: `gh issue view` reports state MERGED
+add(150, body="Depends on #151")
+add(151, labels=())
+check("dep on open PR holds", intake.poll_once() == 0 and "coxd-waiting" in names(150))
+issues[151]["state"] = "MERGED"
+check("dep on merged PR → dispatched", intake.poll_once() == 1 and names(150) == ["coxd-working"])
+issues[150]["state"] = "CLOSED"
+
 # zero-width stripped
 add(7, body="Fix\u200b the\u202e bug\ufeff", title="Ti\u200btle")
 intake.poll_once()
@@ -283,7 +291,7 @@ check("unsized ready exact old signature",
       len(dispatch_calls) == 1
       and len(dispatch_calls[-1][0]) == 2
       and dispatch_calls[-1][1] == {})
-issues[50]["state"] = "CLOSED"
+issues[150]["state"] = "CLOSED"
 
 # coxd-ready with size:small -> size passed and stored
 add(51, labels=("coxd-ready", "size:small"))
