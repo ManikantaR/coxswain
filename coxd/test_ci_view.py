@@ -534,7 +534,8 @@ def test_api_ci_and_html() -> None:
     assert "setCiOpen" not in html
     # loadCi is only started from setView, and only for the ci view
     sv = html.split("function setView(v){")[1].split("window.addEventListener('hashchange'")[0]
-    assert "ciOpen=v==='ci'" in sv and "if(ciOpen){loadCi();ciTimer=setInterval(loadCi,15000)}" in sv
+    assert "ciOpen=v==='ci'" in sv
+    assert "if(ciOpen){loadCi();ciTimer=setInterval(loadCi,15000)}" in sv
     assert "id=ciwrap" in html
     assert "renderCi" in html
     assert "runners not visible" in html

@@ -1558,7 +1558,7 @@ h+='</div>'}
 el.innerHTML=h}
 let ciOpen=false,ciTimer=null,curView=null;
 const VIEWS=['inbox','ci','spend'];
-function viewFromHash(){const v=String(location.hash||'').replace(/^#\/?/,'').toLowerCase();return VIEWS.includes(v)?v:'inbox'}
+function viewFromHash(){const v=String(location.hash||'').replace(/^#\\/?/,'').toLowerCase();return VIEWS.includes(v)?v:'inbox'}
 function setTabBadge(v,n){const el=document.getElementById('tb-'+v);if(!el)return;n=Number(n)||0;el.hidden=n<=0;el.textContent=n>99?'99+':String(n)}
 // Badge = repos with a stuck/failed verdict (verdicts land in a later issue; absent field -> 0). Accepts verdict as a string or {state}.
 function ciBadgeCount(d){const rs=d&&Array.isArray(d.repos)?d.repos:[];let n=0;for(const r of rs){if(!r||typeof r!=='object')continue;const v=r.verdict,st=v&&typeof v==='object'?v.state:v;if(st==='stuck'||st==='failed')n++}return n}

@@ -205,18 +205,22 @@ assert "getElementById('cib')" not in H and "setCiOpen" not in H
 assert "height:calc(56px + env(safe-area-inset-bottom))" in H
 assert "@media(min-width:900px){#tabs{top:52px" in H and "width:180px" in H
 assert "viewFromHash" in H and "hashchange" in H and "VIEWS.includes(v)?v:'inbox'" in H
-assert "setView(viewFromHash());" in H and H.index("setView(viewFromHash());") < H.index("\nstartWatch();")
+boot = "setView(viewFromHash());"
+assert boot in H and H.index(boot) < H.index("\nstartWatch();")
 # dispatch FAB clears the tab bar
 assert "bottom:calc(72px + env(safe-area-inset-bottom))" in H
 # group labels in order
-labels = [l for _, l in re.findall(r"\['(\w+)','([^']+)'\]", H.split("const GROUPS=[")[1].split("];")[0])]
-assert labels == ["Needs you", "Ready to merge", "Waiting on your Mac", "Running", "Queued", "Recent"], labels
+grp_src = H.split("const GROUPS=[")[1].split("];")[0]
+labels = [lab for _, lab in re.findall(r"\['(\w+)','([^']+)'\]", grp_src)]
+want_labels = ["Needs you", "Ready to merge", "Waiting on your Mac", "Running", "Queued", "Recent"]
+assert labels == want_labels, labels
 # view containers
 body = H.split("<body>")[1].split("<script>")[0]
 vin = body.split("<div id=v-inbox")[1].split("<div id=v-ci")[0]
 vci = body.split("<div id=v-ci")[1].split("<div id=v-spend")[0]
 vsp = body.split("<div id=v-spend")[1].split("<nav id=tabs")[0]
-assert "id=board" in vin and "id=ciwrap" not in vin and "id=mspend" not in vin and "id=nextup" in vin
+assert "id=board" in vin and "id=nextup" in vin
+assert "id=ciwrap" not in vin and "id=mspend" not in vin
 assert "id=ciwrap" in vci and "id=board" not in vci
 for need in ("id=mspend", "id=scwrap", "id=agycmp"):
     assert need in vsp and need not in vin, need
@@ -243,7 +247,8 @@ if shutil.which("node"):
         "T({state:'working',active:true}),T({state:'queued'}),T({state:'landed'}),T({state:'pr_ready',needs_you:false,archived:true})].map(inboxGroup),",
         "b0:ciBadgeCount(undefined),b1:ciBadgeCount({}),b2:ciBadgeCount({repos:[{slug:'a/b'},null,{verdict:null}]}),",
         "b3:ciBadgeCount({repos:[{verdict:'stuck'},{verdict:{state:'failed'}},{verdict:{state:'ok'}},{verdict:'healthy'}]}),",
-        "n:nextUpRest({ready:[{id:'task-test-1'},{id:'task-test-2'}],waiting:[{id:'w'}]},[T({state:'waiting_agy',agy_cmd:'agy-next task-test-1'})]),",
+        "n:nextUpRest({ready:[{id:'task-test-1'},{id:'task-test-2'}],waiting:[{id:'w'}]},",
+        "[T({state:'waiting_agy',agy_cmd:'agy-next task-test-1'})]),",
         "n0:nextUpRest(null,[])};",
         "console.log(JSON.stringify(out))",
     ])

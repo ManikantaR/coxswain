@@ -344,7 +344,8 @@ def test_escaping_and_readonly() -> None:
         and "esc(t.agy_wait)" in html
         and "function copyCmd(btn)" in html,
     )
-    # one place for "Ready to run": the task card carries agy_cmd + Copy; the strip skips rows that have a card
+    # one place for "Ready to run": the task card carries agy_cmd + Copy;
+    # the strip skips rows that have a card
     check(
         "agy_cmd + Copy live on the waiting_agy task card, not duplicated in the strip",
         "if(t.state==='waiting_agy'&&t.agy_cmd){h+='<div class=agybox>" in html
