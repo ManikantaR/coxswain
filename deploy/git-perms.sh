@@ -28,7 +28,14 @@ harden_git_dir() {
     # itself, which git's lock-and-rename updates need. The pinned names are excluded;
     # hooks/ is a directory and is not matched.
     find "$g" -maxdepth 1 -type f ! -name config ! -name config.worktree ! -name commondir \
-        -exec chown "$u" {} +
+        ! -name FETCH_HEAD -exec chown "$u" {} +
+    # FETCH_HEAD is opened in place (O_CREAT, no rename) by both root and the worker.
+    # With fs.protected_regular=2 (the NAS kernel default) such an open in a sticky,
+    # group-writable directory is refused unless the file belongs to the opener or to
+    # the directory owner, even for root. Owned by the directory owner, both can open it.
+    [ -f "$g/FETCH_HEAD" ] || { rm -rf "$g/FETCH_HEAD"; : > "$g/FETCH_HEAD"; }
+    chown "${ro%%:*}:$wg" "$g/FETCH_HEAD"
+    chmod 664 "$g/FETCH_HEAD"
     chown "${ro%%:*}:$wg" "$g"
     chmod 3775 "$g"
     # Re-create the pins from scratch: a worker-planted one (any type or content) is replaced.

@@ -72,6 +72,8 @@ else
   allowed sh -c "touch $r/.git/FETCH_HEAD.probe && rm $r/.git/FETCH_HEAD.probe"
   # Local fetch (no network needed) writes FETCH_HEAD at the .git root as the worker.
   allowed git -C "$r" fetch . HEAD
+  # ...and root can still write FETCH_HEAD afterwards (fs.protected_regular in the sticky root).
+  git -C "$r" fetch . HEAD >/dev/null 2>&1 && ok "root fetch after worker fetch" || bad "root fetch after worker fetch"
   wt=/work/.smoke-wt
   as git -C "$r" worktree remove --force "$wt" >/dev/null 2>&1
   allowed git -C "$r" worktree add --detach "$wt" HEAD

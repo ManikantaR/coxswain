@@ -69,7 +69,11 @@ def test_harden_git_dir_modes_owners_and_pins(tmp_path):
         assert modules.is_dir()
         for p in [modules, *modules.rglob("*")]:
             assert not stat.S_IMODE(p.stat().st_mode) & 0o022, p
+        fh = (g / "FETCH_HEAD").stat()
+        assert stat.S_IMODE(fh.st_mode) == 0o664
+        assert fh.st_gid == int(env["COXD_GIT_WORKER_GROUP"])
         if os.geteuid() == 0:
+            assert fh.st_uid == 0  # directory owner: both root and worker may open it
             assert hooks.stat().st_uid == 0
             assert modules.stat().st_uid == 0
             assert (g / "HEAD").stat().st_uid == worker_uid
