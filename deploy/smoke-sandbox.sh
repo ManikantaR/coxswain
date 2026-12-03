@@ -39,19 +39,44 @@ else
   bad "cannot read $mi to check data mounts"
 fi
 [ "${SMOKE_MOUNTS_ONLY:-}" = 1 ] && { [ $fail = 0 ] && echo "ALL OK" || { echo "SOME CHECKS FAILED"; exit 1; }; exit 0; }
-[ "${SMOKE_MOUNTS_ONLY:-}" = 1 ] && { [ $fail = 0 ] && echo "ALL OK" || { echo "SOME CHECKS FAILED"; exit 1; }; exit 0; }
 denied cat "$COXD_HOME/coxd.sqlite"
 denied ls "$COXD_HOME/repos"
 denied sh -c "echo x > $COXD_HOME/probe"
 denied cat /proc/1/environ
 denied ls /root
-denied sh -c 'echo x >> /repo/MoneyPulse/.git/config'
-denied sh -c 'touch /repo/MoneyPulse/.git/hooks/pre-push'
 [ -e /var/run/docker.sock ] && bad "docker.sock is mounted" || ok "no docker.sock"
 [ -d /volume1/docker ] && bad "/volume1/docker is mounted" || ok "no /volume1/docker"
 allowed sh -c 'touch /work/.probe && rm /work/.probe'
-allowed git -C /repo/MoneyPulse log -1 --format=%h
 allowed test -r "/home/$u/.claude"
 [ "$(as id -u)" = "$(id -u "$u")" ] && ok "worker uid is $(id -u "$u")" || bad "uid switch failed"
+# Git boundary on the first target repo: the .git root is root:worker 3775, so the worker
+# can fetch/worktree/commit with no manual chmod, but cannot touch config or hooks.
+r=$(ls -d /repo/*/.git 2>&1 | head -1); r=${r%/.git}
+if [ ! -d "$r/.git" ]; then
+  bad "no target repo under /repo to check the git boundary"
+else
+  denied sh -c "echo x >> $r/.git/config"
+  denied rm -f "$r/.git/config"
+  denied sh -c "echo x > $r/.git/hooks/pre-commit"
+  denied sh -c "touch $r/.git/hooks/pre-push"
+  denied rm -f "$r/.git/commondir"
+  denied sh -c "echo x > $r/.git/config.worktree"
+  denied rm -f "$r/.git/config.worktree"
+  denied sh -c "echo /work > $r/.git/commondir"
+  denied sh -c "mv $r/.git/hooks $r/.git/hooks.x"
+  denied sh -c "rm -rf $r/.git/hooks"
+  denied sh -c "mkdir -p $r/.git/modules/x && echo x > $r/.git/modules/x/config"
+  denied sh -c "mv $r/.git/modules $r/.git/modules.x"
+  allowed git -C "$r" log -1 --format=%h
+  allowed sh -c "touch $r/.git/index.lock && rm $r/.git/index.lock"
+  allowed sh -c "touch $r/.git/FETCH_HEAD.probe && rm $r/.git/FETCH_HEAD.probe"
+  # Local fetch (no network needed) writes FETCH_HEAD at the .git root as the worker.
+  allowed git -C "$r" fetch . HEAD
+  wt=/work/.smoke-wt
+  as git -C "$r" worktree remove --force "$wt" >/dev/null 2>&1
+  allowed git -C "$r" worktree add --detach "$wt" HEAD
+  as git -C "$r" worktree remove --force "$wt" >/dev/null 2>&1
+  as git -C "$r" worktree prune >/dev/null 2>&1
+fi
 coxd-claude --version >/dev/null 2>&1 && ok "coxd-claude runs" || bad "coxd-claude does not run"
 [ $fail = 0 ] && echo "ALL OK" || { echo "SOME CHECKS FAILED"; exit 1; }

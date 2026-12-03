@@ -810,8 +810,10 @@ def agy_tokens_trailer(worktree: str | Path, sha: str) -> int | None:
     if not worktree or not sha:
         return None
     try:
-        r = _git(Path(worktree), "log", "-1",
-                 "--format=%(trailers:key=Agy-Tokens,valueonly)", sha)
+        # The worker owns the worktree (and can repoint its git config), so read it as the worker.
+        r = sandbox.run_in_worktree(
+            ["git", "log", "-1", "--format=%(trailers:key=Agy-Tokens,valueonly)", sha],
+            Path(worktree))
     except (OSError, subprocess.SubprocessError):
         return None
     if r.returncode != 0:
