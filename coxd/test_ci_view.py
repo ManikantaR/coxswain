@@ -529,7 +529,12 @@ def test_api_ci_and_html() -> None:
     html_resp = client.get("/")
     assert html_resp.status_code == 200
     html = html_resp.text
-    assert "id=cib" in html
+    assert 'data-view=ci' in html and 'href="#ci"' in html
+    assert "id=cib " not in html and "id=cib>" not in html and "getElementById('cib')" not in html
+    assert "setCiOpen" not in html
+    # loadCi is only started from setView, and only for the ci view
+    sv = html.split("function setView(v){")[1].split("window.addEventListener('hashchange'")[0]
+    assert "ciOpen=v==='ci'" in sv and "if(ciOpen){loadCi();ciTimer=setInterval(loadCi,15000)}" in sv
     assert "id=ciwrap" in html
     assert "renderCi" in html
     assert "runners not visible" in html
