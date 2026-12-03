@@ -144,3 +144,48 @@ age_row = next(r for r in age_payload["tasks"] if r["id"] == "ar-age")
 assert age_row["archived"] is True and age_row["needs_you"] is False, age_row
 assert age_row["active"] is False, age_row
 print("ok test_board archived")
+
+# --- Board UX 1/5: one-line header + System sheet ---
+# The System sheet / spend strip render from snapshot fields; the contract they rely on:
+sn = board._tasks_payload()
+assert sn["tz"] and {"at", "taken"} <= set(sn["intake"]), sn["intake"]
+assert {"text", "level"} <= set(sn["pii"]), sn["pii"]
+assert {"mtd", "limit", "banner"} <= set(sn["spend"]), sn["spend"]
+import intake as _intake  # noqa: E402
+
+_saved_status = dict(_intake._status)
+try:
+    _intake._status.update(at=1700000000.0, taken=3)
+    assert board._tasks_payload()["intake"]["taken"] == 3
+    assert board._tasks_payload()["intake"]["at"] == 1700000000.0
+finally:
+    _intake._status.clear()
+    _intake._status.update(_saved_status)
+
+H = board._HTML
+hdr = H.split("<header>")[1].split("</header>")[0]
+for gone in ("id=pi", "id=pd", "id=pm", "id=fb", "id=rb", "id=lf", "id=cib", "id=pn"):
+    assert gone not in hdr, gone  # nothing but the one-line essentials in the header
+for keep in ("id=conn", "id=hostchip", "id=pa", "id=nb", "id=sysb"):
+    assert keep in hdr, keep
+assert 'id=sysb aria-label="System"' in hdr and "#sysb{width:44px;height:44px" in H
+sheet = H.split("<div id=sys hidden>")[1].split("<section id=dp")[0]
+for need in (
+    "role=dialog", "role=switch", "id=sintake", "id=spii", "id=rb", "id=fconf", "id=rconf",
+):
+    assert need in sheet, need
+# factory/restart use in-page confirms, not window.confirm()/alert()
+sys_js = H.split("// --- System sheet")[1].split("\n", 1)[1]
+sys_js = sys_js.split("document.getElementById('ryes').onclick")[0]
+assert "confirm(" not in sys_js and "alert(" not in sys_js
+assert "Escape" in sys_js and "aria-expanded" in sys_js
+# floating Dispatch on narrow screens, 44px touch targets, no page-level horizontal scroll
+assert "@media(max-width:640px){#nb{position:fixed" in H
+assert "min-height:44px" in H and "html{overflow-x:hidden}" in H
+assert "height:52px" in H.split("header{position:sticky")[1].split("}")[0]
+# spend: one-line strip + collapsed details; stale/live connection states; intake uses the board tz
+assert "id=spline" in H and "<details id=spdet hidden>" in H
+assert "<details id=spdet hidden open" not in H
+assert "'stale '+age+'s'" in H and "tx='live'" in H and "tx='offline'" in H
+assert "Last checked '+fmt(" in H and "' of '+f.concurrency" in H
+print("ok test_board header/system sheet")
