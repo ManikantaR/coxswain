@@ -117,4 +117,11 @@ check("hidden for the next round until a new post", row("A1")["agy_status"] is N
 check("post again works", post("A1").status_code == 200 and row("A1")["agy_status"] is not None)
 
 print("FAILED" if fails else "all passed")
-sys.exit(1 if fails else 0)
+
+
+def test_agy_status():  # pytest collects this file too; the checks above ran at import
+    assert not fails
+
+
+if __name__ == "__main__":
+    sys.exit(1 if fails else 0)
