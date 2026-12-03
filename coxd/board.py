@@ -1485,7 +1485,7 @@ if(rsgo)rsgo.onclick=async()=>{const note=rsnote.value.trim();if(!note){rsmsg.te
 try{const r=await(await fetch('/api/task/'+id+'/resume',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({note})})).json();
 if(r.error){rsmsg.textContent='✗ '+r.error;rsgo.disabled=false}else{rsnote.value='';sig=null}}catch(e){rsmsg.textContent='✗ '+e;rsgo.disabled=false}}}
 const nb=document.getElementById('nb'),dp=document.getElementById('dp'),drepo=document.getElementById('drepo'),disslist=document.getElementById('disslist'),dmsg=document.getElementById('dmsg');
-nb.onclick=()=>{dp.hidden=!dp.hidden;if(!dp.hidden)loadRepos()};
+nb.onclick=()=>{if(curView!=='inbox'){dp.hidden=false;loadRepos();location.hash='#inbox';return}dp.hidden=!dp.hidden;if(!dp.hidden)loadRepos()};
 async function loadRepos(){try{const d=await(await fetch('/api/repos')).json();drepo.innerHTML='<option value="">— pick a repo —</option>'+(d.repos||[]).map(r=>'<option value="'+esc(r.path)+'">'+esc(r.name)+'</option>').join('')}catch(e){}}
 document.getElementById('dload').onclick=async()=>{if(!drepo.value){dmsg.textContent='pick a repo';return}dmsg.textContent='loading issues…';try{const d=await(await fetch('/api/issues?repo='+encodeURIComponent(drepo.value))).json();if(d.error){dmsg.textContent='✗ '+d.error;return}if(!(d.issues||[]).length){dmsg.textContent='no open issues';disslist.hidden=true;return}disslist.innerHTML='<option value="">— pick an issue ('+d.issues.length+') —</option>'+d.issues.map(i=>'<option value="'+esc(i.url)+'">#'+i.number+' '+esc(i.title)+'</option>').join('');disslist.hidden=false;dmsg.textContent=''}catch(e){dmsg.textContent='✗ '+e}};
 disslist.onchange=()=>{if(disslist.value)document.getElementById('diss').value=disslist.value};
@@ -1565,7 +1565,7 @@ function ciBadgeCount(d){const rs=d&&Array.isArray(d.repos)?d.repos:[];let n=0;f
 async function loadCi(){try{const r=await fetch('/api/ci');if(!r.ok)throw 0;const d=await r.json();setTabBadge('ci',ciBadgeCount(d));if(ciOpen)renderCi(d)}catch(e){if(ciOpen)document.getElementById('cibody').innerHTML='<div class=empty>Could not load CI status.</div>'}}
 function setView(v){if(!VIEWS.includes(v))v='inbox';const changed=v!==curView;curView=v;for(const n of VIEWS)document.getElementById('v-'+n).hidden=n!==v;for(const a of document.querySelectorAll('#tabs a')){const on=a.dataset.view===v;a.classList.toggle('on',on);if(on)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')}
 ciOpen=v==='ci';if(ciTimer){clearInterval(ciTimer);ciTimer=null}if(ciOpen){loadCi();ciTimer=setInterval(loadCi,15000)}
-if(v==='spend')document.getElementById('spdet').open=true
+if(v==='spend')document.getElementById('spdet').open=true;
 if(changed)window.scrollTo(0,0)}
 window.addEventListener('hashchange',()=>setView(viewFromHash()));
 setView(viewFromHash());
