@@ -32,7 +32,7 @@ def _slug(brief: str, limit: int = 28) -> str:
 
 
 def dispatch(repo_path: str | Path, brief: str, lane: str | None = None,
-             size: str | None = None) -> str:
+             size: str | None = None, title: str | None = None) -> str:
     repo_path = Path(repo_path).expanduser().resolve()
     if not (repo_path / ".git").exists():
         raise ValueError(f"{repo_path} is not a git repo")
@@ -45,5 +45,6 @@ def dispatch(repo_path: str | Path, brief: str, lane: str | None = None,
     if rb:  # compounding lessons first, so the implementer reads them up front (P1)
         brief = f"{rb}\n\n{brief}"
     store.create_task(task_id, repo_name, brief, str(wt),
-                      repo_path=str(repo_path), intent=intent, lane=lane, size=size)
+                      repo_path=str(repo_path), intent=intent, lane=lane, size=size,
+                      title=title)
     return task_id

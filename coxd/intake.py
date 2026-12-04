@@ -246,6 +246,7 @@ def _process_repo(name: str, path: str, label: str = READY) -> int:
                 kw["lane"] = LANE_AGY
             if size is not None:
                 kw["size"] = size
+            kw["title"] = title
             dispatch.dispatch(path, brief, **kw)
             taken += 1
             _relabel(slug, n, add=WORKING, remove=label)

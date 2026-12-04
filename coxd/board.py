@@ -39,7 +39,7 @@ import timeline
 # Every dispatch brief in this project includes a line like
 # "GitHub issue: https://github.com/<owner>/<repo>/issues/<n>" by convention —
 # extract it so the board can link straight to the issue, not just show the title.
-_ISSUE_URL_RE = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/issues/\d+")
+_ISSUE_URL_RE = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/issues/(\d+)")
 import uvicorn
 from sse_starlette.sse import EventSourceResponse
 from starlette.applications import Starlette
@@ -209,6 +209,110 @@ _STATUS_SENTENCES: dict[str, str] = {
     "pii-block": "Blocked by privacy check",
     "streak": "Merge streak updated",
 }
+
+REASON_SENTENCES: dict[str, str] = {
+    "worker-stalled": (
+        "The worker stopped making progress during the checks. "
+        "Resume with a hint, or retry from scratch."
+    ),
+    "worker-error": (
+        "The worker hit an error during implementation. "
+        "Resume with a note, or retry from scratch."
+    ),
+    "review-error": "The review step hit an error. Resume to re-run the review.",
+    "gate-red": (
+        "One or more checks failed. Read the events and resume with a note on how to fix it."
+    ),
+    "review-findings": (
+        "The reviewer found issues to address. Read the findings and resume with a note."
+    ),
+    "review-cap": (
+        "Three review rounds did not converge. Check the open findings and resume with guidance."
+    ),
+    "push-rejected": "Pushing the branch was rejected. Check branch permissions and resume.",
+    "push-error": "Pushing the branch failed. Check remote access and resume.",
+    "pr-error": "Opening the pull request failed. Check GitHub access and resume.",
+    "pii-block": "The privacy scan flagged sensitive data. Check the events, fix it, and resume.",
+    "pii-scan-error": (
+        "The privacy scan could not complete. Check the scanner setup and resume."
+    ),
+    "coxd-error": "An internal error interrupted this task. Check the events, then resume or retry.",
+    "orphaned-on-restart": (
+        "The service restarted while a pull request was already open. "
+        "Check the pull request, then merge, close, or resume."
+    ),
+    "stopped-by-user": "Stopped by you. Resume with a note whenever you want it to continue.",
+    "ci-red": "CI checks failed on the pull request. Check the failing run and resume with a note.",
+    "plan-error": "Writing the plan failed. Resume with a note, or retry from scratch.",
+    "agy-base-error": (
+        "Preparing the handoff branch failed. Check the repository state and retry."
+    ),
+    "agy-push-error": "Pushing the handoff branch failed. Check remote access and retry.",
+    "agy-fetch-error": (
+        "Fetching the handoff branch failed. Check that the branch was pushed and retry."
+    ),
+    "human-resume": "Queued to resume with your note.",
+    "agy-pickup": "Queued to check your pushed handoff branch.",
+    "agy-replan": "Queued to update the plan after main moved.",
+    "agy-claude-fix": "Queued for Claude to apply review fixes.",
+    "auto-rebase": "Rebasing onto the latest main branch.",
+}
+
+_GENERIC_REASON_SENTENCE = "This task needs your attention. Open events for details."
+
+_STATE_STATUS_FALLBACK: dict[str, str] = {
+    "pr_ready": "Checks and review passed. Ready for your merge.",
+    "waiting_agy": "Waiting for you to run the command on your Mac.",
+    "waiting_quota": "Paused due to Claude usage limit. It will resume automatically.",
+    "needs_choice": "Review found items to fix. Choose how to proceed.",
+    "landed": "Pull request merged.",
+    "failed": "This task stopped without completing. Open events for details.",
+    "needs_human": (
+        "This task needs your attention. Open events for details, then resume or retry."
+    ),
+}
+
+
+def reason_sentence(reason: str | None, state: str | None = None) -> str:
+    """Translate a reason code and optional state into one plain-language sentence.
+    Unknown codes fall back to a generic sentence and never echo the raw code."""
+    r = reason.strip() if isinstance(reason, str) else ""
+    if r:
+        if r in REASON_SENTENCES:
+            return REASON_SENTENCES[r]
+        if r.startswith("ci-red"):
+            return REASON_SENTENCES["ci-red"]
+        if r.startswith("usage limit"):
+            return _STATE_STATUS_FALLBACK["waiting_quota"]
+        if r.startswith("run agy-next "):
+            return _STATE_STATUS_FALLBACK["waiting_agy"]
+        if r.startswith("merged as PR #"):
+            return _STATE_STATUS_FALLBACK["landed"]
+    if isinstance(state, str):
+        if state in _STATE_STATUS_FALLBACK:
+            return _STATE_STATUS_FALLBACK[state]
+        if state in _STATE_SENTENCES:
+            return f"{_STATE_SENTENCES[state]}."
+    return _GENERIC_REASON_SENTENCE
+
+
+def task_title(t: dict) -> str:
+    """Return the task's title when non-empty after strip, else fall back to its id."""
+    raw = t.get("title")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return str(t["id"])
+
+
+def _status_text(t: dict, last: str) -> str:
+    state = t.get("state")
+    reason = t.get("reason")
+    if state == "waiting_quota" and last.startswith("Paused:"):
+        return last
+    if state in ("needs_human", "failed", "pr_ready", "waiting_agy", "needs_choice",
+                 "waiting_quota", "landed"):
+        return reason_sentence(reason, state)
+    return last or reason_sentence(reason, state)
 
 
 def _fmt_hhmm(ts) -> str | None:
@@ -580,8 +684,11 @@ def _tasks_payload(show_archived: bool = False, *, fetch_queue: bool = True) -> 
                 agy_wait = _agy_wait_text(qrow.get("blocked_by"))
             else:
                 agy_cmd = qrow.get("cmd") or f"agy-next {t['id']}"
+        last_status = _last_status(evs, t["state"])
         rows.append({
-            "id": t["id"], "repo": t["repo"], "state": t["state"], "reason": t["reason"],
+            "id": t["id"], "title": task_title(t), "repo": t["repo"],
+            "state": t["state"], "reason": t["reason"],
+            "status_text": _status_text(t, last_status),
             "cost": t["cost"], "budget": budget,
             "ci_parity": (lambda p: None if not p or p["ok"] else p)(parity[t["repo"]]),
             "over_budget": scorecard.over_budget(t["cost"], budget),
@@ -599,6 +706,7 @@ def _tasks_payload(show_archived: bool = False, *, fetch_queue: bool = True) -> 
             "waiting_since": info["waiting_since"] if info else None,
             "active": not arch and t["state"] in _ACTIVE, "needs_you": not arch and t["state"] in _NEEDS_YOU,
             "issue_url": issue_match.group(0) if issue_match else None,
+            "issue_num": int(issue_match.group(1)) if issue_match else None,
             "archivable": t["state"] in _MANUAL_ARCHIVABLE,
             "archived": arch,
             "resumable": bool(t.get("session_id")),
@@ -614,7 +722,7 @@ def _tasks_payload(show_archived: bool = False, *, fetch_queue: bool = True) -> 
             "approve_auto": levels.setdefault(
                 t["repo"], registry.merge_level(t["repo"])) == "proposed",
             "deployable": t["state"] == "landed" and _repo_has_deploy(t["repo"]),
-            "last": _last_status(evs, t["state"]),
+            "last": last_status,
             "timing": timeline.derive(t, evs, now),
             "models": (info["models"] if is_agy else
                        _plan_claude_models(evs, pinfo["plan_model"]) if pinfo else
@@ -1225,7 +1333,16 @@ h1{font-size:15px;margin:0;min-width:0}.pill{font-size:12px;color:var(--dim);bac
 .row{display:flex;gap:10px;align-items:center}.badge{font-size:11px;font-weight:600;padding:2px 8px;border-radius:6px;text-transform:uppercase}
 .b-work{background:#10233b;color:#6cb6ff}.b-warn{background:#2a2110;color:var(--warn)}.b-ok{background:#0f2417;color:var(--ok)}.b-bad{background:#2b1213;color:var(--bad)}.b-arch{background:#222;color:#888}.was{font-size:11px;color:var(--dim)}
 .tid{font-weight:600;word-break:break-all}.meta{color:var(--dim);font-size:12px;margin-top:2px}.last{font-size:12.5px;margin-top:6px;color:var(--fg);opacity:.85}
-.agychoice ul{margin:6px 0;padding-left:18px}.chip{border-radius:8px;padding:1px 7px;font-size:11px;color:#fff;background:#888}.chip.sev-critical{background:#c0392b}.chip.sev-major{background:#d68910}.chip.sev-minor{background:#7f8c8d}.chip.budget{background:#b8860b;color:#fff}.lane{border-radius:4px;padding:1px 6px;font-size:10px;font-weight:700;letter-spacing:.5px;color:#fff;background:#555}.lane.agy{background:#138d90}.agybox{border:2px solid #138d90;border-radius:8px;padding:10px;margin:8px 0}.agybox code{display:block;font-family:ui-monospace,monospace;font-size:14px;padding:6px;background:#0006;margin:6px 0;user-select:all}.agyplan{white-space:normal;max-height:300px;overflow:auto;padding:6px;border:1px solid #444;margin-top:6px;font-size:12px}.agyplan pre{background:#0006;padding:6px;overflow:auto}.agyc{font-size:15px;padding:10px 16px;flex:1}.agyc small{font-size:11px;opacity:.8}
+.ctop{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.cost{font-size:12px;color:var(--dim);margin-left:auto}
+.ctitle{display:flex;align-items:flex-start;justify-content:space-between;gap:8px;width:100%;margin:6px 0 0;padding:4px 0;border:0;background:none;color:var(--fg);text-align:left;font-size:15px;font-weight:600;line-height:1.35;white-space:normal;word-break:break-word;overflow-wrap:anywhere}.ctitle:hover{color:#fff}.chev{flex:0 0 auto;color:var(--dim);font-size:13px;padding-top:2px}
+.cprog{display:flex;align-items:center;gap:6px;margin-top:8px;font-size:12px;color:var(--dim);flex-wrap:wrap}.cdots{display:inline-flex;align-items:center;gap:4px}.cdot-s{width:8px;height:8px;border-radius:50%;background:var(--line);display:inline-block}.cdot-s.done{background:var(--ok)}.cdot-s.active{background:var(--acc)}.cdot-s.error{background:var(--bad)}
+.stxt{font-size:13px;line-height:1.45;margin-top:6px;color:var(--fg);opacity:.9;overflow-wrap:anywhere}
+.cact{margin-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}.pbtn{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:44px;padding:8px 14px;border-radius:8px;font-weight:600;font-size:14px;background:var(--acc);border:1px solid var(--acc);color:#fff;text-decoration:none;cursor:pointer;margin-top:0}.pbtn:hover{filter:brightness(1.08)}
+.cdet{margin-top:12px;padding-top:12px;border-top:1px solid var(--line);display:grid;gap:10px}.cdet[hidden]{display:none}
+.vpipe{display:grid;gap:4px}.vstep{display:flex;flex-direction:row;align-items:center;gap:10px;font-size:12.5px;text-transform:none;color:var(--dim);padding:4px 6px;border-radius:6px;cursor:pointer}.vstep .dot{margin-bottom:0;flex:0 0 auto}.vstep .vlbl{font-weight:600}.vstep .mdl{display:inline;margin-left:auto;font-size:11.5px;color:var(--dim)}
+.idrow{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.slug{font-family:ui-monospace,monospace;font-size:12px;color:var(--dim);background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:4px 8px;max-width:100%;overflow:hidden;text-overflow:ellipsis}.cidb{margin-top:0;padding:4px 10px;font-size:12px}
+.dacts{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.dacts button{margin-top:0}button.danger{background:#2b1213;border-color:#7a2628;color:var(--bad)}.spconf button.danger{background:#b3261e;border-color:#b3261e;color:#fff}.spmsg{font-size:12px;color:var(--dim)}
+.agychoice ul{margin:6px 0;padding-left:18px}.chip{border-radius:8px;padding:1px 7px;font-size:11px;color:#fff;background:#888}.chip.sev-critical{background:#c0392b}.chip.sev-major{background:#d68910}.chip.sev-minor{background:#7f8c8d}.chip.budget{background:#b8860b;color:#fff}.lane{border-radius:4px;padding:1px 6px;font-size:10px;font-weight:700;letter-spacing:.5px;color:#fff;background:#555}.lane.agy{background:#138d90}.agybox{border:1px solid #138d90;border-radius:8px;padding:8px 10px;margin-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}.agybox code{flex:1 1 200px;min-width:0;overflow-x:auto;font-family:ui-monospace,monospace;font-size:13px;padding:6px 8px;background:#0006;border-radius:6px;margin:0;user-select:all}.agyplan{white-space:normal;max-height:300px;overflow:auto;padding:6px;border:1px solid #444;margin-top:6px;font-size:12px}.agyplan pre{background:#0006;padding:6px;overflow:auto}.agyc{font-size:15px;padding:10px 16px;flex:1}.agyc small{font-size:11px;opacity:.8}
 #scwrap{border-bottom:1px solid var(--line);background:var(--panel)}#scorecard summary{cursor:pointer;font-weight:600;user-select:none}
 #agycmp{border-bottom:1px solid var(--line);background:var(--panel)}#agycmpd summary{cursor:pointer;font-weight:600;user-select:none}.acgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px;margin-top:8px}.acblk{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px}.acblk h4{margin:0 0 6px;font-size:12px;text-transform:uppercase;color:var(--dim)}.actbl{width:100%;border-collapse:collapse;font-size:12px}.actbl th,.actbl td{padding:3px 6px;border-bottom:1px solid var(--line);text-align:right}.actbl th:first-child,.actbl td:first-child{text-align:left;color:var(--dim)}.acspark{display:inline-flex;gap:2px;vertical-align:middle}.acdot{display:inline-block;width:8px;height:8px;border-radius:2px}.acdot.ac-ok{background:var(--ok)}.acdot.ac-fix{background:var(--warn)}.acdot.ac-bad{background:var(--bad)}.achint-ok{background:#0f2417;color:var(--ok);border-color:var(--ok)}.achint-warn{background:#2a2110;color:var(--warn);border-color:var(--warn)}.achint-dim{background:var(--bg);color:var(--dim);border-color:var(--line)}
 .sctbl{width:100%;border-collapse:collapse;font-size:12px;margin-top:8px}.sctbl th,.sctbl td{text-align:right;padding:4px 6px;border-bottom:1px solid var(--line)}.sctbl th:first-child,.sctbl td:first-child,.sctbl th:nth-child(2),.sctbl td:nth-child(2){text-align:left}.sctbl tr.sctot td{font-weight:600;border-top:2px solid var(--line)}
@@ -1324,7 +1441,7 @@ header>#hostchip{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsi
 </div>
 <nav id=tabs aria-label=Views><a href="#inbox" data-view=inbox><span class=ti aria-hidden=true>✉</span><span class=tl>Inbox</span><b class=tbadge id=tb-inbox hidden></b></a><a href="#ci" data-view=ci><span class=ti aria-hidden=true>⚙</span><span class=tl>CI</span><b class=tbadge id=tb-ci hidden></b></a><a href="#spend" data-view=spend><span class=ti aria-hidden=true>$</span><span class=tl>Spend</span></a></nav>
 <script>
-const open=new Set(),esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));const planOpen=new Set(),cardKeys=new Map();let STAGES=['implement','gate','review','merge'],sig=null,spSig=null,scSig=null;
+const open=new Set(),expanded=new Set(),esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));const planOpen=new Set(),cardKeys=new Map();let STAGES=['implement','gate','review','merge'],sig=null,spSig=null,scSig=null;
 const UNK_LABEL='before model tracking',UNK_TIP='older result events have no model data';
 const STAGE_TIP=[
  'IMPLEMENT — the worker (Claude) writes code in an isolated git worktree and commits. It never pushes; the control plane does that later.',
@@ -1333,9 +1450,14 @@ const STAGE_TIP=[
  'MERGE — pushes the branch, opens the PR, then watches its CI checks: known flakes get auto-retried (up to 2x), a real-looking failure or one touching e2e/test files stops for you. Passing CI still waits for YOUR merge click — that\\'s the one standing human gate.',
 ];
 const PLAN_TIP='PLAN — a planner model reads the repo and writes the implementation plan the worker then follows (plan_first). Its model and cost are shown here; View plan expands the plan itself.';
-const BADGE={queued:['b-work','queued'],provisioning:['b-work','provisioning'],working:['b-work','working'],gating:['b-work','gating'],fixing:['b-work','fixing'],reviewing:['b-work','reviewing'],shipping:['b-work','shipping'],'ci-watching':['b-work','watching CI'],pr_ready:['b-warn','ready to merge'],needs_human:['b-warn','needs you'],landed:['b-ok','landed'],waiting_quota:['b-warn','waiting quota'],planning:['b-work','planning'],waiting_agy:['b-warn','needs you'],needs_choice:['b-warn','choose']};
-function pipe(st,models,names,notes,planFirst){models=models||{};notes=notes||{};const ST=names||STAGES,AG=!!names&&!planFirst;let h='<div class=pipe>';for(let k=0;k<ST.length;k++){let c,ic;if(k<st.i){c='done';ic='✓'}else if(k===st.i){c=st.status==='done'?'done':st.status==='error'?'error':'active';ic=st.status==='error'?'✕':(c==='done'?'✓':k+1)}else{c='';ic=k+1}
-h+='<div class="step '+c+'"'+(AG?'':' data-stage="'+(planFirst?k-1:k)+'" title="'+esc(planFirst?(k?STAGE_TIP[k-1]:PLAN_TIP):STAGE_TIP[k])+'"')+'><span class=dot>'+ic+'</span>'+ST[k]+(AG&&k===1?'<span class=mdl>you'+(notes[1]?' · '+esc(notes[1]):'')+'</span>':models[k]?'<span class=mdl>'+esc(models[k])+'</span>':'')+'</div>';if(k<ST.length-1)h+='<span class="seg'+(k<st.i?' on':'')+'"></span>'}return h+'</div>'}
+const STAGE_LABEL={plan:'Plan',implement:'Implement',agy:'agy',gate:'Checks',review:'Review',merge:'Merge',pr:'PR'};
+const BADGE={queued:['b-work','○ queued'],provisioning:['b-work','⚙ setup'],working:['b-work','● working'],gating:['b-work','● checks'],fixing:['b-work','↻ fixing'],reviewing:['b-work','◎ review'],shipping:['b-work','↑ shipping'],'ci-watching':['b-work','◎ CI'],pr_ready:['b-ok','✓ ready'],needs_human:['b-warn','! needs you'],landed:['b-ok','✓ merged'],waiting_quota:['b-warn','⏸ quota'],planning:['b-work','✎ planning'],waiting_agy:['b-warn','▸ run agy'],needs_choice:['b-warn','? choose']};
+function midTrunc(s,n){s=String(s||'');n=n||30;if(s.length<=n)return s;const a=Math.ceil((n-1)/2),b=Math.floor((n-1)/2);return s.slice(0,a)+'…'+s.slice(s.length-b)}
+function compactPipe(st,names){const ST=names||STAGES;let dots='';for(let k=0;k<ST.length;k++){let c='';if(k<st.i)c='done';else if(k===st.i)c=st.status==='done'?'done':st.status==='error'?'error':'active';dots+='<span class="cdot-s'+(c?' '+c:'')+'"></span>'}const cur=ST[st.i]||ST[0]||'';const lbl=STAGE_LABEL[cur]||cur;return '<div class=cprog><span class=cdots aria-hidden=true>'+dots+'</span><span>'+esc(lbl)+' · step '+(st.i+1)+' of '+ST.length+'</span></div>'}
+function vpipe(st,models,names,notes,planFirst){models=models||{};notes=notes||{};const ST=names||STAGES,AG=!!names&&!planFirst;let h='<div class=vpipe>';for(let k=0;k<ST.length;k++){let c,ic;if(k<st.i){c='done';ic='✓'}else if(k===st.i){c=st.status==='done'?'done':st.status==='error'?'error':'active';ic=st.status==='error'?'✕':(c==='done'?'✓':k+1)}else{c='';ic=k+1}const lbl=STAGE_LABEL[ST[k]]||ST[k];
+h+='<div class="step vstep '+c+'"'+(AG?'':' data-stage="'+(planFirst?k-1:k)+'" title="'+esc(planFirst?(k?STAGE_TIP[k-1]:PLAN_TIP):STAGE_TIP[k])+'"')+'><span class=dot>'+ic+'</span><span class=vlbl>'+esc(lbl)+'</span>'+(AG&&k===1?'<span class=mdl>you'+(notes[1]?' · '+esc(notes[1]):'')+'</span>':models[k]?'<span class=mdl>'+esc(models[k])+'</span>':'')+'</div>'}return h+'</div>'}
+function prNumOf(u){const m=u&&String(u).match(/\\/pull\\/(\\d+)/);return m?m[1]:null}
+function cardAge(t){const m=t.timing;if(!m||typeof m!=='object')return '';if(t.state==='queued'&&num(m.queued_at))return 'queued '+dur(Date.now()/1000-m.queued_at);if(m.in_progress&&num(m.started_at)&&t.state!=='waiting_quota')return dur(Date.now()/1000-m.started_at);if(num(m.finished_at))return ago(m.finished_at);if(num(m.started_at))return ago(m.started_at);if(num(m.queued_at))return ago(m.queued_at);return ''}
 let LANE='all',REPOS=new Set(),showArchived=false,LAST=null;
 function mdHtml(src){const out=[];let code=false,list=false;const inl=x=>esc(x).replace(/`([^`]+)`/g,'<code style="display:inline;padding:0;margin:0;background:none">$1</code>').replace(/[*][*]([^*]+)[*][*]/g,'<b>$1</b>');
 for(const ln of String(src||'').split('\\n')){if(/^```/.test(ln)){if(code){out.push('</pre>');code=false}else{if(list){out.push('</ul>');list=false}out.push('<pre>');code=true}continue}
@@ -1354,8 +1476,8 @@ function applyFilters(tasks,f){return tasks.filter(t=>(f.archived||!t.archived)&
 function filterCounts(tasks,f){const vis=tasks.filter(t=>f.archived||!t.archived),ln=t=>t.lane==='agy'?'agy':'claude',inR=t=>!f.repos.length||f.repos.includes(t.repo),inL=t=>f.lane==='all'||ln(t)===f.lane;const lane={all:0,claude:0,agy:0},repos={};for(const t of vis){if(inR(t)){lane.all++;lane[ln(t)]++}if(inL(t)&&t.repo)repos[t.repo]=(repos[t.repo]||0)+1}return{total:vis.length,shown:vis.filter(t=>inR(t)&&inL(t)).length,lane,repos,needs_you:vis.filter(t=>t.needs_you).length,active:vis.filter(t=>t.active).length}}
 function parseFilters(search){const p=new URLSearchParams(search||''),l=p.get('lane');return{lane:l==='claude'||l==='agy'?l:'all',repos:Array.from(new Set((p.get('repo')||'').split(',').map(x=>x.trim()).filter(Boolean))),archived:p.get('archived')==='1'}}
 function buildQuery(f){const q=[];if(f.lane&&f.lane!=='all')q.push('lane='+encodeURIComponent(f.lane));if(f.repos&&f.repos.length)q.push('repo='+f.repos.map(encodeURIComponent).join(','));if(f.archived)q.push('archived=1');return q.length?'?'+q.join('&'):''}
-function cardKey(t){return JSON.stringify([t.lane,t.agy_pickup,t.claude_split,t.claude_total,t.waiting_since&&Math.floor(Date.now()/60000),t.agy_status&&[t.agy_status.ts,Math.floor(Date.now()/10000)],t.state,t.reason,t.archived,t.cost,t.over_budget,t.ci_parity&&t.ci_parity.note,t.plan_cost,t.plan_md&&t.plan_md.length,t.models,t.last,t.issue_url,t.resume_at,t.agy_round,t.quota_wait_at,t.timing&&[t.timing.started_at,t.timing.queued_at,t.timing.finished_at,t.timing.in_progress,t.timing.review_rounds,Math.floor((t.timing.paused_quota_s||0)/60)],t.agy_cmd,t.agy_wait,t.agy_usage,t.needs_you,t.choice,t.pr_url,t.deployable,t.approve_auto,t.archivable,t.resumable,t.stage,t.stages,t.active,t.budget,t.repo])}
-function cardBusy(el){const a=document.activeElement;if(a&&el.contains(a)){const n=String(a.tagName||'').toUpperCase();if(n==='INPUT'||n==='TEXTAREA'||n==='SELECT'||a.isContentEditable)return true}const rn=el.querySelector('.rsnote');if(rn&&String(rn.value||'')!=='')return true;return !!el.querySelector('.agyb[data-copied]')}
+function cardKey(t){return JSON.stringify([t.title,t.status_text,t.issue_num,(typeof expanded!=='undefined'&&expanded.has(t.id)),t.lane,t.agy_pickup,t.claude_split,t.claude_total,t.waiting_since&&Math.floor(Date.now()/60000),t.agy_status&&[t.agy_status.ts,Math.floor(Date.now()/10000)],t.state,t.reason,t.archived,t.cost,t.over_budget,t.plan_cost,t.plan_md&&t.plan_md.length,t.models,t.last,t.issue_url,t.resume_at,t.agy_round,t.quota_wait_at,t.timing&&[t.timing.started_at,t.timing.queued_at,t.timing.finished_at,t.timing.in_progress,t.timing.review_rounds,Math.floor((t.timing.paused_quota_s||0)/60)],t.agy_cmd,t.agy_wait,t.agy_usage,t.needs_you,t.choice,t.pr_url,t.deployable,t.approve_auto,t.archivable,t.resumable,t.stage,t.stages,t.active,t.budget,t.repo])}
+function cardBusy(el){const a=document.activeElement;if(a&&el.contains(a)){const n=String(a.tagName||'').toUpperCase();if(n==='INPUT'||n==='TEXTAREA'||n==='SELECT'||a.isContentEditable)return true}const rn=el.querySelector('.rsnote');if(rn&&String(rn.value||'')!=='')return true;const sc=el.querySelector('.spconf');if(sc&&!sc.hidden)return true;return !!(el.querySelector('.agyb[data-copied]')||el.querySelector('.cidb[data-copied]'))}
 // Inbox view (issue #176): one first-match-wins group per task. pr_ready and waiting_agy are
 // needs_you states server-side but get their own labelled groups; the rest of needs_you is 'needs'.
 const GROUPS=[['needs','Needs you'],['ready','Ready to merge'],['mac','Waiting on your Mac'],['running','Running'],['queued','Queued'],['recent','Recent']];
@@ -1366,10 +1488,12 @@ function renderNextUp(q){const el=document.getElementById('nextup');const rdy=(q
 function agyLiveHtml(a){const age=Math.max(0,Math.floor(Date.now()/1000-a.ts));if(age>=120)return '<div class="meta agylive">agy idle</div>';const m=Math.floor(a.elapsed_s/60);return '<div class="meta agylive">agy: '+esc(a.action)+' · step '+a.step+' · '+m+'m · '+Math.round(a.tokens/1000)+'k tokens · updated '+age+'s ago</div>'}
 function planL(t){return planOpen.has(t.id)?'Hide plan':'View plan'}
 function planH(t){return planOpen.has(t.id)?'':' hidden'}
-function planCardHtml(t){return t.lane==='claude'&&t.plan_md?'<div class=meta><button class=planb>'+planL(t)+'</button><div class=agyplan'+planH(t)+'>'+mdHtml(t.plan_md)+'</div></div>':''}
-function agyCardHtml(t){let h='';const sp=t.claude_split;
-if(t.state==='waiting_agy'&&t.agy_cmd){h+='<div class=agybox><b>Your turn: run on your Mac</b><code>'+esc(t.agy_cmd)+'</code><button class=agyb data-cmd="'+esc(t.agy_cmd)+'">Copy</button> <button class=planb>'+planL(t)+'</button><div class=agyplan'+planH(t)+'>'+mdHtml(t.plan_md)+'</div></div>'}
-else if(t.state==='waiting_agy'&&t.agy_wait){h+='<div class=agybox><div class=meta>'+esc(t.agy_wait)+'</div><button class=planb>'+planL(t)+'</button><div class=agyplan'+planH(t)+'>'+mdHtml(t.plan_md)+'</div></div>'}
+function planCardHtml(t){return t.plan_md?'<div class=meta><button type=button class=planb>'+planL(t)+'</button><div class=agyplan'+planH(t)+'>'+mdHtml(t.plan_md)+'</div></div>':''}
+function agyCardHtml(t){let h='';
+if(t.state==='waiting_agy'&&t.agy_cmd){h+='<div class=agybox><code>'+esc(t.agy_cmd)+'</code><button type=button class="agyb pbtn" data-cmd="'+esc(t.agy_cmd)+'">Copy</button></div>'}
+else if(t.state==='waiting_agy'&&t.agy_wait){h+='<div class=agybox><div class=meta>'+esc(t.agy_wait)+'</div></div>'}
+return h}
+function agyDetailHtml(t){let h='';const sp=t.claude_split;
 if(t.state==='waiting_agy'&&t.agy_status)h+=agyLiveHtml(t.agy_status);
 if(t.agy_pickup)h+='<div class=meta>picked up your push '+esc(t.agy_pickup.sha)+' at '+new Date(t.agy_pickup.ts*1000).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',timeZone:TZ})+(t.agy_round?' · round '+t.agy_round:'')+'</div>';
 if(sp){const tot=t.claude_total!=null?t.claude_total:(sp.plan||0)+(sp.implement||0)+(sp.fix||0)+(sp.review||0);const parts=[['plan',sp.plan],['agy',sp.implement],['fix',sp.fix],['review',sp.review]].filter(([,v])=>v>0).map(([k,v])=>k+' '+usd(v));h+='<div class=meta>Claude '+usd(tot)+(parts.length?' ('+parts.join(' + ')+')':'')+(t.agy_tokens!=null?' · agy '+t.agy_tokens+' tokens':'')+'</div>'}
@@ -1433,30 +1557,43 @@ function renderFactory(f){if(!f)return;FACTORY_PAUSED=!!f.paused;document.getEle
 function agyChoiceHtml(c){const chips=c.findings.map(f=>'<li><span class="chip sev-'+esc(f.severity)+'">'+esc(f.severity)+'</span> '+esc(f.summary)+(f.file?' <code>'+esc(f.file)+(f.line?':'+esc(String(f.line)):'')+'</code>':'')+'</li>').join('');const dis=c.capped?' disabled title="'+esc(c.cap_reason||'')+'"':'';const cost=c.claude_cost!=null?'uses Claude quota, about $'+c.claude_cost.toFixed(2)+' last time':'uses Claude quota';return '<div class=agychoice><b>Review findings</b> (round '+c.round+')<ul>'+(chips||'<li>none listed</li>')+'</ul><div class=retryrow>'+(c.send_enabled?'<button class=agyc data-choice=send'+dis+'>Send to agy<br><small>you run agy-next again</small></button>':'')+'<button class=agyc data-choice=claude'+dis+'>Let Claude fix<br><small>'+esc(cost)+'</small></button></div>'+(c.capped?'<div class=meta>'+esc(c.cap_reason)+'</div>':'')+(c.send_enabled?'':'<div class=meta>agy gets only the reviewed plan; fixes are done by Claude</div>')+'</div>'}
 function render(s){LAST=s;const all=s.tasks;if(all.length&&showArchived){const have=new Set(all.map(t=>t.repo));let dropped=false;for(const r of Array.from(REPOS))if(!have.has(r)){REPOS.delete(r);dropped=true}if(dropped)syncUrl()}const F=curF(),C=filterCounts(all,F);s=Object.assign({},s,{tasks:applyFilters(all,F),needs_you:C.needs_you,active:C.active});GOT=true;clearTimeout(offT);{const sp=s.spend,sl=document.getElementById('spline');if(sp){sl.hidden=false;sl.classList.toggle('over',!!sp.banner);sl.textContent='$'+sp.mtd.toFixed(2)+' this month'+(sp.banner&&sp.limit!=null?' · over $'+String(+Number(sp.limit).toFixed(2))+' alert':'')+' ›'}else{sl.hidden=true}}STAGES=s.stages||STAGES;renderFactory(s.factory);renderSpend(s.model_spend,s.phase_bars,s.cost_trend,s.agy_spend);document.getElementById('spdet').hidden=document.getElementById('mspend').hidden;renderScorecard(s.scorecard);renderAgyCompare(s.agy_compare);renderNextUp(nextUpRest(s.agy_queue,s.tasks));{const pd=document.getElementById('spii'),q=s.pii;if(q){pd.textContent=q.text;pd.style.color=q.level==='ok'?'':(q.level==='due'?'#e0b040':'#e07070')}else{pd.textContent='—';pd.style.color=''}}{if(s.tz)TZ=s.tz;const n=s.intake,el=document.getElementById('sintake');if(n&&n.at){const k=Number(n.taken)||0;el.textContent='Last checked '+fmt({hour:'numeric',minute:'2-digit',hourCycle:'h12'},n.at)+' · took '+k+' issue'+(k===1?'':'s')+(n.blocked?' · blocked ('+n.blocked+')':'')}else{el.textContent='not checked yet'}}document.querySelector('#pn b').textContent=s.needs_you;setTabBadge('inbox',s.needs_you);document.querySelector('#pa b').textContent=s.active;
 renderFilters(C,F,s);
-if(s.tz)TZ=s.tz;const rk=LANE+'|'+Array.from(REPOS).sort().join(',');const k=JSON.stringify(s.tasks.map(t=>[rk,t.id,t.lane,t.agy_pickup,t.claude_split,t.claude_total,t.waiting_since&&Math.floor(Date.now()/60000),t.agy_status&&[t.agy_status.ts,Math.floor(Date.now()/10000)],t.state,t.reason,t.archived,t.cost,t.over_budget,t.ci_parity&&t.ci_parity.note,t.plan_cost,t.plan_md&&t.plan_md.length,t.models,t.last,t.issue_url,t.resume_at,t.agy_round,t.quota_wait_at,t.timing&&[t.timing.started_at,t.timing.queued_at,t.timing.finished_at,t.timing.in_progress,t.timing.review_rounds,Math.floor((t.timing.paused_quota_s||0)/60)],t.agy_cmd,t.agy_wait,t.agy_usage,inboxGroup(t),s.agy_queue]));if(k===sig){for(const id of open){const el=document.querySelector('.card[data-id="'+CSS.escape(id)+'"] .feed');if(el)loadFeed(id,el)}return}sig=k;
+if(s.tz)TZ=s.tz;const rk=LANE+'|'+Array.from(REPOS).sort().join(',');const k=JSON.stringify(s.tasks.map(t=>[rk,t.id,t.title,t.status_text,t.issue_num,expanded.has(t.id),t.archived,t.plan_cost,t.timing&&[t.timing.started_at,t.timing.queued_at,t.timing.finished_at,t.timing.in_progress,t.timing.review_rounds,Math.floor((t.timing.paused_quota_s||0)/60)],t.lane,t.agy_pickup,t.claude_split,t.claude_total,t.waiting_since&&Math.floor(Date.now()/60000),t.agy_status&&[t.agy_status.ts,Math.floor(Date.now()/10000)],t.state,t.reason,t.cost,t.over_budget,t.plan_md&&t.plan_md.length,t.models,t.last,t.issue_url,t.resume_at,t.agy_round,t.quota_wait_at,t.agy_cmd,t.agy_wait,t.agy_usage,inboxGroup(t),s.agy_queue]));if(k===sig){for(const id of open){const el=document.querySelector('.card[data-id="'+CSS.escape(id)+'"] .feed');if(el)loadFeed(id,el)}return}sig=k;
 const changed=new Set();for(const t of s.tasks){if(prevState.has(t.id)&&prevState.get(t.id)!==t.state)changed.add(t.id);prevState.set(t.id,t.state)}
-const b=document.getElementById('board');if(!s.tasks.length){cardKeys.clear();if(C.total===0){b.innerHTML='<div class=empty>No tasks yet.</div>'}else{b.innerHTML='<div class=empty>No tasks match these filters <button id=clr type=button>Clear</button></div>';document.getElementById('clr').onclick=clearFilters}return}const cards=[];for(const t of s.tasks){let h='';const[cls,lab]=t.archived?['b-arch','ARCHIVED']:(BADGE[t.state]||['b-work',t.state]);
-const issueNum=t.issue_url?t.issue_url.split('/').pop():null;
-h+='<div class="card'+(t.needs_you?' needs':'')+(changed.has(t.id)?' flash':'')+'" data-id="'+esc(t.id)+'"><div class=row><span class="lane '+(t.lane==='agy'?'agy':'')+'">'+(t.lane==='agy'?'AGY':'CLAUDE')+'</span><span class="badge '+cls+'">'+lab+'</span>'+(t.archived?'<span class=was>was: '+esc(t.state)+(t.reason?', '+esc(t.reason):'')+'</span>':'')+'<span class=tid>'+esc(t.id)+'</span>'+
-(t.ci_parity?'<span class="chip budget" title="'+esc(t.ci_parity.note)+'">gate≠CI</span>':'')+
+const b=document.getElementById('board');if(!s.tasks.length){cardKeys.clear();if(C.total===0){b.innerHTML='<div class=empty>No tasks yet.</div>'}else{b.innerHTML='<div class=empty>No tasks match these filters <button id=clr type=button>Clear</button></div>';document.getElementById('clr').onclick=clearFilters}return}const cards=[];for(const t of s.tasks){let h='';const[cls,lab]=t.archived?['b-arch','▪ ARCHIVED']:(BADGE[t.state]||['b-work',t.state]);
+const issueNum=t.issue_num!=null?t.issue_num:(t.issue_url?t.issue_url.split('/').pop():null);
+const prNum=prNumOf(t.pr_url),isExp=expanded.has(t.id),stxt=t.status_text||t.last||'',age=cardAge(t);
+const metaParts=[esc(t.repo),issueNum!=null?(t.issue_url?'<a href="'+esc(t.issue_url)+'" target=_blank rel=noopener class=cilnk>#'+esc(String(issueNum))+'</a>':'#'+esc(String(issueNum))):'',age?esc(age):''].filter(Boolean).join(' · ');
+const prim=!t.archived&&t.state==='needs_human'?'<div class="cact retryrow"><button type=button class="rsb pbtn" title="Keeps the existing session and any commits already made, and gives it your note as the next instruction.">Resume with a note</button><input class=rsnote hidden placeholder="what should it try differently?"><button type=button class="rsgo pbtn" hidden>Go</button><span class=rsmsg></span></div>':
+ !t.archived&&t.state==='pr_ready'&&t.pr_url?'<div class=cact><a class="pbtn prlnk" href="'+esc(t.pr_url)+'" target=_blank rel=noopener>Open PR'+(prNum?' #'+esc(prNum):'')+' ↗</a></div>':
+ !t.archived&&t.state==='waiting_agy'?agyCardHtml(t):
+ !t.archived&&t.choice?agyChoiceHtml(t.choice):
+ !t.archived&&t.deployable?'<div class=cact><button type=button class="depb pbtn" data-repo="'+esc(t.repo)+'" title="Build + recreate this repo\\'s containers on the NAS at current main, then run migrations. Human-gated — coxd does the work; watch Events for progress.">Deploy ▸</button><span class=depmsg></span></div>':'';
+h+='<div class="card'+(t.needs_you?' needs':'')+(changed.has(t.id)?' flash':'')+'" data-id="'+esc(t.id)+'"><div class=ctop><span class="badge '+cls+'">'+esc(lab)+'</span><span class="lane '+(t.lane==='agy'?'agy':'')+'">'+(t.lane==='agy'?'AGY':'CLAUDE')+'</span>'+
 (t.over_budget?'<span class="chip budget" title="'+esc('Claude cost $'+(t.cost||0).toFixed(2)+' exceeds $'+(t.budget||3).toFixed(2)+' budget')+'">over budget</span>':'')+
-(t.issue_url?'<a href="'+esc(t.issue_url)+'" target=_blank style="color:#6cb6ff;font-size:12px">#'+esc(issueNum)+'</a>':'')+'</div>'+
-'<div class=meta>'+esc(t.repo)+(t.cost?' · $'+t.cost.toFixed(3)+(t.plan_cost!=null?' (plan $'+t.plan_cost.toFixed(3)+')':''):'')+(t.reason?' · '+esc(t.reason):'')+(t.pr_url?' · <a href="'+esc(t.pr_url)+'" target=_blank style="color:#6cb6ff">PR</a>':'')+'</div>'+timingLine(t)+pipe(t.stage,t.models,t.stages,t.agy_round?{1:'round '+t.agy_round}:null,t.lane==='claude'&&!!t.stages)+(t.last?'<div class=last>'+esc(t.last)+'</div>':'')+
-(t.lane==='agy'?agyCardHtml(t):planCardHtml(t))+
+(t.cost?'<span class=cost>'+esc(usd(t.cost))+'</span>':'')+'</div>'+
+'<button type=button class=ctitle aria-expanded="'+(isExp?'true':'false')+'"><span>'+esc(t.title||t.id)+'</span><span class=chev aria-hidden=true>'+(isExp?'▾':'▸')+'</span></button>'+
+'<div class=meta>'+metaParts+'</div>'+
+compactPipe(t.stage,t.stages)+
+(stxt?'<div class=stxt>'+esc(stxt)+'</div>':'')+
+prim+
+'<div class=cdet'+(isExp?'':' hidden')+'>'+
+vpipe(t.stage,t.models,t.stages,t.agy_round?{1:'round '+t.agy_round}:null,t.lane==='claude'&&!!t.stages)+
+'<div class=idrow><code class=slug title="'+esc(t.id)+'">'+esc(midTrunc(t.id,30))+'</code><button type=button class=cidb data-cmd="'+esc(t.id)+'">Copy id</button></div>'+
+(t.archived?'<div class=was>was: '+esc(t.state)+(t.reason?', '+esc(t.reason):'')+'</div>':'')+
+(t.cost&&t.plan_cost!=null?'<div class=meta>$'+t.cost.toFixed(3)+' (plan $'+t.plan_cost.toFixed(3)+')</div>':'')+
+timingLine(t)+
+(t.lane==='agy'?agyDetailHtml(t):'')+
 (t.quota_wait_at?'<div class=meta>Review waits for Claude reset at '+esc(new Date(t.quota_wait_at*1000).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',timeZone:TZ}))+'</div>':'')+
-(t.choice?agyChoiceHtml(t.choice):'')+
-(!t.archived&&t.active?'<div class=retryrow><button class=spb data-pr="'+(t.pr_url?'1':'')+'" title="Cancel this task in place. Whatever is already committed is kept — lands at needs_human, same as any other stall, and Resume w/ note picks it back up.">Stop</button></div>':'')+
-(!t.archived&&t.state==='needs_human'?'<div class=retryrow>'+
- '<button class=rtb data-pr="'+(t.pr_url?'1':'')+'" title="Starts over from the original brief in a fresh worker call — discards this session\\'s context. Safe when nothing was committed yet (e.g. an auth/infra error before any real work happened).">Retry fresh</button>'+
- '<button class=rsb title="Keeps the existing session and any commits already made, and gives it your note as the next instruction. Cheaper and more targeted than Retry when real work already landed.">Resume w/ note</button>'+
- '<input class=rsnote hidden placeholder="what should it try differently?"><button class=rsgo hidden>Go</button><span class=rsmsg></span></div>':
- !t.archived&&t.state==='pr_ready'&&t.resumable?'<div class=retryrow>'+
- '<button class=rsb title="Review found something? Sends your note to the same session; the fix is gated, re-reviewed and pushed to this same PR.">Send fixes w/ note</button>'+
- '<input class=rsnote hidden placeholder="what needs fixing?"><button class=rsgo hidden>Go</button><span class=rsmsg></span></div>':'')+
-(!t.archived&&t.approve_auto?'<div class=retryrow><button class=aab data-repo="'+esc(t.repo)+'" title="This repo earned a clean-merge streak. Approving lets coxd merge its PRs without you — only this button enables it.">Approve auto-merge</button><span class=aamsg></span></div>':'')+
-(!t.archived&&t.deployable?'<div class=retryrow><button class=depb data-repo="'+esc(t.repo)+'" title="Build + recreate this repo\\'s containers on the NAS at current main, then run migrations. Human-gated — coxd does the work; watch Events for progress.">Deploy ▸</button><span class=depmsg></span></div>':'')+
-(t.archived?'<button class=arb data-mode=unarchive title="Bring this task back into the normal board view.">Unarchive</button>':t.archivable?'<button class=arb data-mode=archive title="Hide this completed task from the board now — same as it aging out on its own, just immediate.">Archive</button>':'')+
-'<button class=fb>'+(open.has(t.id)?'Hide':'Events')+'</button><div class="feed'+(open.has(t.id)?' open':'')+'"></div></div>';cards.push([t.id,cardKey(t),h,inboxGroup(t)])}
+(t.pr_url&&t.state!=='pr_ready'?'<div class=meta><a class=cilnk href="'+esc(t.pr_url)+'" target=_blank rel=noopener>Open PR'+(prNum?' #'+esc(prNum):'')+' ↗</a></div>':'')+
+planCardHtml(t)+
+'<div class=dacts><button type=button class=fb>'+(open.has(t.id)?'Hide':'Events')+'</button>'+
+(!t.archived&&t.state==='needs_human'?'<button type=button class=rtb data-pr="'+(t.pr_url?'1':'')+'" title="Starts over from the original brief in a fresh worker call — discards this session\\'s context.">Retry from scratch</button>':'')+
+(t.archived?'<button type=button class=arb data-mode=unarchive title="Bring this task back into the normal board view.">Unarchive</button>':t.archivable?'<button type=button class=arb data-mode=archive title="Hide this completed task from the board now — same as it aging out on its own, just immediate.">Archive</button>':'')+
+(!t.archived&&t.active?'<button type=button class="spb danger" data-pr="'+(t.pr_url?'1':'')+'">Stop</button>':'')+'</div>'+
+(!t.archived&&t.active?'<div class="sconf spconf" hidden><span>Stop this task now? Committed work is kept and you can resume with a note later.</span><button type=button class=spno>Cancel</button><button type=button class="spyes danger">Stop task</button></div><span class=spmsg></span>':'')+
+(!t.archived&&t.state==='pr_ready'&&t.resumable?'<div class=retryrow><button type=button class=rsb title="Review found something? Sends your note to the same session; the fix is gated, re-reviewed and pushed to this same PR.">Send fixes with a note</button><input class=rsnote hidden placeholder="what needs fixing?"><button type=button class=rsgo hidden>Go</button><span class=rsmsg></span></div>':'')+
+(!t.archived&&t.approve_auto?'<div class=retryrow><button type=button class=aab data-repo="'+esc(t.repo)+'" title="This repo earned a clean-merge streak. Approving lets coxd merge its PRs without you — only this button enables it.">Approve auto-merge</button><span class=aamsg></span></div>':'')+
+'<div class="feed'+(open.has(t.id)?' open':'')+'"></div></div></div>';cards.push([t.id,cardKey(t),h,inboxGroup(t)])}
 // Keyed in-place reconcile (issue #173): replace only cards whose own key changed, and never one the user is editing.
 // Issue #176: one ordered list of group headers + cards; headers are non-card nodes keyed by data-grp.
 const items=[];for(const[gk,gl]of GROUPS){const g=cards.filter(c=>c[3]===gk);if(!g.length)continue;items.push({hdr:gk,text:gl+' ('+g.length+')'});for(const c of g)items.push({card:c})}
@@ -1472,7 +1609,10 @@ else if(open.has(id))loadFeed(id,el.querySelector('.feed'))}
 const want=prev?prev.nextElementSibling:b.firstElementChild;if(el!==want)b.insertBefore(el,want);prev=el}
 if(pending)sig=null}
 function bindCard(c,id){const f=c.querySelector('.feed');if(open.has(id))loadFeed(id,f);
+const ct=c.querySelector('.ctitle'),det=c.querySelector('.cdet');
+if(ct&&det)ct.onclick=()=>{const on=!expanded.has(id);if(on)expanded.add(id);else expanded.delete(id);ct.setAttribute('aria-expanded',on?'true':'false');const ch=ct.querySelector('.chev');if(ch)ch.textContent=on?'▾':'▸';det.hidden=!on;sig=null;if(LAST){const cur=LAST.tasks.find(x=>x.id===id);if(cur)cardKeys.set(id,cardKey(cur))}};
 c.querySelector('.fb').onclick=()=>{if(open.has(id)){open.delete(id);f.classList.remove('open')}else{open.add(id);f.classList.add('open');loadFeed(id,f)}c.querySelector('.fb').textContent=open.has(id)?'Hide':'Events'};
+const cidb=c.querySelector('.cidb');if(cidb)cidb.onclick=()=>copyCmd(cidb);
 const arb=c.querySelector('.arb');if(arb)arb.onclick=async()=>{arb.disabled=true;try{const r=await(await fetch('/api/task/'+id+'/'+arb.dataset.mode,{method:'POST'})).json();if(r.error){alert(r.error);arb.disabled=false}else{sig=null}}catch(e){alert(e);arb.disabled=false}};
 const aab=c.querySelector('.aab');if(aab)aab.onclick=async()=>{if(!confirm('Approve auto-merge for '+aab.dataset.repo+'?'))return;aab.disabled=true;try{const r=await(await fetch('/api/repo/'+encodeURIComponent(aab.dataset.repo)+'/approve-auto-merge',{method:'POST'})).json();if(r.error){alert(r.error);aab.disabled=false}else{sig=null}}catch(e){alert(e);aab.disabled=false}};
 const depb=c.querySelector('.depb'),depmsg=c.querySelector('.depmsg');
@@ -1482,8 +1622,11 @@ feedFilter.set(id,feedFilter.get(id)===s?undefined:s);open.add(id);f.classList.a
 for(const ab of c.querySelectorAll('.agyc'))ab.onclick=async()=>{for(const x of c.querySelectorAll('.agyc'))x.disabled=true;try{const r=await(await fetch('/api/task/'+id+'/agy-choice',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({choice:ab.dataset.choice})})).json();if(r.error){alert(r.error);for(const x of c.querySelectorAll('.agyc'))x.disabled=false}else{sig=null}}catch(e){alert(e)}};
 const agyb=c.querySelector('.agyb');if(agyb)agyb.onclick=()=>copyCmd(agyb);
 const planb=c.querySelector('.planb');if(planb)planb.onclick=()=>{const pl=c.querySelector('.agyplan');pl.hidden=!pl.hidden;if(pl.hidden)planOpen.delete(id);else planOpen.add(id);planb.textContent=pl.hidden?'View plan':'Hide plan'};
-const spb=c.querySelector('.spb');if(spb)spb.onclick=async()=>{if(!confirm('Stop this task now? Whatever is already committed is kept — it lands at needs_human and you can Resume w/ note to pick it back up.'))return;spb.disabled=true;spb.textContent='stopping…';try{const r=await(await fetch('/api/task/'+id+'/stop',{method:'POST'})).json();if(r.error){alert(r.error);spb.disabled=false;spb.textContent='Stop'}else{sig=null}}catch(e){alert(e)}};
-const rtb=c.querySelector('.rtb');if(rtb)rtb.onclick=async()=>{const warn=rtb.dataset.pr?'This task already has an open PR — Retry fresh starts a SECOND implementation from scratch and will likely open a duplicate PR. Merge or close the existing PR first, or use Resume w/ note instead. Continue anyway?':'Retry fresh discards this session\\'s context and starts over from the original brief. Continue?';if(!confirm(warn))return;rtb.disabled=true;rtb.textContent='retrying…';try{const r=await(await fetch('/api/task/'+id+'/retry',{method:'POST'})).json();if(r.error){alert(r.error);rtb.disabled=false;rtb.textContent='Retry fresh'}else{sig=null}}catch(e){alert(e)}};
+const spb=c.querySelector('.spb'),spconf=c.querySelector('.spconf'),spno=c.querySelector('.spno'),spyes=c.querySelector('.spyes'),spmsg=c.querySelector('.spmsg');
+if(spb&&spconf)spb.onclick=()=>{spconf.hidden=!spconf.hidden;if(spmsg)spmsg.textContent=''};
+if(spno&&spconf)spno.onclick=()=>{spconf.hidden=true};
+if(spyes)spyes.onclick=async()=>{spyes.disabled=true;spyes.textContent='stopping…';if(spmsg)spmsg.textContent='';try{const r=await(await fetch('/api/task/'+id+'/stop',{method:'POST'})).json();if(r.error){if(spmsg)spmsg.textContent='✗ '+r.error;spyes.disabled=false;spyes.textContent='Stop task'}else{spconf.hidden=true;sig=null}}catch(e){if(spmsg)spmsg.textContent='✗ '+e;spyes.disabled=false;spyes.textContent='Stop task'}};
+const rtb=c.querySelector('.rtb');if(rtb)rtb.onclick=async()=>{const warn=rtb.dataset.pr?'This task already has an open PR — Retry from scratch starts a SECOND implementation and will likely open a duplicate PR. Merge or close the existing PR first, or use Resume with a note instead. Continue anyway?':'Retry from scratch discards this session\\'s context and starts over from the original brief. Continue?';if(!confirm(warn))return;rtb.disabled=true;rtb.textContent='retrying…';try{const r=await(await fetch('/api/task/'+id+'/retry',{method:'POST'})).json();if(r.error){alert(r.error);rtb.disabled=false;rtb.textContent='Retry from scratch'}else{sig=null}}catch(e){alert(e);rtb.disabled=false;rtb.textContent='Retry from scratch'}};
 const rsb=c.querySelector('.rsb'),rsnote=c.querySelector('.rsnote'),rsgo=c.querySelector('.rsgo'),rsmsg=c.querySelector('.rsmsg');
 if(rsb)rsb.onclick=()=>{rsb.hidden=true;rsnote.hidden=false;rsgo.hidden=false;rsnote.focus()};
 if(rsgo)rsgo.onclick=async()=>{const note=rsnote.value.trim();if(!note){rsmsg.textContent='note required';return}rsgo.disabled=true;rsmsg.textContent='resuming…';
