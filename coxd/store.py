@@ -34,7 +34,7 @@ def _conn() -> sqlite3.Connection:
         CREATE TABLE IF NOT EXISTS tasks(
             id TEXT PRIMARY KEY, repo TEXT, repo_path TEXT, brief TEXT, state TEXT,
             reason TEXT, session_id TEXT, worktree TEXT, cost REAL DEFAULT 0,
-            pr_url TEXT, created REAL, updated REAL);
+            pr_url TEXT, created REAL, updated REAL, title TEXT);
         CREATE TABLE IF NOT EXISTS events(
             seq INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, ts REAL,
             kind TEXT, data TEXT);
@@ -61,7 +61,7 @@ def _conn() -> sqlite3.Connection:
                      ("intent", "TEXT"), ("resume_at", "REAL"),
                      ("greenlight_tier", "TEXT"), ("greenlight_reasons", "TEXT"),
                      ("lane", "TEXT"), ("plan_md", "TEXT"), ("base_sha", "TEXT"),
-                     ("size", "TEXT")):
+                     ("size", "TEXT"), ("title", "TEXT")):
         if col not in have:
             c.execute(f"ALTER TABLE tasks ADD COLUMN {col} {ddl}")
     have_streaks = {r[1] for r in c.execute("PRAGMA table_info(repo_streaks)")}
@@ -260,7 +260,7 @@ def backfill_task_sizes(fetch_labels, size_of=None) -> int:
 
 def create_task(task_id: str, repo: str, brief: str, worktree: str,
                 repo_path: str = "", intent: str = "", lane: str | None = None,
-                size: str | None = None) -> None:
+                size: str | None = None, title: str | None = None) -> None:
     """`brief` is the full implementer prompt (rules block + intent); `intent` is
     the captain's raw one-liner, kept separate so ship.py titles the PR from the
     real intent, not the prepended rules heading."""
@@ -268,10 +268,10 @@ def create_task(task_id: str, repo: str, brief: str, worktree: str,
     with _conn() as c:
         c.execute(
             "INSERT OR REPLACE INTO tasks"
-            "(id,repo,repo_path,brief,intent,state,worktree,created,updated,lane,size) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            "(id,repo,repo_path,brief,intent,state,worktree,created,updated,lane,size,title) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
             (task_id, repo, repo_path, brief, intent or brief, "queued", worktree, now, now,
-             lane, size),
+             lane, size, title),
         )
     append_event(task_id, "created", {"repo": repo})
 

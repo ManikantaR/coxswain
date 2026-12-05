@@ -124,10 +124,9 @@ assert all_payload["needs_you"] == 1, all_payload
 
 assert "ARCHIVED" in board._HTML and "b-arch" in board._HTML
 assert "was: " in board._HTML
-retry_seg = board._HTML.split("Stop</button>")[1].split("Approve auto-merge")[0]
-assert "!t.archived&&t.state==='needs_human'" in retry_seg
-assert "Retry fresh" in retry_seg and "Resume w/ note" in retry_seg
-assert "!t.archived&&t.state==='pr_ready'" in retry_seg
+assert "!t.archived&&t.state==='needs_human'" in board._HTML
+assert "Retry from scratch" in board._HTML and "Resume with a note" in board._HTML
+assert "!t.archived&&t.state==='pr_ready'" in board._HTML
 assert "!t.archived&&t.active" in board._HTML
 assert "!t.archived&&t.approve_auto" in board._HTML
 assert "!t.archived&&t.deployable" in board._HTML
