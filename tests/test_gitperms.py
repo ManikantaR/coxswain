@@ -262,7 +262,8 @@ def test_failure_carries_script_stderr(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("COXD_GIT_PERMS", str(gitperms._FALLBACK_LIB))
 
     def boom(argv, **kw):
-        raise subprocess.CalledProcessError(3, argv, output="", stderr="chown: Operation not permitted\n")
+        raise subprocess.CalledProcessError(
+            3, argv, output="", stderr="chown: Operation not permitted\n")
 
     try:
         gitperms.harden(repo, runner=boom)
@@ -277,7 +278,8 @@ def test_vanished_path_is_tolerated_other_errors_are_not() -> None:
         return subprocess.run(
             ["sh", "-c", f'. "{gitperms._FALLBACK_LIB}"; {cmd}'], capture_output=True, text=True)
 
-    ok = run("_gp_tolerant sh -c 'echo \"chown: cannot access x: No such file or directory\" >&2; exit 1'")
+    ok = run("_gp_tolerant sh -c "
+             "'echo \"chown: cannot access x: No such file or directory\" >&2; exit 1'")
     assert ok.returncode == 0, ok.stderr
     bad = run("_gp_tolerant sh -c 'echo \"chown: x: Operation not permitted\" >&2; "
               "echo \"y: No such file or directory\" >&2; exit 1'")
