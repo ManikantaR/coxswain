@@ -16,6 +16,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 os.environ["COXD_HOME"] = tempfile.mkdtemp(prefix="coxd-agy-")
 os.environ["COXD_WORKTREES"] = tempfile.mkdtemp(prefix="coxd-agy-wt-")
+os.environ.pop("COXD_WORKER_USER", None)  # sandbox.wrap needs root; not under test here
 
 import agy_handoff  # noqa: E402
 import board  # noqa: E402
