@@ -51,7 +51,8 @@ def test_waiting_agy_runs(tmp_path):
     r = run_args(env)
     assert r.returncode == 0, r.stderr
     assert marker.exists()
-    assert sh("git", "log", "-1", "--format=%s", "coxd-agy/T1", cwd=bare).strip() == "agy: T1 round 2"
+    subject = sh("git", "log", "-1", "--format=%s", "coxd-agy/T1", cwd=bare).strip()
+    assert subject == "agy: T1 round 2"
 
 
 def test_force_runs_when_not_waiting(tmp_path):
