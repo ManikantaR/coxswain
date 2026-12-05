@@ -17,8 +17,10 @@
 #   - worktrees/ always exists as a real directory, root:<worker> 2775, so the worker can
 #     create its per-worktree admin dirs (a symlink or file in its place is removed first)
 # The worker can write inside .git, so root must NEVER follow a symlink it planted: every
-# chown/chgrp is -h, sweeps use `find -execdir` (no parent-swap following), chmod only runs
-# on non-symlinks, and a pinned path that is not a real file/dir is replaced, not followed.
+# chown/chgrp is -h, chown/chgrp sweeps use `find -execdir` (no parent-swap following),
+# recursive chmods go through _gp_chmod_sweep (fchmod on an O_NOFOLLOW fd, so a swap after
+# the type check cannot redirect it; chmod(1) itself follows links named on its command
+# line), and a pinned path that is not a real file/dir is replaced, not followed.
 # A path that vanishes mid-walk (the worker racing us) is tolerated; any other error fails.
 # COXD_GIT_ROOT_OWNER (default root:root) and COXD_GIT_WORKER_GROUP (default <worker>)
 # exist only so the test can exercise this without being root.
@@ -32,6 +34,55 @@ _gp_tolerant() {
     return 1
 }
 
+# _gp_chmod_sweep <share|nowrite> <dir>: recursive chmod that never follows a symlink.
+# Each entry is opened O_NOFOLLOW relative to its (already opened) parent fd and changed with
+# fchmod, so the worker swapping an entry for a link mid-walk cannot make root chmod the
+# link's target. share = g+rw (+x if dir or any x bit) and g+s on dirs; nowrite = go-w.
+# Entries that vanish are skipped; swapped-for-symlink entries (ELOOP) are skipped.
+_gp_chmod_sweep() {
+    python3 -I -c '
+import os, stat, sys
+mode, root = sys.argv[1], sys.argv[2]
+def apply(fd, st):
+    m = stat.S_IMODE(st.st_mode)
+    if mode == "share":
+        m |= 0o060
+        if stat.S_ISDIR(st.st_mode) or m & 0o111:
+            m |= 0o010
+        if stat.S_ISDIR(st.st_mode):
+            m |= 0o2000
+    else:
+        m &= ~0o022
+    if m != stat.S_IMODE(st.st_mode):
+        os.fchmod(fd, m)
+def walk(dfd, name):
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY, dir_fd=dfd)
+    except (FileNotFoundError, NotADirectoryError):
+        return
+    except OSError as e:
+        if e.errno == 40:  # ELOOP: a symlink; leave it alone
+            return
+        raise
+    try:
+        st = os.fstat(fd)
+        if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
+            return
+        apply(fd, st)
+        if stat.S_ISDIR(st.st_mode):
+            for n in os.listdir(fd):
+                walk(fd, n)
+    finally:
+        os.close(fd)
+try:
+    top = os.open(os.path.dirname(root.rstrip("/")) or ".", os.O_RDONLY | os.O_DIRECTORY)
+    walk(top, os.path.basename(root.rstrip("/")))
+except OSError as e:
+    print("git-perms: chmod sweep of %s failed: %s" % (root, e), file=sys.stderr)
+    sys.exit(1)
+' "$1" "$2"
+}
+
 # _gp_install <path> <owner[:group]> <mode> <content>: replace <path> with a fresh regular
 # file. Built under a random O_EXCL name and renamed into place, so a symlink planted at
 # <path> is replaced, never written through; the result is verified.
@@ -41,7 +92,7 @@ _gp_install() {
         rm -f "$_gp_t"; return 1
     fi
     rm -rf "$1"
-    mv -f "$_gp_t" "$1" || { rm -f "$_gp_t"; return 1; }
+    mv -fT "$_gp_t" "$1" || { rm -f "$_gp_t"; return 1; }
     if [ -L "$1" ] || [ ! -f "$1" ]; then
         echo "git-perms: $1 is not a regular file after install" >&2; return 1
     fi
@@ -82,8 +133,7 @@ harden_git_dir() {
         echo "git-perms: $g is not a real directory" >&2; return 1
     fi
     _gp_tolerant find "$g" -execdir chgrp -h "$wg" {} + || return 1
-    _gp_tolerant find "$g" ! -type l -execdir chmod g+rwX {} + || return 1
-    _gp_tolerant find "$g" -type d -execdir chmod g+s {} + || return 1
+    _gp_chmod_sweep share "$g" || return 1
     # Plain files at the .git root (HEAD, index, packed-refs, ...) must belong to the
     # worker: the sticky bit would otherwise stop it from renaming a root-owned one over
     # itself, which git's lock-and-rename updates need. The pinned names are excluded;
@@ -108,7 +158,7 @@ harden_git_dir() {
     for d in hooks modules; do
         if [ -L "$g/$d" ] || [ ! -d "$g/$d" ]; then rm -rf "$g/$d"; mkdir "$g/$d" || return 1; fi
         _gp_tolerant find "$g/$d" -execdir chown -h "$ro" {} + || return 1
-        _gp_tolerant find "$g/$d" ! -type l -execdir chmod go-w {} + || return 1
+        _gp_chmod_sweep nowrite "$g/$d" || return 1
     done
     # worktrees/: the worker creates its per-worktree admin dirs here. Root-owned, group
     # <worker>, setgid; a planted symlink is replaced, never chowned through.
