@@ -175,6 +175,10 @@ check("no branch on failure", subprocess.run(
 
 # --- agy_tokens_trailer: valid int, missing, malformed -----------------------
 tr_repo = Path(tempfile.mkdtemp(prefix="coxd-agy-trailer-"))
+# The temp repo is owned by whoever runs this test; the worker-user sandbox
+# (COXD_WORKER_USER) cannot read it, so read it as the current user here.
+agy_handoff.sandbox.run_in_worktree = lambda args, cwd: subprocess.run(
+    args, cwd=str(cwd), capture_output=True, text=True)
 git(tr_repo, "init", "-b", "main")
 (tr_repo / "f.txt").write_text("v1\n")
 git(tr_repo, "add", ".")
