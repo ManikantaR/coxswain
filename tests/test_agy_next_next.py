@@ -351,7 +351,7 @@ def test_per_task_lock_protects_and_cleans_up(tmp_path):
         (tmp_path / "bin/agy").write_text("#!/bin/sh\necho '{}'\n")
         (tmp_path / "bin/agy").chmod(0o755)
         r_fail = subprocess.run(
-            [str(SCRIPT), "task-test-1"], env=env, input="y\n",
+            [str(SCRIPT), "task-test-1", "--force"], env=env, input="y\n",
             capture_output=True, text=True,
         )
         assert r_fail.returncode == 1

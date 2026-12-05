@@ -175,7 +175,7 @@ def test_sandbox_on_by_default_and_flag_disables(tmp_path):
     assert run(env, "y\n").returncode == 0
     assert "--sandbox" in argv.read_text().splitlines()
     (tmp_path / "bin/agy").write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > {argv}\n')
-    run_args(env, "--no-sandbox", stdin="n\n")
+    run_args(env, "--no-sandbox", "--force", stdin="n\n")
     assert "--sandbox" not in argv.read_text().splitlines()
 
 
