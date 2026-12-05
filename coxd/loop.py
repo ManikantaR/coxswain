@@ -403,7 +403,24 @@ async def _ship_tail(task_id: str, wt: Path, emit) -> str:
             ci_outcome, detail = await asyncio.to_thread(
                 ci_triage.watch_and_triage, url, slug, wt)
             emit("ci-triage", {"outcome": ci_outcome, "detail": detail})
-            if ci_outcome == "needs_human":
+            if ci_outcome == "conflict":
+                import rebase
+                rb_outcome = await asyncio.to_thread(rebase.rebase_ci_watching, task_id)
+                emit("ci-rebase", {"outcome": rb_outcome})
+                if rb_outcome == "rebased":
+                    ci_outcome, detail = await asyncio.to_thread(
+                        ci_triage.watch_and_triage, url, slug, wt)
+                    emit("ci-triage", {"outcome": ci_outcome, "detail": detail})
+                elif rb_outcome == "rebase-conflict":
+                    cur = store.get_task(task_id)
+                    return cur["state"] if cur else "queued"
+                else:
+                    cur = store.get_task(task_id)
+                    if cur and cur["state"] == "needs_human":
+                        return "needs_human"
+                    return _terminal(task_id, "needs_human",
+                                     "ci-red: ci-checks-unavailable")
+            if ci_outcome in ("needs_human", "conflict"):
                 return _terminal(task_id, "needs_human", f"ci-red: {detail}")
     # pr | local -> ready for the captain's merge (the one standing human gate)
     return _terminal(task_id, "pr_ready", None)
