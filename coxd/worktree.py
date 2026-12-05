@@ -12,6 +12,7 @@ import subprocess
 from pathlib import Path
 
 import envscrub
+import gitperms
 import registry
 import sandbox
 
@@ -57,6 +58,7 @@ def create(repo_path: Path, task_id: str) -> Path:
     wt.parent.mkdir(parents=True, exist_ok=True)
     branch = f"coxd/{task_id}"
     _fetch(repo_path)
+    gitperms.harden(repo_path)
     subprocess.run(
         ["git", "worktree", "add", "-b", branch, str(wt), _default_base(repo_path)],
         cwd=repo_path, check=True, capture_output=True, text=True,

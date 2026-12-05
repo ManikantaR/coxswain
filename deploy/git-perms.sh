@@ -1,5 +1,5 @@
 #!/bin/sh
-# Sourced by entrypoint.sh (and by tests/test_entrypoint_git_perms.py).
+# Sourced by entrypoint.sh, coxd/gitperms.py (and by tests/test_entrypoint_git_perms.py).
 #
 # harden_git_dir <gitdir> <worker-user>
 # Sets the file boundary on one /repo/*/.git so the worker can run git (fetch, worktree,
