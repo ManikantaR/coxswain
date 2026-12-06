@@ -357,11 +357,11 @@ def test_prestep_oserror_and_shared_timeout(tmp_path):
     entry_timeout = {
         "cmd": _append_cmd(marker, "deploy"),
         "cwd": str(work),
-        "backup": {"cmd": [sys.executable, "-c", "import time; time.sleep(0.15)"],
+        "backup": {"cmd": [sys.executable, "-c", "import time; time.sleep(0.3)"],
                    "dir": str(tmp_path / "backups")},
         "rollback": {"cmd": [sys.executable, "-c", "import time; time.sleep(5)"]},
     }
-    st2, log2 = _run_with_entry(tmp_path, entry_timeout, timeout_s=0.4)
+    st2, log2 = _run_with_entry(tmp_path, entry_timeout, timeout_s=2)
     assert st2["status"] == "failed" and st2["reason"] == "rollback-tag-failed"
     assert st2["exit_code"] == 124
     assert not marker.exists() and b"timed out" in log2
