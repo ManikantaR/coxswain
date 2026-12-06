@@ -369,6 +369,7 @@ def test_escaping_and_readonly() -> None:
         "/api/task/{tid}/resume",
         "/api/task/{tid}/deploy",
         "/api/repo/{repo}/approve-auto-merge",
+        "/api/task/{tid}/cancel-automerge",
         "/api/task/{tid}/archive",
         "/api/task/{tid}/unarchive",
         "/api/restart",
