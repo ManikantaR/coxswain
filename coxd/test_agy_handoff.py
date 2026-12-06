@@ -17,6 +17,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 os.environ.pop("COXD_WORKER_USER", None)  # sandbox.wrap is a no-op off the NAS
 os.environ["COXD_HOME"] = tempfile.mkdtemp(prefix="coxd-agy-")
 os.environ["COXD_WORKTREES"] = tempfile.mkdtemp(prefix="coxd-agy-wt-")
+# own tmp dir: envscrub's scratch home must be chmod-able by us
+# (a stale one may be owned by another uid)
+tempfile.tempdir = tempfile.mkdtemp(prefix="coxd-agy-tmp-")
 
 import agy_handoff  # noqa: E402
 import board  # noqa: E402

@@ -12,6 +12,7 @@ longer while a flake clears.
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 import time
@@ -65,7 +66,27 @@ def _checks(pr_number: str, repo_slug: str) -> list[dict]:
         return []
 
 
-def _wait_for_resolution(pr_number: str, repo_slug: str) -> list[dict]:
+def pr_conflicting(pr_number: str, slug: str) -> bool:
+    """True when GitHub reports the PR as conflicting (mergeable=CONFLICTING or
+    mergeStateStatus=DIRTY). Any gh or JSON error returns False."""
+    try:
+        r = _run(["gh", "pr", "view", str(pr_number), "-R", slug, "--json",
+                  "mergeable,mergeStateStatus"])
+    except OSError:
+        return False
+    if r.returncode != 0:
+        return False
+    try:
+        data = json.loads(r.stdout)
+    except (json.JSONDecodeError, ValueError, TypeError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    return data.get("mergeable") == "CONFLICTING" or data.get("mergeStateStatus") == "DIRTY"
+
+
+def _wait_for_resolution(pr_number: str, repo_slug: str,
+                         detect_conflict: bool = True) -> list[dict]:
     """Poll until nothing is pending, or _MAX_WAIT_S elapses (returns whatever the
     last poll saw — an unresolved 'pending' check after the timeout is treated the
     same as a failure by the caller, so it never hangs pr_ready indefinitely)."""
@@ -74,6 +95,8 @@ def _wait_for_resolution(pr_number: str, repo_slug: str) -> list[dict]:
     while time.time() < deadline:
         if checks and all(c.get("bucket") != "pending" for c in checks):
             return checks
+        if detect_conflict and not checks and pr_conflicting(pr_number, repo_slug):
+            return []
         time.sleep(_POLL_INTERVAL_S)
         checks = _checks(pr_number, repo_slug)
     return checks
@@ -139,13 +162,21 @@ def _diff_touches_e2e(wt) -> bool:
     return any("e2e" in ln or "/test/" in ln for ln in r.stdout.splitlines())
 
 
-def watch_and_triage(pr_url: str, repo_slug: str, wt) -> tuple[str, str]:
-    """Returns (outcome, detail). outcome: 'green' | 'flaky-cleared' | 'needs_human'."""
+def watch_and_triage(pr_url: str, repo_slug: str, wt,
+                     detect_conflict: bool = True) -> tuple[str, str]:
+    """Returns (outcome, detail).
+
+    outcome: 'green' | 'flaky-cleared' | 'conflict' | 'needs_human'.
+    detect_conflict=False skips the conflict early-exit (used right after our own
+    rebase push, when GitHub may still report the stale DIRTY mergeability).
+    """
     pr_number = pr_url.rstrip("/").rsplit("/", 1)[-1]
     reruns = 0
     while True:
-        checks = _wait_for_resolution(pr_number, repo_slug)
+        checks = _wait_for_resolution(pr_number, repo_slug, detect_conflict)
         if not checks:
+            if detect_conflict and pr_conflicting(pr_number, repo_slug):
+                return ("conflict", "pr-conflicting")
             return ("needs_human", "ci-checks-unavailable")
         failing = [c for c in checks if c.get("bucket") == "fail"]
         if not failing:
