@@ -284,3 +284,91 @@ def test_vanished_path_is_tolerated_other_errors_are_not() -> None:
     bad = run("_gp_tolerant sh -c 'echo \"chown: x: Operation not permitted\" >&2; "
               "echo \"y: No such file or directory\" >&2; exit 1'")
     assert bad.returncode != 0 and "Operation not permitted" in bad.stderr
+
+
+# --- pinned paths are never group/other-writable at any point ------------------------------
+
+_TRACE = r'''
+. "$LIB"
+_check() {
+    bad=$(find "$G/config" "$G/hooks" "$G/modules" "$G/commondir" "$G/config.worktree" \
+        ! -type l -perm /022 2>&1 | grep -v "No such file" | head -n1)
+    printf '%s\t%s\n' "$1" "${bad:-ok}" >> "$LOG"
+}
+chmod()  { command chmod "$@";  _check "chmod $*"; }
+chown()  { command chown "$@";  _check "chown $*"; }
+chgrp()  { command chgrp "$@";  _check "chgrp $*"; }
+mv()     { command mv "$@";     _check "mv $*"; }
+_gp_chmod_sweep() { _gp_chmod_sweep_real "$@"; _rc=$?; _check "sweep $1"; return $_rc; }
+harden_git_dir "$G" "$W"
+'''
+
+
+def test_pinned_paths_never_group_writable_and_pinned_first(tmp_path: Path, monkeypatch) -> None:
+    repo = _init_repo(tmp_path)
+    worker = _env(monkeypatch)
+    g = repo / ".git"
+    (g / "modules" / "sub" / "hooks").mkdir(parents=True)
+    (g / "modules" / "sub" / "config").write_text("[core]\n")
+    (g / "hooks" / "pre-commit").write_text("#!/bin/sh\n")
+    os.chmod(g / "hooks" / "pre-commit", 0o755)
+    # baseline: the pins start out not group/other-writable (umask here may be 002); the
+    # test then asserts harden_git_dir never widens them, at any intermediate step
+    subprocess.run(["chmod", "-R", "go-w", str(g / "config"), str(g / "hooks"),
+                    str(g / "modules")], check=True)
+    # shadow the real sweep so the wrapper (defined after sourcing) can call it
+    lib = tmp_path / "git-perms-traced.sh"
+    lib.write_text(gitperms._FALLBACK_LIB.read_text().replace(
+        "_gp_chmod_sweep() {", "_gp_chmod_sweep_real() {", 1))
+    log = tmp_path / "calls.log"
+    env = dict(os.environ, LIB=str(lib), G=str(g), LOG=str(log), W=worker)
+    r = subprocess.run(["sh", "-c", _TRACE], env=env, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+
+    rows = [ln.split("\t") for ln in log.read_text().splitlines()]
+    assert rows, "no calls recorded"
+    assert all(state == "ok" for _, state in rows), [x for x in rows if x[1] != "ok"]
+    calls = [c for c, _ in rows]
+    first_share = next(i for i, c in enumerate(calls) if c == "sweep share")
+    nowrite = [i for i, c in enumerate(calls) if c == "sweep nowrite"]
+    assert len(nowrite) == 2 and max(nowrite) < first_share  # hooks, modules before sharing
+    pin_ops = [i for i, c in enumerate(calls) if "commondir." in c or "config." in c]
+    assert pin_ops and max(pin_ops) < first_share  # pins re-created before the share sweep
+    for name in ("config", "config.worktree", "commondir"):
+        assert stat.S_IMODE((g / name).stat().st_mode) == 0o644
+    assert stat.S_IMODE((g / "modules" / "sub" / "config").stat().st_mode) & 0o022 == 0
+    assert "[core]" in (g / "config").read_text()  # content kept
+
+
+def test_config_is_replaced_by_a_fresh_inode(tmp_path: Path, monkeypatch) -> None:
+    repo = _init_repo(tmp_path)
+    _env(monkeypatch)
+    cfg = repo / ".git" / "config"
+    fd = os.open(cfg, os.O_WRONLY)  # a "worker" fd opened before hardening
+    try:
+        before, text = cfg.stat().st_ino, cfg.read_text()
+        assert gitperms.harden(repo, _force=True) is True
+        assert cfg.stat().st_ino != before and cfg.read_text() == text
+        os.write(fd, b"[core]\n\thooksPath=/nope\n")  # stale fd writes to the orphaned inode
+        assert "hooksPath=/nope" not in cfg.read_text()
+    finally:
+        os.close(fd)
+
+
+def test_deep_nesting_does_not_fail_harden(tmp_path: Path, monkeypatch) -> None:
+    repo = _init_repo(tmp_path)
+    _env(monkeypatch)
+    g = repo / ".git"
+    cwd = os.getcwd()
+    try:
+        os.chdir(g / "refs" / "heads")
+        for _ in range(400):  # far beyond the walk's depth cap and any recursion limit
+            os.mkdir("d")
+            os.chdir("d")
+    finally:
+        os.chdir(cwd)
+
+    assert gitperms.harden(repo, _force=True) is True
+
+    assert stat.S_IMODE((g / "refs" / "heads").stat().st_mode) & 0o2070 == 0o2070
+    assert stat.S_IMODE((g / "config").stat().st_mode) == 0o644
