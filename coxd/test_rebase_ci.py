@@ -447,7 +447,7 @@ watch_n = {"c": 0}
 real_watch = ci_triage.watch_and_triage
 
 
-def watch_conflict_then_green(pr_url, slug, wt):
+def watch_conflict_then_green(pr_url, slug, wt, detect_conflict=True):
     watch_n["c"] += 1
     if watch_n["c"] == 1:
         return ("conflict", "pr-conflicting")
@@ -546,7 +546,7 @@ t8 = store.get_task("task-ci-8")
 sk_8 = [e for e in store.events("task-ci-8") if e["kind"] == "rebase-skipped"]
 check("_ship_tail foreign commits: rebase-skipped, no push, stops needs_human",
       st_8 == "needs_human" and t8["state"] == "needs_human"
-      and t8["reason"] == "ci-red: ci-checks-unavailable"
+      and t8["reason"] == "ci-red: pr-conflicting"
       and len(sk_8) == 1 and sk_8[0]["data"]["reason"] == "foreign commits"
       and not pushes)
 
@@ -561,7 +561,7 @@ def counting_rebase_ci(tid: str):
     return real_rebase_ci(tid)
 
 
-def always_conflict(pr_url, slug, wt):
+def always_conflict(pr_url, slug, wt, detect_conflict=True):
     watch_cap_n["c"] += 1
     return ("conflict", "pr-conflicting")
 
