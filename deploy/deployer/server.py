@@ -1,13 +1,20 @@
 """Deployer — the only container with docker.sock. Fixed command allowlist, shared-token auth.
 
 Stdlib only. Config (JSON, deployer's own file, mounted read-only) maps repo name ->
-{"cmd": [argv...], "cwd": "/abs/path"}. Request bodies are never read, so nothing a
-caller sends can change what runs. Commands run as argv (no shell).
+{"cmd": [argv...], "cwd": "/abs/path"} with optional pre-steps "backup"
+({"cmd": [argv...], "dir": "/abs/backup/root"}) and "rollback" ({"cmd": [argv...]}).
+Request bodies are never read, so nothing a caller sends can change what runs.
+Commands run as argv (no shell).
 
   POST /deploy/<repo>/<sha>[?timeout_s=N]
                              start a deploy of commit <sha> (40 hex, else 400)
                                                      -> 202 {"id", "repo", "status"}
-                             The command gets EXPECTED_SHA in its env and must sync the
+                             Runs optional pre-steps (backup, then rollback) before the main
+                             cmd, sharing the job timeout budget. Backup gets BACKUP_DIR =
+                             <dir>/<YYYY-MM-DD> (created first) plus EXPECTED_SHA. A failed
+                             pre-step sets reason "backup-failed" or "rollback-tag-failed" and
+                             skips the main cmd.
+                             The main command gets EXPECTED_SHA in its env and must sync the
                              source to it; afterwards `git rev-parse HEAD` in cwd must equal
                              it, else the job fails with reason "stale-source" (or "head-unreadable"
                              if git cannot read HEAD at all).
@@ -47,7 +54,18 @@ def _inside(root: str, path: str) -> bool:
     return path != root and os.path.commonpath([root, path]) == root
 
 
-def load_allowlist(path: str, src_root: str = DEFAULT_SRC_ROOT) -> dict[str, dict]:
+def _inside_any(path: str, *roots: str | None) -> bool:
+    return any(_inside(r, path) for r in roots if r)
+
+
+def _check_cmd(cmd: object, label: str) -> list[str]:
+    if not (isinstance(cmd, list) and cmd and all(isinstance(a, str) for a in cmd)):
+        raise ValueError(f"{label} must be a non-empty list of strings")
+    return list(cmd)
+
+
+def load_allowlist(path: str, src_root: str = DEFAULT_SRC_ROOT,
+                   backup_root: str | None = None) -> dict[str, dict]:
     if os.path.isdir(path):
         raise ValueError(f"allowlist path {path} is a directory (missing file bind-mounted?)")
     if not os.path.isfile(path):
@@ -60,27 +78,45 @@ def load_allowlist(path: str, src_root: str = DEFAULT_SRC_ROOT) -> dict[str, dic
     for name, ent in raw.items():
         if not isinstance(ent, dict):
             raise ValueError(f"{name}: entry must be a JSON object with cmd and cwd")
-        cmd, cwd = ent.get("cmd"), ent.get("cwd")
         if not REPO_RE.match(name):
             raise ValueError(f"bad repo name {name!r}")
-        if not (isinstance(cmd, list) and cmd and all(isinstance(a, str) for a in cmd)):
-            raise ValueError(f"{name}: cmd must be a non-empty list of strings")
+        cmd = _check_cmd(ent.get("cmd"), f"{name}: cmd")
+        cwd = ent.get("cwd")
         if not (isinstance(cwd, str) and os.path.isabs(cwd)):
             raise ValueError(f"{name}: cwd must be an absolute path")
         if not _inside(src_root, cwd):
             raise ValueError(f"{name}: cwd {cwd} must be inside source root {src_root}")
-        out[name] = {"cmd": list(cmd), "cwd": cwd}
+        entry: dict = {"cmd": cmd, "cwd": cwd}
+        backup = ent.get("backup")
+        if backup is not None:
+            if not isinstance(backup, dict):
+                raise ValueError(f"{name}: backup must be a JSON object with cmd and dir")
+            bcmd = _check_cmd(backup.get("cmd"), f"{name}: backup.cmd")
+            bdir = backup.get("dir")
+            if not (isinstance(bdir, str) and os.path.isabs(bdir)):
+                raise ValueError(f"{name}: backup.dir must be an absolute path")
+            if not _inside_any(bdir, src_root, backup_root):
+                raise ValueError(f"{name}: backup.dir {bdir} must be inside allowed root")
+            entry["backup"] = {"cmd": bcmd, "dir": bdir}
+        rollback = ent.get("rollback")
+        if rollback is not None:
+            if not isinstance(rollback, dict):
+                raise ValueError(f"{name}: rollback must be a JSON object with cmd")
+            entry["rollback"] = {"cmd": _check_cmd(rollback.get("cmd"), f"{name}: rollback.cmd")}
+        out[name] = entry
     return out
 
 
 class Deployer:
     def __init__(self, allowlist: dict[str, dict], token: str, log_dir: str | None = None,
-                 src_root: str | None = None, job_timeout_s: float = DEFAULT_JOB_TIMEOUT_S):
+                 src_root: str | None = None, job_timeout_s: float = DEFAULT_JOB_TIMEOUT_S,
+                 backup_root: str | None = None):
         if not token:
             raise ValueError("DEPLOYER_TOKEN is empty; refusing to start")
         self.allowlist = allowlist
         self.job_timeout_s = job_timeout_s
         self.src_root = src_root  # when set, cwd is re-checked right before every spawn
+        self.backup_root = backup_root
         self.token = token
         self.log_dir = log_dir or tempfile.mkdtemp(prefix="deployer-")
         os.makedirs(self.log_dir, exist_ok=True)
@@ -129,6 +165,22 @@ class Deployer:
             except OSError:
                 pass
 
+    @staticmethod
+    def _exec(cmd: list[str], cwd: str, env: dict[str, str], log, timeout: float) -> int:
+        p = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL,
+                             stdout=log, stderr=subprocess.STDOUT,
+                             env=env, start_new_session=True)
+        try:
+            return p.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                p.kill()
+            p.wait()
+            log.write(f"\ndeployer: timed out after {timeout:.0f}s, killed\n".encode())
+            return 124
+
     def _run(self, job: dict, ent: dict) -> None:
         code = -1
         try:
@@ -138,34 +190,61 @@ class Deployer:
                     # redirect the command outside the source root.
                     if self.src_root is not None and not _inside(self.src_root, ent["cwd"]):
                         raise OSError(f"cwd {ent['cwd']} is no longer inside {self.src_root}")
-                    p = subprocess.Popen(ent["cmd"], cwd=ent["cwd"], stdin=subprocess.DEVNULL,
-                                         stdout=log, stderr=subprocess.STDOUT,
-                                         env={**os.environ, "EXPECTED_SHA": job["sha"]},
-                                         start_new_session=True)
-                    try:
-                        code = p.wait(timeout=job["timeout_s"])
-                    except subprocess.TimeoutExpired:
-                        try:
-                            os.killpg(p.pid, signal.SIGKILL)
-                        except (ProcessLookupError, PermissionError):
-                            p.kill()
-                        p.wait()
-                        log.write(f"\ndeployer: timed out after {job['timeout_s']:.0f}s, "
-                                  "killed\n".encode())
-                        code = 124
-                    if code == 0:
-                        head, err = self._head(ent["cwd"])
-                        if head is None:
-                            log.write(f"\ndeployer: head-unreadable: {err}\n".encode())
-                            job["reason"] = "head-unreadable"
-                            code = STALE_RC
-                        elif head != job["sha"]:
-                            log.write(f"\ndeployer: stale-source: HEAD is {head}, "
-                                      f"expected {job['sha']}\n".encode())
-                            job["reason"] = "stale-source"
-                            code = STALE_RC
                 except OSError as e:
                     log.write(f"deployer: failed to start: {e}\n".encode())
+                    return
+
+                base_env = {**os.environ, "EXPECTED_SHA": job["sha"]}
+                steps: list[tuple[str, str | None, list[str], dict[str, str]]] = []
+                backup = ent.get("backup")
+                if backup is not None:
+                    bdir = os.path.join(backup["dir"], time.strftime("%Y-%m-%d"))
+                    steps.append(("backup", "backup-failed", backup["cmd"],
+                                  {**base_env, "BACKUP_DIR": bdir}))
+                rollback = ent.get("rollback")
+                if rollback is not None:
+                    steps.append(("rollback", "rollback-tag-failed", rollback["cmd"], base_env))
+                steps.append(("deploy", None, ent["cmd"], base_env))
+
+                deadline = time.monotonic() + job["timeout_s"]
+                for idx, (step_name, fail_reason, step_cmd, step_env) in enumerate(steps):
+                    prefix = "" if idx == 0 else "\n"
+                    log.write(f"{prefix}deployer: step {step_name}\n".encode())
+                    log.flush()
+                    try:
+                        if step_name == "backup":
+                            if self.src_root is not None and not _inside_any(
+                                    backup["dir"], self.src_root, self.backup_root):
+                                raise OSError(f"backup dir {backup['dir']} is no longer "
+                                              "inside allowed root")
+                            os.makedirs(step_env["BACKUP_DIR"], exist_ok=True)
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            log.write(
+                                f"\ndeployer: timed out after {job['timeout_s']:.0f}s\n".encode())
+                            step_code = 124
+                        else:
+                            step_code = self._exec(step_cmd, ent["cwd"], step_env, log, remaining)
+                    except OSError as e:
+                        log.write(f"deployer: failed to start: {e}\n".encode())
+                        step_code = -1
+                    if step_code != 0:
+                        code = step_code
+                        if fail_reason is not None:
+                            job["reason"] = fail_reason
+                        return
+
+                code = 0
+                head, err = self._head(ent["cwd"])
+                if head is None:
+                    log.write(f"\ndeployer: head-unreadable: {err}\n".encode())
+                    job["reason"] = "head-unreadable"
+                    code = STALE_RC
+                elif head != job["sha"]:
+                    log.write(f"\ndeployer: stale-source: HEAD is {head}, "
+                              f"expected {job['sha']}\n".encode())
+                    job["reason"] = "stale-source"
+                    code = STALE_RC
         finally:
             job["exit_code"] = code
             job["status"] = "succeeded" if code == 0 else "failed"
@@ -280,9 +359,11 @@ def main() -> None:
     token = os.environ.get("DEPLOYER_TOKEN", "")
     cfg = os.environ.get("DEPLOYER_CONFIG", "/etc/deployer/allowlist.json")
     root = os.environ.get("DEPLOYER_SRC_ROOT", DEFAULT_SRC_ROOT)
+    broot = os.environ.get("DEPLOYER_BACKUP_ROOT") or None
     try:
-        d = Deployer(load_allowlist(cfg, root), token, os.environ.get("DEPLOYER_LOG_DIR"), root,
-                     float(os.environ.get("DEPLOYER_JOB_TIMEOUT_S") or DEFAULT_JOB_TIMEOUT_S))
+        d = Deployer(load_allowlist(cfg, root, broot), token, os.environ.get("DEPLOYER_LOG_DIR"),
+                     root, float(os.environ.get("DEPLOYER_JOB_TIMEOUT_S") or DEFAULT_JOB_TIMEOUT_S),
+                     broot)
     except (ValueError, OSError) as e:
         print(f"deployer: FATAL config error: {e}. See deploy/README.md (deployer setup).",
               flush=True)

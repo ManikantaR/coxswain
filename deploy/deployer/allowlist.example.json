@@ -1,6 +1,13 @@
 {
   "example-app": {
     "cmd": ["sh", "-c", "git fetch origin && git checkout --detach \"$EXPECTED_SHA\" && docker compose up -d --build"],
-    "cwd": "/volume1/docker/example-app"
+    "cwd": "/volume1/docker/example-app",
+    "backup": {
+      "cmd": ["sh", "-c", "pg_dump -Fc -f \"$BACKUP_DIR/db.dump\" \"$DATABASE_URL\""],
+      "dir": "/volume1/docker/backups/example-app"
+    },
+    "rollback": {
+      "cmd": ["docker", "tag", "example-app:latest", "example-app:rollback"]
+    }
   }
 }
