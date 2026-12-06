@@ -14,10 +14,27 @@ import subprocess
 from pathlib import Path
 
 CLI_WRAPPER = "/usr/local/bin/coxd-claude"
+DEFAULT_CACHE_DIR = "/work/.cache"
+DEFAULT_TMPDIR = "/tmp/coxd"
 
 
 def user() -> str | None:
     return os.environ.get("COXD_WORKER_USER") or None
+
+
+def cache_env() -> list[str]:
+    """KEY=VAL entries for the worker: shared package caches + a tmpfs TMPDIR.
+
+    Every task worktree used to do a cold `pnpm install` and build its own venv, and
+    pytest/vitest temp files fsync'd to the mirrored disks (~115 GB/day). The caches
+    live under COXD_CACHE_DIR, which MUST be on the same filesystem as the worktrees
+    (/work) so pnpm/uv hard-link instead of copy. TMPDIR is a tmpfs (see compose).
+    """
+    c = os.environ.get("COXD_CACHE_DIR") or DEFAULT_CACHE_DIR
+    t = os.environ.get("COXD_WORKER_TMPDIR") or DEFAULT_TMPDIR
+    return [f"PNPM_STORE_DIR={c}/pnpm-store", f"npm_config_store_dir={c}/pnpm-store",
+            f"PIP_CACHE_DIR={c}/pip", f"UV_CACHE_DIR={c}/uv", "UV_LINK_MODE=hardlink",
+            f"TMPDIR={t}"]
 
 
 def wrap(argv: list[str]) -> list[str]:
@@ -28,7 +45,7 @@ def wrap(argv: list[str]) -> list[str]:
         return argv
     return ["setpriv", f"--reuid={u}", f"--regid={u}", "--init-groups",
             "--no-new-privs", "--inh-caps=-all",
-            "env", f"HOME=/home/{u}", f"USER={u}", f"LOGNAME={u}", *argv]
+            "env", f"HOME=/home/{u}", f"USER={u}", f"LOGNAME={u}", *cache_env(), *argv]
 
 
 def cli_path() -> str | None:
