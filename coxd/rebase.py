@@ -1,8 +1,9 @@
 """Auto-rebase: after a coxd PR merges, bring the other open coxd PRs of that repo
 up to date with the target branch (control plane, not the worker).
 
-Per behind `pr_ready` task: ownership check (every commit must carry coxd's own
-identity) -> `git rebase origin/<target>` -> clean: re-run gate + PII gate, then
+Per behind `pr_ready` task (or a `ci-watching` task whose PR is conflicting so CI
+won't run): ownership check (every commit must carry coxd's own identity) ->
+`git rebase origin/<target>` -> clean: re-run gate + PII gate, then
 `--force-with-lease` push of the task's own branch -> conflict: abort and hand the
 task to the existing resume-from-pr_ready path with a conflict note. At most one
 attempt per task per target-branch commit (recorded in the event's `target_sha`).
@@ -192,6 +193,42 @@ def rebase_task(t: dict, slug: str, target: str, sha: str, who: tuple[str, str])
         _reset(wt, orig, env)
         return rec("rebase-failed", stage="push", err=(push.stderr or "")[-300:])
     return rec("rebased", sha=new_sha)
+
+
+def rebase_ci_watching(task_id: str) -> str | None:
+    """One auto-rebase attempt for a task currently in `ci-watching` whose PR is
+    conflicting. Returns the `rebase_task` outcome kind, `'rebase-failed'` on an
+    unexpected error, or None when preconditions are not met (or already tried for
+    this target sha)."""
+    t = store.get_task(task_id)
+    if not t or t["state"] != "ci-watching" or not t.get("pr_url") or not t.get("repo_path"):
+        return None
+    repo_path = Path(t["repo_path"])
+    slug = ci_triage.repo_slug(str(repo_path))
+    if not slug:
+        return None
+    target = (registry.load(t["repo"]) or {}).get("target_branch") or "main"
+    if _git(repo_path, "fetch", "--quiet", "--prune").returncode != 0:
+        return None
+    sha = _out(repo_path, "rev-parse", "--verify", f"refs/remotes/origin/{target}")
+    if not sha:
+        return None
+    who = identity(repo_path)
+    if not who:
+        return None
+    if _done_for(task_id, sha):
+        return None
+    if not store.cas_state(task_id, "ci-watching", "gating", "auto-rebase"):
+        return None
+    try:
+        return rebase_task(t, slug, target, sha, who)
+    except Exception as e:  # noqa: BLE001
+        store.append_event(task_id, "rebase-failed",
+                           {"target_sha": sha, "stage": "error", "err": str(e)[-300:]})
+        return "rebase-failed"
+    finally:
+        store.cas_state(task_id, "gating", "ci-watching", None,
+                        expect_reason="auto-rebase")
 
 
 def rebase_repo(repo: str, running=0, concurrency: int = 2) -> bool:

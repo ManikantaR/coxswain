@@ -263,6 +263,48 @@ def _last_review(task_id: str) -> tuple[str, list] | None:
     return None
 
 
+def _commit_count(wt: Path) -> int | None:
+    """Commits on HEAD ahead of the branch point, or None if git cannot tell."""
+    try:
+        r = sandbox.run_in_worktree(
+            ["git", "rev-list", "--count", f"{gate._base_ref(wt)}..HEAD"], wt)
+    except Exception:
+        return None
+    if r.returncode != 0:
+        return None
+    try:
+        return int(r.stdout.strip())
+    except (ValueError, AttributeError):
+        return None
+
+
+async def _ensure_commits(task_id: str, wt: Path, worker_model: str, emit,
+                          effort: str) -> str | None:
+    """Stop before gate/review when the worker made zero commits vs base.
+
+    If the worktree is dirty, give the session one resume to commit its work;
+    otherwise (or if commits remain 0 after the resume) stop with no-changes.
+    """
+    count = _commit_count(wt)
+    if count is None or count > 0:
+        return None
+    snap = _snapshot(wt)
+    dirty = bool(snap and snap[1])
+    if dirty:
+        emit("no-commits", {"dirty": True})
+        await _resume_fix(
+            task_id, wt, worker_model, emit,
+            "You changed files but made no commit. Commit your work with a clear message.",
+            effort=effort, detect_stall=False,
+        )
+        recount = _commit_count(wt)
+        if recount == 0:
+            return _terminal(task_id, "needs_human", "no-changes")
+        return None
+    emit("no-commits", {"dirty": False})
+    return _terminal(task_id, "needs_human", "no-changes")
+
+
 async def _gate_review_ship(task_id: str, wt: Path, repo: str, entry: dict,
                             worker_model: str, review_model: str, effort: str,
                             emit, review_effort: str = "medium",
@@ -270,6 +312,9 @@ async def _gate_review_ship(task_id: str, wt: Path, repo: str, entry: dict,
                             rereview_effort: str | None = None) -> str:
     """The tail shared by a fresh implement (run_task) and a human-resumed retry
     (resume_task): gate (+ resumed fix loop) -> one review pass -> ship -> CI watch."""
+    stop = await _ensure_commits(task_id, wt, worker_model, emit, effort)
+    if stop is not None:
+        return stop
     rereview_model = rereview_model or review_model
     rereview_effort = rereview_effort or review_effort
     fixes = 0
@@ -403,7 +448,25 @@ async def _ship_tail(task_id: str, wt: Path, emit) -> str:
             ci_outcome, detail = await asyncio.to_thread(
                 ci_triage.watch_and_triage, url, slug, wt)
             emit("ci-triage", {"outcome": ci_outcome, "detail": detail})
-            if ci_outcome == "needs_human":
+            if ci_outcome == "conflict":
+                import rebase
+                rb_outcome = await asyncio.to_thread(rebase.rebase_ci_watching, task_id)
+                emit("ci-rebase", {"outcome": rb_outcome})
+                if rb_outcome == "rebased":
+                    ci_outcome, detail = await asyncio.to_thread(
+                        ci_triage.watch_and_triage, url, slug, wt, False)
+                    emit("ci-triage", {"outcome": ci_outcome, "detail": detail})
+                elif rb_outcome == "rebase-conflict":
+                    cur = store.get_task(task_id)
+                    return cur["state"] if cur else "queued"
+                else:
+                    cur = store.get_task(task_id)
+                    if cur and cur["state"] == "needs_human":
+                        # gate/PII stop inside the rebase: re-assert so the ping goes out
+                        return _terminal(task_id, "needs_human", cur.get("reason"))
+                    return _terminal(task_id, "needs_human",
+                                     "ci-red: pr-conflicting")
+            if ci_outcome in ("needs_human", "conflict"):
                 return _terminal(task_id, "needs_human", f"ci-red: {detail}")
     # pr | local -> ready for the captain's merge (the one standing human gate)
     return _terminal(task_id, "pr_ready", None)

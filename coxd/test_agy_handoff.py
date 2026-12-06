@@ -17,7 +17,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 os.environ.pop("COXD_WORKER_USER", None)  # sandbox.wrap is a no-op off the NAS
 os.environ["COXD_HOME"] = tempfile.mkdtemp(prefix="coxd-agy-")
 os.environ["COXD_WORKTREES"] = tempfile.mkdtemp(prefix="coxd-agy-wt-")
-os.environ.pop("COXD_WORKER_USER", None)  # sandbox.wrap needs root; not under test here
+# own tmp dir: envscrub's scratch home must be chmod-able by us
+# (a stale one may be owned by another uid)
+tempfile.tempdir = tempfile.mkdtemp(prefix="coxd-agy-tmp-")
 
 import agy_handoff  # noqa: E402
 import board  # noqa: E402
@@ -177,6 +179,10 @@ check("no branch on failure", subprocess.run(
 
 # --- agy_tokens_trailer: valid int, missing, malformed -----------------------
 tr_repo = Path(tempfile.mkdtemp(prefix="coxd-agy-trailer-"))
+# The temp repo is owned by whoever runs this test; the worker-user sandbox
+# (COXD_WORKER_USER) cannot read it, so read it as the current user here.
+agy_handoff.sandbox.run_in_worktree = lambda args, cwd: subprocess.run(
+    args, cwd=str(cwd), capture_output=True, text=True)
 git(tr_repo, "init", "-b", "main")
 (tr_repo / "f.txt").write_text("v1\n")
 git(tr_repo, "add", ".")

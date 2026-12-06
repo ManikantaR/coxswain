@@ -5,7 +5,7 @@
 set -euo pipefail
 
 usage() {
-  echo "usage: agy-next <task_id> [--model <agy-model-id>] [--no-sandbox]   (model default \$AGY_MODEL or gemini-4-neon-high; list: agy models)" >&2
+  echo "usage: agy-next <task_id> [--model <agy-model-id>] [--no-sandbox] [--force]   (model default \$AGY_MODEL or gemini-4-neon-high; list: agy models)" >&2
   echo "       agy-next --next [--no-sandbox]" >&2
   echo "       agy-next --prune [--dry-run]" >&2
   exit 2
@@ -14,6 +14,7 @@ usage() {
 prune=0
 dry=0
 next=0
+force=0  # --force: run even if the task is no longer waiting_agy
 sandbox=1  # agy --sandbox (terminal restrictions) unless --no-sandbox
 tid=""
 if [ "$1" = "--prune" ]; then
@@ -44,6 +45,7 @@ else
     case $1 in
       --model) [ $# -ge 2 ] || usage; model=$2; shift 2 ;;
       --no-sandbox) sandbox=0; shift ;;
+      --force) force=1; shift ;;
       *) usage ;;
     esac
   done
@@ -523,6 +525,78 @@ wt="$REPO_ROOT/$repo.agy/$tid"
 [ -e "$main/.git" ] || { echo "agy-next: $main is not a git repo" >&2; exit 1; }
 
 git -C "$main" fetch --quiet origin
+
+# Refuse to re-run a task that is no longer waiting for agy: its round was already pushed and
+# coxd has moved on (queued/gating/...). A second run burns a full agy session for nothing.
+# 1. The board is authoritative. 2. If it is unreachable (or does not know the task), look for
+# this round's commit on the remote handoff branch that is newer than waiting_since.
+# --force skips both checks.
+if [ "$force" = 1 ]; then
+  echo "agy-next: --force, skipping waiting_agy check" >&2
+else
+  board_state="" board_ws="" board_sha="" board_ts=""
+  if curl -fsS -m 15 --connect-timeout 5 "${COXD_URL%/}/api/tasks" -o "$tmp/board.json" </dev/null 2>/dev/null; then
+    board_row=$(python3 - "$tmp/board.json" "$tid" <<'PY' 2>/dev/null || true
+import json, re, sys
+def clean(v, pat):
+    v = "" if v is None or isinstance(v, (dict, list, bool)) else str(v)
+    return v if re.fullmatch(pat, v) else ""
+try:
+    data = json.load(open(sys.argv[1]))
+    tasks = data.get("tasks") if isinstance(data, dict) else data
+    row = next(t for t in tasks if isinstance(t, dict) and t.get("id") == sys.argv[2])
+    pk = row.get("agy_pickup") if isinstance(row.get("agy_pickup"), dict) else {}
+    print("|".join([clean(row.get("state"), r"[A-Za-z0-9_-]{1,40}"),
+                     clean(row.get("waiting_since"), r"[0-9]+(\.[0-9]+)?"),
+                     clean(pk.get("sha"), r"[0-9a-fA-F]{4,64}"),
+                     clean(pk.get("ts"), r"[0-9]+(\.[0-9]+)?")]))
+except Exception:
+    pass
+PY
+)
+    if [ -n "$board_row" ]; then
+      IFS="|" read -r board_state board_ws board_sha board_ts <<< "$board_row" || true
+    fi
+  fi
+  if [ "$board_state" != "waiting_agy" ]; then
+    # newest commit on the remote handoff branch whose subject is exactly this round's
+    br_sha="" br_ts=""
+    if git -C "$main" rev-parse --verify --quiet "refs/remotes/origin/$branch" >/dev/null; then
+      br_line=$(git -C "$main" log --fixed-strings --grep="agy: $tid round $round" \
+        --format='%H %ct %s' "refs/remotes/origin/$branch" 2>/dev/null || true)
+      while read -r h ct subj; do
+        [ "$subj" = "agy: $tid round $round" ] || continue
+        br_sha=$h br_ts=$ct
+        break
+      done <<< "$br_line"
+    fi
+    skip=0 state_show="" sha_show="" ts_show=""
+    if [ -n "$board_state" ]; then
+      # Board answered and the task is not waiting_agy: the push was already picked up.
+      skip=1 state_show=$board_state
+      if [ -n "$board_sha" ]; then sha_show=$board_sha ts_show=$board_ts
+      elif [ -n "$br_sha" ]; then sha_show=$br_sha ts_show=$br_ts; fi
+    elif [ -n "$br_sha" ] && { [ -z "$board_ws" ] \
+        || python3 -c 'import sys; sys.exit(0 if float(sys.argv[1]) > float(sys.argv[2]) else 1)' "$br_ts" "$board_ws"; }; then
+      skip=1 state_show="unknown, board unreachable" sha_show=$br_sha ts_show=$br_ts
+    fi
+    if [ "$skip" = 1 ]; then
+      msg="Nothing to do: round $round"
+      age=""
+      if [ -n "$ts_show" ]; then
+        age=$(python3 -c '
+import sys, time
+m = max(0, int((time.time() - float(sys.argv[1])) // 60))
+print("%d min" % m if m < 120 else "%d h" % (m // 60))' "$ts_show" 2>/dev/null || true)
+      fi
+      if [ -n "$age" ]; then msg="$msg was pushed $age ago"; else msg="$msg was already pushed"; fi
+      [ -z "$sha_show" ] || msg="$msg (commit ${sha_show:0:7})"
+      echo "$msg. coxd is now checking it (state: $state_show). Use --force to run anyway."
+      exit 0
+    fi
+  fi
+fi
+
 if [ "${AGY_NEXT_PRUNE:-1}" != "0" ]; then
   prune_all quiet nodry "$tid" || true
 fi
@@ -850,7 +924,7 @@ check_rate_limit
 
 if git diff --quiet "$pre"..HEAD && [ -z "$(git status --porcelain)" ]; then
   final_status "no changes"
-  echo "agy made no changes"
+  echo "agy made no changes: agy finished but changed no files; the task stays waiting_agy. Re-run, or resume it in coxd with a note."
   exit 1
 fi
 
