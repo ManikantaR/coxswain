@@ -256,11 +256,26 @@ def _check_eligible(t: dict, slug: str) -> tuple[bool, str, str | None]:
             return False, f"touches sacred path ({p})", head_sha
 
     try:
-        ci_green, _commits = landed._pr_facts(pr_url, slug)
+        ci_green, commits = landed._pr_facts(pr_url, slug)
     except Exception:  # noqa: BLE001 - fail closed
         return False, "CI status lookup failed", head_sha
     if not ci_green:
         return False, "CI is not green", head_sha
+
+    # Every commit on the PR must be coxd's own (same identity rule as is_clean_merge);
+    # a person's/outsider's push after review was never covered by the GREEN tier.
+    bots = [landed.coxd_identity_email(t.get("repo_path"))]
+    raw_bots = entry.get("bot_authors")
+    if isinstance(raw_bots, list):
+        bots += [b for b in raw_bots if isinstance(b, str)]
+    bot_set = {b.strip().lower() for b in bots if b and b.strip()}
+    if not bot_set:
+        return False, "coxd commit identity unknown", head_sha
+    if not commits:
+        return False, "PR commits unavailable", head_sha
+    if not all((a or "").lower() in bot_set and (c or "").lower() in bot_set
+               for a, c in commits):
+        return False, "PR has non-coxd commit", head_sha
 
     dep_ok, dep_why = _check_depends_on(t.get("brief") or "", slug)
     if not dep_ok:
@@ -337,9 +352,13 @@ def sweep(now: float | None = None, window_s: int = DEFAULT_WINDOW_S) -> list[di
         if win is not None:
             sched_sha = win.get("sha")
             deadline = win.get("deadline")
-            if (isinstance(deadline, (int, float))
-                    and not isinstance(deadline, bool)
-                    and now < deadline):
+            if (isinstance(deadline, bool) or not isinstance(deadline, (int, float))
+                    or not math.isfinite(deadline)):
+                if _abort_if_open(tid, sched_sha, "invalid window deadline"):
+                    actions.append({"task_id": tid, "action": "aborted",
+                                    "reason": "invalid window deadline"})
+                continue
+            if now < deadline:
                 continue
             if repo in merged_repos:
                 continue  # one merge per repo per pass
@@ -364,6 +383,8 @@ def sweep(now: float | None = None, window_s: int = DEFAULT_WINDOW_S) -> list[di
                     actions.append({"task_id": tid, "action": "aborted"})
                 continue
             with _merge_lock:
+                # Hold _window_lock through the merge so cancel() either lands before
+                # (merge skipped) or sees the window already closed (reports failure).
                 with _window_lock:
                     cur = store.get_task(tid)
                     cur_evs = store.events(tid)
@@ -372,28 +393,28 @@ def sweep(now: float | None = None, window_s: int = DEFAULT_WINDOW_S) -> list[di
                             or cur_win is None or cur_win.get("sha") != sched_sha
                             or _is_cancelled(cur_evs, sched_sha)):
                         continue
-                merged_repos.add(repo)
-                try:
-                    r = landed._run([
-                        "gh", "pr", "merge", pr_num, "-R", slug,
-                        "--squash", "--match-head-commit", sched_sha,
-                    ])
-                except Exception as e:  # noqa: BLE001 - record failure, never crash sweep
-                    store.append_event(tid, "automerge-failed",
-                                       {"sha": sched_sha, "error": str(e)[-400:]})
-                    actions.append({"task_id": tid, "action": "failed"})
-                    continue
-                if r.returncode == 0:
-                    store.append_event(tid, "automerge-merged",
-                                       {"sha": sched_sha, "pr_url": t["pr_url"]})
-                    actions.append({"task_id": tid, "action": "merged", "sha": sched_sha})
-                else:
-                    err = "\n".join(x for x in ((r.stderr or "").strip(),
-                                                (r.stdout or "").strip()) if x)[-400:]
-                    err = err or f"gh pr merge exited {r.returncode}"
-                    store.append_event(tid, "automerge-failed",
-                                       {"sha": sched_sha, "error": err})
-                    actions.append({"task_id": tid, "action": "failed", "error": err})
+                    merged_repos.add(repo)
+                    try:
+                        r = landed._run([
+                            "gh", "pr", "merge", pr_num, "-R", slug,
+                            "--squash", "--match-head-commit", sched_sha,
+                        ])
+                    except Exception as e:  # noqa: BLE001 - record failure, never crash sweep
+                        store.append_event(tid, "automerge-failed",
+                                           {"sha": sched_sha, "error": str(e)[-400:]})
+                        actions.append({"task_id": tid, "action": "failed"})
+                        continue
+                    if r.returncode == 0:
+                        store.append_event(tid, "automerge-merged",
+                                           {"sha": sched_sha, "pr_url": t["pr_url"]})
+                        actions.append({"task_id": tid, "action": "merged", "sha": sched_sha})
+                    else:
+                        err = "\n".join(x for x in ((r.stderr or "").strip(),
+                                                    (r.stdout or "").strip()) if x)[-400:]
+                        err = err or f"gh pr merge exited {r.returncode}"
+                        store.append_event(tid, "automerge-failed",
+                                           {"sha": sched_sha, "error": err})
+                        actions.append({"task_id": tid, "action": "failed", "error": err})
             continue
 
         # No open window: check eligibility and schedule cancel window.

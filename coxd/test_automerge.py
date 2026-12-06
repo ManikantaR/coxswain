@@ -48,6 +48,7 @@ class _FakeEnv:
         self.pr_views: dict[str, dict | None] = {}
         self.issue_bodies: dict[str, str | None] = {}
         self.ci_green: dict[str, bool] = {}
+        self.commits: dict[str, list[tuple[str, str]]] = {}
         self.open_deps_result: bool | Exception = False
         self.merge_rc: int = 0
         self.merge_stderr: str = ""
@@ -96,7 +97,7 @@ class _FakeEnv:
 
     def _pr_facts(self, pr_url: str, slug: str) -> tuple[bool, list[tuple[str, str]]]:
         n = pr_url.rstrip("/").rsplit("/", 1)[-1]
-        return (self.ci_green.get(n, True), OWN)
+        return (self.ci_green.get(n, True), self.commits.get(n, OWN))
 
     def _open_deps(self, slug: str, body: str) -> bool:
         if isinstance(self.open_deps_result, Exception):
@@ -402,6 +403,70 @@ try:
     automerge.sweep(now=t0)
     automerge.sweep(now=t0 + 601)
     check("at most one merge per repo in a single sweep pass", len(env.merge_calls) == 1)
+
+    # --- 13. Commit identity: non-coxd / empty commit list never schedules ----
+    _make_pr_ready("am-human", REPO, 4131)
+    env.pr_views["4131"] = _clean_view("f1" * 20)
+    env.commits["4131"] = OWN + [("person@example.invalid", "person@example.invalid")]
+    _make_pr_ready("am-nocommits", REPO, 4132)
+    env.pr_views["4132"] = _clean_view("f2" * 20)
+    env.commits["4132"] = []
+    automerge.sweep(now=t0)
+    check("non-coxd commit on PR -> not scheduled",
+          "automerge-scheduled" not in _ev_kinds("am-human"))
+    check("empty commit list -> not scheduled",
+          "automerge-scheduled" not in _ev_kinds("am-nocommits"))
+    # A person pushes after scheduling: deadline re-check aborts, no merge
+    _make_pr_ready("am-push", REPO, 4133)
+    env.pr_views["4133"] = _clean_view("f3" * 20)
+    env.merge_calls.clear()
+    automerge.sweep(now=t0)
+    check("clean-commit PR scheduled", "automerge-scheduled" in _ev_kinds("am-push"))
+    env.commits["4133"] = OWN + [("person@example.invalid", BOT)]
+    automerge.sweep(now=t0 + 601)
+    check("human commit pushed in window -> aborted, no merge",
+          "automerge-aborted" in _ev_kinds("am-push") and not env.merge_calls)
+    for tid in ("am-human", "am-nocommits", "am-push"):
+        store.archive_task(tid)
+
+    # --- 14. Invalid deadline fails closed -------------------------------------
+    _make_pr_ready("am-baddl", REPO, 4134)
+    env.pr_views["4134"] = _clean_view("f4" * 20)
+    store.append_event("am-baddl", "automerge-scheduled", {"sha": "f4" * 20})
+    env.merge_calls.clear()
+    automerge.sweep(now=t0)
+    check("missing deadline -> aborted, no merge",
+          "automerge-aborted" in _ev_kinds("am-baddl") and not env.merge_calls)
+    store.archive_task("am-baddl")
+
+    # --- 15. cancel() racing the merge is serialized by the window lock --------
+    _make_pr_ready("am-race", REPO, 4135)
+    env.pr_views["4135"] = _clean_view("f5" * 20)
+    automerge.sweep(now=t0)
+    race: dict = {}
+    orig_run = env._run
+
+    def _run_with_cancel(args, cwd=None):
+        if args[:3] == ["gh", "pr", "merge"]:
+            import threading
+            th = threading.Thread(target=lambda: race.update(r=automerge.cancel("am-race")))
+            th.start()
+            th.join(0.3)
+            race["blocked_during_merge"] = th.is_alive()
+            race["th"] = th
+        return orig_run(args, cwd)
+
+    landed._run = _run_with_cancel
+    try:
+        automerge.sweep(now=t0 + 601)
+    finally:
+        landed._run = orig_run
+    race["th"].join(5)
+    check("cancel during merge is blocked until merge finishes, then reports no window",
+          race.get("blocked_during_merge") is True
+          and race["r"][0] is False
+          and "automerge-merged" in _ev_kinds("am-race")
+          and "automerge-cancelled" not in _ev_kinds("am-race"))
 finally:
     env.restore()
 
