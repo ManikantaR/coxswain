@@ -17,6 +17,7 @@ GOOD = f"""\
 8 1 0:4 /@docker/containers/{H}/resolv.conf /etc/resolv.conf rw - btrfs /dev/x rw
 9 1 0:4 /@docker/containers/{H}/hostname /etc/hostname rw - btrfs /dev/x rw
 10 1 0:4 /@docker/containers/{H}/hosts /etc/hosts rw - btrfs /dev/x rw
+11 1 0:6 / /tmp/coxd rw - tmpfs tmpfs rw,size=2097152k
 """
 
 
@@ -36,6 +37,6 @@ def test_expected_mounts_pass(tmp_path):
 
 
 def test_share_bound_onto_repo_fails(tmp_path):
-    r = run(tmp_path, GOOD + "11 1 0:5 /documents /repo rw - btrfs /dev/y rw\n")
+    r = run(tmp_path, GOOD + "12 1 0:5 /documents /repo rw - btrfs /dev/y rw\n")
     assert r.returncode == 1
     assert "FAIL mount not backed by a docker volume: /repo" in r.stdout
