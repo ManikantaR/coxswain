@@ -25,6 +25,7 @@ from zoneinfo import ZoneInfo
 import agy_handoff
 import agycompare
 import agyusage
+import automerge
 import ci_parity
 import factory
 import intake
@@ -208,6 +209,11 @@ _STATUS_SENTENCES: dict[str, str] = {
     "greenlight": "Greenlight check finished",
     "pii-block": "Blocked by privacy check",
     "streak": "Merge streak updated",
+    "automerge-scheduled": "Auto-merge scheduled",
+    "automerge-cancelled": "Auto-merge cancelled",
+    "automerge-aborted": "Auto-merge aborted",
+    "automerge-merged": "Auto-merged pull request",
+    "automerge-failed": "Auto-merge failed",
 }
 
 REASON_SENTENCES: dict[str, str] = {
@@ -721,6 +727,7 @@ def _tasks_payload(show_archived: bool = False, *, fetch_queue: bool = True) -> 
             # Deploy button shows on a landed task whose repo has a deploy command.
             "approve_auto": levels.setdefault(
                 t["repo"], registry.merge_level(t["repo"])) == "proposed",
+            "automerge_at": automerge.window_deadline(t, evs),
             "deployable": t["state"] == "landed" and _repo_has_deploy(t["repo"]),
             "last": last_status,
             "timing": timeline.derive(t, evs, now),
@@ -966,6 +973,16 @@ async def api_repo_approve_auto(req: Request) -> JSONResponse:
         return JSONResponse({"error": "no pending auto-merge proposal for this repo"},
                             status_code=400)
     return JSONResponse({"ok": True, "merge_level": "auto"})
+
+
+async def api_task_cancel_automerge(req: Request) -> JSONResponse:
+    """Cancel an open auto-merge window for a pr_ready task; leaves it at pr_ready."""
+    tid = req.path_params["tid"]
+    ok, msg = automerge.cancel(tid)
+    if not ok:
+        code = 404 if msg == "unknown task" else 400
+        return JSONResponse({"error": msg}, status_code=code)
+    return JSONResponse({"ok": True})
 
 
 async def api_task_archive(req: Request) -> JSONResponse:
@@ -1303,6 +1320,7 @@ app = Starlette(middleware=[Middleware(_GuardMiddleware)], routes=[
     Route("/api/task/{tid}/resume", api_task_resume, methods=["POST"]),
     Route("/api/task/{tid}/deploy", api_task_deploy, methods=["POST"]),
     Route("/api/repo/{repo}/approve-auto-merge", api_repo_approve_auto, methods=["POST"]),
+    Route("/api/task/{tid}/cancel-automerge", api_task_cancel_automerge, methods=["POST"]),
     Route("/api/task/{tid}/archive", api_task_archive, methods=["POST"]),
     Route("/api/task/{tid}/unarchive", api_task_unarchive, methods=["POST"]),
     Route("/api/restart", api_restart, methods=["POST"]),
@@ -1476,7 +1494,7 @@ function applyFilters(tasks,f){return tasks.filter(t=>(f.archived||!t.archived)&
 function filterCounts(tasks,f){const vis=tasks.filter(t=>f.archived||!t.archived),ln=t=>t.lane==='agy'?'agy':'claude',inR=t=>!f.repos.length||f.repos.includes(t.repo),inL=t=>f.lane==='all'||ln(t)===f.lane;const lane={all:0,claude:0,agy:0},repos={};for(const t of vis){if(inR(t)){lane.all++;lane[ln(t)]++}if(inL(t)&&t.repo)repos[t.repo]=(repos[t.repo]||0)+1}return{total:vis.length,shown:vis.filter(t=>inR(t)&&inL(t)).length,lane,repos,needs_you:vis.filter(t=>t.needs_you).length,active:vis.filter(t=>t.active).length}}
 function parseFilters(search){const p=new URLSearchParams(search||''),l=p.get('lane');return{lane:l==='claude'||l==='agy'?l:'all',repos:Array.from(new Set((p.get('repo')||'').split(',').map(x=>x.trim()).filter(Boolean))),archived:p.get('archived')==='1'}}
 function buildQuery(f){const q=[];if(f.lane&&f.lane!=='all')q.push('lane='+encodeURIComponent(f.lane));if(f.repos&&f.repos.length)q.push('repo='+f.repos.map(encodeURIComponent).join(','));if(f.archived)q.push('archived=1');return q.length?'?'+q.join('&'):''}
-function cardKey(t){return JSON.stringify([t.title,t.status_text,t.issue_num,(typeof expanded!=='undefined'&&expanded.has(t.id)),t.lane,t.agy_pickup,t.claude_split,t.claude_total,t.waiting_since&&Math.floor(Date.now()/60000),t.agy_status&&[t.agy_status.ts,Math.floor(Date.now()/10000)],t.state,t.reason,t.archived,t.cost,t.over_budget,t.plan_cost,t.plan_md&&t.plan_md.length,t.models,t.last,t.issue_url,t.resume_at,t.agy_round,t.quota_wait_at,t.timing&&[t.timing.started_at,t.timing.queued_at,t.timing.finished_at,t.timing.in_progress,t.timing.review_rounds,Math.floor((t.timing.paused_quota_s||0)/60)],t.agy_cmd,t.agy_wait,t.agy_usage,t.needs_you,t.choice,t.pr_url,t.deployable,t.approve_auto,t.archivable,t.resumable,t.stage,t.stages,t.active,t.budget,t.repo])}
+function cardKey(t){return JSON.stringify([t.title,t.status_text,t.issue_num,(typeof expanded!=='undefined'&&expanded.has(t.id)),t.lane,t.agy_pickup,t.claude_split,t.claude_total,t.waiting_since&&Math.floor(Date.now()/60000),t.agy_status&&[t.agy_status.ts,Math.floor(Date.now()/10000)],t.state,t.reason,t.archived,t.cost,t.over_budget,t.plan_cost,t.plan_md&&t.plan_md.length,t.models,t.last,t.issue_url,t.resume_at,t.agy_round,t.quota_wait_at,t.timing&&[t.timing.started_at,t.timing.queued_at,t.timing.finished_at,t.timing.in_progress,t.timing.review_rounds,Math.floor((t.timing.paused_quota_s||0)/60)],t.agy_cmd,t.agy_wait,t.agy_usage,t.needs_you,t.choice,t.pr_url,t.deployable,t.approve_auto,t.automerge_at,t.archivable,t.resumable,t.stage,t.stages,t.active,t.budget,t.repo])}
 function cardBusy(el){const a=document.activeElement;if(a&&el.contains(a)){const n=String(a.tagName||'').toUpperCase();if(n==='INPUT'||n==='TEXTAREA'||n==='SELECT'||a.isContentEditable)return true}const rn=el.querySelector('.rsnote');if(rn&&String(rn.value||'')!=='')return true;const sc=el.querySelector('.spconf');if(sc&&!sc.hidden)return true;return !!(el.querySelector('.agyb[data-copied]')||el.querySelector('.cidb[data-copied]'))}
 // Inbox view (issue #176): one first-match-wins group per task. pr_ready and waiting_agy are
 // needs_you states server-side but get their own labelled groups; the rest of needs_you is 'needs'.
@@ -1529,6 +1547,7 @@ function setConn(st){connState=st;paintConn()}
 setInterval(paintConn,1000);
 const num=v=>typeof v==='number'&&isFinite(v)&&v>=0;
 function dur(sec){if(!num(sec))return '';const m=Math.floor(sec/60);if(m<1)return Math.floor(sec)+'s';const h=Math.floor(m/60);return h?h+'h'+String(m%60).padStart(2,'0')+'m':m+'m'}
+function amFmt(s){s=Math.max(0,Math.ceil(s));const m=Math.floor(s/60),r=s%60;return m?m+'m '+String(r).padStart(2,'0')+'s':r+'s'}
 function fmt(opts,ts){try{return new Intl.DateTimeFormat('en-US',Object.assign({timeZone:TZ,hourCycle:'h23'},opts)).format(new Date(ts*1000))}catch(e){return new Intl.DateTimeFormat('en-US',opts).format(new Date(ts*1000))}}
 function clock(ts){if(!num(ts))return '';const hm=fmt({hour:'2-digit',minute:'2-digit'},ts);return fmt({year:'numeric',month:'numeric',day:'numeric'},ts)===fmt({year:'numeric',month:'numeric',day:'numeric'},Date.now()/1000)?hm:fmt({month:'short',day:'numeric'},ts)+' '+hm}
 function ago(ts){return num(ts)?dur(Date.now()/1000-ts)+' ago':''}
@@ -1544,7 +1563,8 @@ const tip=[num(m.started_at)?'started '+ago(m.started_at):'',num(m.finished_at)?
 return '<div class=tm'+(t.state==='queued'&&num(m.queued_at)?' data-queued='+m.queued_at:m.in_progress&&num(m.started_at)&&t.state!=='waiting_quota'?' data-run='+m.started_at:'')+(t.state==='waiting_quota'&&num(t.resume_at)?' data-resume='+t.resume_at:'')+' title="'+esc(tip)+'" style="font-size:12px;color:var(--dim);margin-top:2px">'+esc(p.join(' · '))+'</div>'}
 setInterval(()=>{for(const e of document.querySelectorAll('.tm[data-queued]'))e.textContent=e.textContent.replace(/queued \\S+/,'queued '+dur(Date.now()/1000-parseFloat(e.dataset.queued)));
 for(const e of document.querySelectorAll('.tm[data-run]'))e.textContent=e.textContent.replace(/running \\S+/,'running '+dur(Date.now()/1000-parseFloat(e.dataset.run)));
-for(const e of document.querySelectorAll('.tm[data-resume]')){const r=parseFloat(e.dataset.resume)-Date.now()/1000;e.textContent=e.textContent.replace(/ \\(in [^)]*\\)/,r>0?' (in '+dur(r)+')':'')}},1000);
+for(const e of document.querySelectorAll('.tm[data-resume]')){const r=parseFloat(e.dataset.resume)-Date.now()/1000;e.textContent=e.textContent.replace(/ \\(in [^)]*\\)/,r>0?' (in '+dur(r)+')':'')}
+for(const e of document.querySelectorAll('.amcd[data-am]')){const r=parseFloat(e.dataset.am)-Date.now()/1000;e.textContent=r>0?'auto-merging in '+amFmt(r):'auto-merging soon'}},1000);
 function showOffline(){if(GOT)return;sig=null;setConn('offline');const m=document.getElementById('board');m.innerHTML='<div class="empty offline" id=offline-panel><h2>coxd is not running on this machine</h2>'+(HOST?'<div class=meta>host: '+esc(HOST)+'</div>':'')+'<p><button id=retry>Retry</button></p></div>';document.getElementById('retry').onclick=()=>{m.innerHTML='<div class=empty>Loading…</div>';startWatch()}}
 function startWatch(){clearTimeout(offT);offT=setTimeout(showOffline,5000);fetch('/api/factory').then(r=>{if(!r.ok)throw 0;return r.json()}).then(renderFactory).catch(()=>{clearTimeout(offT);showOffline()});connect()}
 function sparkHtml(tr){if(!Array.isArray(tr)||!tr.length)return '';const vals=tr.filter(v=>typeof v==='number'&&isFinite(v));const tip=tr.map((v,i)=>'W-'+(tr.length-1-i)+': '+(typeof v==='number'&&isFinite(v)?'$'+v.toFixed(2):'—')).join(' · ');if(!vals.length)return '<span class="spark meta" title="'+esc(tip)+'">8w $/landed: —</span>';const mx=Math.max(...vals,0.01),w=88,h=18,bw=8,gap=3;const rects=tr.map((v,i)=>{const x=i*(bw+gap);if(typeof v!=='number'||!isFinite(v))return '<rect x="'+x+'" y="'+(h-2)+'" width="'+bw+'" height="2" fill="#2a3140"/>';const bh=Math.max(2,Math.round((v/mx)*(h-2)));return '<rect x="'+x+'" y="'+(h-bh)+'" width="'+bw+'" height="'+bh+'" rx="1" fill="#3b82f6"/>'}).join('');const last=vals[vals.length-1];return '<span class="spark meta" title="'+esc(tip)+'">8w $/landed <svg width="'+w+'" height="'+h+'" viewBox="0 0 '+w+' '+h+'" aria-label="8-week Claude cost per landed task">'+rects+'</svg> $'+last.toFixed(2)+'</span>'}
@@ -1557,14 +1577,14 @@ function renderFactory(f){if(!f)return;FACTORY_PAUSED=!!f.paused;document.getEle
 function agyChoiceHtml(c){const chips=c.findings.map(f=>'<li><span class="chip sev-'+esc(f.severity)+'">'+esc(f.severity)+'</span> '+esc(f.summary)+(f.file?' <code>'+esc(f.file)+(f.line?':'+esc(String(f.line)):'')+'</code>':'')+'</li>').join('');const dis=c.capped?' disabled title="'+esc(c.cap_reason||'')+'"':'';const cost=c.claude_cost!=null?'uses Claude quota, about $'+c.claude_cost.toFixed(2)+' last time':'uses Claude quota';return '<div class=agychoice><b>Review findings</b> (round '+c.round+')<ul>'+(chips||'<li>none listed</li>')+'</ul><div class=retryrow>'+(c.send_enabled?'<button class=agyc data-choice=send'+dis+'>Send to agy<br><small>you run agy-next again</small></button>':'')+'<button class=agyc data-choice=claude'+dis+'>Let Claude fix<br><small>'+esc(cost)+'</small></button></div>'+(c.capped?'<div class=meta>'+esc(c.cap_reason)+'</div>':'')+(c.send_enabled?'':'<div class=meta>agy gets only the reviewed plan; fixes are done by Claude</div>')+'</div>'}
 function render(s){LAST=s;const all=s.tasks;if(all.length&&showArchived){const have=new Set(all.map(t=>t.repo));let dropped=false;for(const r of Array.from(REPOS))if(!have.has(r)){REPOS.delete(r);dropped=true}if(dropped)syncUrl()}const F=curF(),C=filterCounts(all,F);s=Object.assign({},s,{tasks:applyFilters(all,F),needs_you:C.needs_you,active:C.active});GOT=true;clearTimeout(offT);{const sp=s.spend,sl=document.getElementById('spline');if(sp){sl.hidden=false;sl.classList.toggle('over',!!sp.banner);sl.textContent='$'+sp.mtd.toFixed(2)+' this month'+(sp.banner&&sp.limit!=null?' · over $'+String(+Number(sp.limit).toFixed(2))+' alert':'')+' ›'}else{sl.hidden=true}}STAGES=s.stages||STAGES;renderFactory(s.factory);renderSpend(s.model_spend,s.phase_bars,s.cost_trend,s.agy_spend);document.getElementById('spdet').hidden=document.getElementById('mspend').hidden;renderScorecard(s.scorecard);renderAgyCompare(s.agy_compare);renderNextUp(nextUpRest(s.agy_queue,s.tasks));{const pd=document.getElementById('spii'),q=s.pii;if(q){pd.textContent=q.text;pd.style.color=q.level==='ok'?'':(q.level==='due'?'#e0b040':'#e07070')}else{pd.textContent='—';pd.style.color=''}}{if(s.tz)TZ=s.tz;const n=s.intake,el=document.getElementById('sintake');if(n&&n.at){const k=Number(n.taken)||0;el.textContent='Last checked '+fmt({hour:'numeric',minute:'2-digit',hourCycle:'h12'},n.at)+' · took '+k+' issue'+(k===1?'':'s')+(n.blocked?' · blocked ('+n.blocked+')':'')}else{el.textContent='not checked yet'}}document.querySelector('#pn b').textContent=s.needs_you;setTabBadge('inbox',s.needs_you);document.querySelector('#pa b').textContent=s.active;
 renderFilters(C,F,s);
-if(s.tz)TZ=s.tz;const rk=LANE+'|'+Array.from(REPOS).sort().join(',');const k=JSON.stringify(s.tasks.map(t=>[rk,t.id,t.title,t.status_text,t.issue_num,expanded.has(t.id),t.archived,t.plan_cost,t.timing&&[t.timing.started_at,t.timing.queued_at,t.timing.finished_at,t.timing.in_progress,t.timing.review_rounds,Math.floor((t.timing.paused_quota_s||0)/60)],t.lane,t.agy_pickup,t.claude_split,t.claude_total,t.waiting_since&&Math.floor(Date.now()/60000),t.agy_status&&[t.agy_status.ts,Math.floor(Date.now()/10000)],t.state,t.reason,t.cost,t.over_budget,t.plan_md&&t.plan_md.length,t.models,t.last,t.issue_url,t.resume_at,t.agy_round,t.quota_wait_at,t.agy_cmd,t.agy_wait,t.agy_usage,inboxGroup(t),s.agy_queue]));if(k===sig){for(const id of open){const el=document.querySelector('.card[data-id="'+CSS.escape(id)+'"] .feed');if(el)loadFeed(id,el)}return}sig=k;
+if(s.tz)TZ=s.tz;const rk=LANE+'|'+Array.from(REPOS).sort().join(',');const k=JSON.stringify(s.tasks.map(t=>[rk,t.id,t.title,t.status_text,t.issue_num,expanded.has(t.id),t.archived,t.plan_cost,t.timing&&[t.timing.started_at,t.timing.queued_at,t.timing.finished_at,t.timing.in_progress,t.timing.review_rounds,Math.floor((t.timing.paused_quota_s||0)/60)],t.lane,t.agy_pickup,t.claude_split,t.claude_total,t.waiting_since&&Math.floor(Date.now()/60000),t.agy_status&&[t.agy_status.ts,Math.floor(Date.now()/10000)],t.state,t.reason,t.cost,t.over_budget,t.plan_md&&t.plan_md.length,t.models,t.last,t.issue_url,t.resume_at,t.agy_round,t.quota_wait_at,t.agy_cmd,t.agy_wait,t.agy_usage,t.automerge_at,inboxGroup(t),s.agy_queue]));if(k===sig){for(const id of open){const el=document.querySelector('.card[data-id="'+CSS.escape(id)+'"] .feed');if(el)loadFeed(id,el)}return}sig=k;
 const changed=new Set();for(const t of s.tasks){if(prevState.has(t.id)&&prevState.get(t.id)!==t.state)changed.add(t.id);prevState.set(t.id,t.state)}
 const b=document.getElementById('board');if(!s.tasks.length){cardKeys.clear();if(C.total===0){b.innerHTML='<div class=empty>No tasks yet.</div>'}else{b.innerHTML='<div class=empty>No tasks match these filters <button id=clr type=button>Clear</button></div>';document.getElementById('clr').onclick=clearFilters}return}const cards=[];for(const t of s.tasks){let h='';const[cls,lab]=t.archived?['b-arch','▪ ARCHIVED']:(BADGE[t.state]||['b-work',t.state]);
 const issueNum=t.issue_num!=null?t.issue_num:(t.issue_url?t.issue_url.split('/').pop():null);
 const prNum=prNumOf(t.pr_url),isExp=expanded.has(t.id),stxt=t.status_text||t.last||'',age=cardAge(t);
 const metaParts=[esc(t.repo),issueNum!=null?(t.issue_url?'<a href="'+esc(t.issue_url)+'" target=_blank rel=noopener class=cilnk>#'+esc(String(issueNum))+'</a>':'#'+esc(String(issueNum))):'',age?esc(age):''].filter(Boolean).join(' · ');
 const prim=!t.archived&&t.state==='needs_human'?'<div class="cact retryrow"><button type=button class="rsb pbtn" title="Keeps the existing session and any commits already made, and gives it your note as the next instruction.">Resume with a note</button><input class=rsnote hidden placeholder="what should it try differently?"><button type=button class="rsgo pbtn" hidden>Go</button><span class=rsmsg></span></div>':
- !t.archived&&t.state==='pr_ready'&&t.pr_url?'<div class=cact><a class="pbtn prlnk" href="'+esc(t.pr_url)+'" target=_blank rel=noopener>Open PR'+(prNum?' #'+esc(prNum):'')+' ↗</a></div>':
+ !t.archived&&t.state==='pr_ready'&&t.pr_url?'<div class=cact><a class="pbtn prlnk" href="'+esc(t.pr_url)+'" target=_blank rel=noopener>Open PR'+(prNum?' #'+esc(prNum):'')+' ↗</a>'+(num(t.automerge_at)?'<button type=button class="pbtn danger cam" title="Stop coxd from auto-merging this commit. The PR stays ready for manual merge.">Cancel auto-merge</button><span class="meta amcd" data-am='+t.automerge_at+'>'+(t.automerge_at>Date.now()/1000?'auto-merging in '+amFmt(t.automerge_at-Date.now()/1000):'auto-merging soon')+'</span><span class=cammsg></span>':'')+'</div>':
  !t.archived&&t.state==='waiting_agy'?agyCardHtml(t):
  !t.archived&&t.choice?agyChoiceHtml(t.choice):
  !t.archived&&t.deployable?'<div class=cact><button type=button class="depb pbtn" data-repo="'+esc(t.repo)+'" title="Build + recreate this repo\\'s containers on the NAS at current main, then run migrations. Human-gated — coxd does the work; watch Events for progress.">Deploy ▸</button><span class=depmsg></span></div>':'';
@@ -1615,6 +1635,7 @@ c.querySelector('.fb').onclick=()=>{if(open.has(id)){open.delete(id);f.classList
 const cidb=c.querySelector('.cidb');if(cidb)cidb.onclick=()=>copyCmd(cidb);
 const arb=c.querySelector('.arb');if(arb)arb.onclick=async()=>{arb.disabled=true;try{const r=await(await fetch('/api/task/'+id+'/'+arb.dataset.mode,{method:'POST'})).json();if(r.error){alert(r.error);arb.disabled=false}else{sig=null}}catch(e){alert(e);arb.disabled=false}};
 const aab=c.querySelector('.aab');if(aab)aab.onclick=async()=>{if(!confirm('Approve auto-merge for '+aab.dataset.repo+'?'))return;aab.disabled=true;try{const r=await(await fetch('/api/repo/'+encodeURIComponent(aab.dataset.repo)+'/approve-auto-merge',{method:'POST'})).json();if(r.error){alert(r.error);aab.disabled=false}else{sig=null}}catch(e){alert(e);aab.disabled=false}};
+const cam=c.querySelector('.cam'),cammsg=c.querySelector('.cammsg');if(cam)cam.onclick=async()=>{cam.disabled=true;if(cammsg)cammsg.textContent='cancelling…';try{const r=await(await fetch('/api/task/'+id+'/cancel-automerge',{method:'POST'})).json();if(r.error){if(cammsg)cammsg.textContent='✗ '+r.error;cam.disabled=false}else{sig=null}}catch(e){if(cammsg)cammsg.textContent='✗ '+e;cam.disabled=false}};
 const depb=c.querySelector('.depb'),depmsg=c.querySelector('.depmsg');
 if(depb)depb.onclick=async()=>{if(!confirm('Deploy '+depb.dataset.repo+' at current main to the NAS?\\n\\nThis builds images, recreates containers, and runs migrations — coxd runs the repo\\'s deploy script on the NAS.'))return;depb.disabled=true;depb.textContent='deploying…';depmsg.textContent='';try{const r=await(await fetch('/api/task/'+id+'/deploy',{method:'POST'})).json();if(r.error){depmsg.textContent='✗ '+r.error;depb.disabled=false;depb.textContent='Deploy ▸'}else{depmsg.textContent='building on the NAS — watch Events; you\\'ll get a ping when done';open.add(id);f.classList.add('open');c.querySelector('.fb').textContent='Hide';loadFeed(id,f)}}catch(e){depmsg.textContent='✗ '+e;depb.disabled=false;depb.textContent='Deploy ▸'}};
 c.querySelectorAll('.step[data-stage]').forEach(stepEl=>{stepEl.onclick=()=>{const s=parseInt(stepEl.dataset.stage,10);

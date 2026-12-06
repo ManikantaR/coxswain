@@ -14,6 +14,7 @@ import os
 import time
 
 import agy_handoff
+import automerge
 import board
 import factory
 import intake
@@ -276,6 +277,10 @@ async def _cleanup_loop(concurrency: int = 2) -> None:
     while True:
         try:
             await asyncio.to_thread(landed.check_and_cleanup_merged)
+            try:
+                await asyncio.to_thread(automerge.sweep)
+            except Exception as e:  # noqa: BLE001 - one bad sweep must not break cleanup
+                print(f"automerge sweep failed: {e}")
             await asyncio.to_thread(agy_handoff.scan)  # new head on a coxd-agy/<id> branch?
             await asyncio.to_thread(agy_handoff.notify_queue)
             await asyncio.to_thread(rebase.process_pending, lambda: len(_running), concurrency)
