@@ -92,10 +92,10 @@ def fake_gh(args):
     raise AssertionError(args)
 
 
-def fake_dispatch(path, brief):
+def fake_dispatch(path, brief, title=None, **_kw):
     dispatched.append(brief)
     tid = f"widgets-t{len(dispatched)}"
-    store.create_task(tid, "widgets", brief, "/tmp/x", repo_path=path)
+    store.create_task(tid, "widgets", brief, "/tmp/x", repo_path=path, title=title)
     return tid
 
 
@@ -277,27 +277,31 @@ def spy_dispatch(*args, **kwargs):
     path, brief = args[0], args[1]
     tid = f"widgets-sz-{len(dispatch_calls)}"
     store.create_task(tid, "widgets", brief, "/tmp/x", repo_path=path,
-                      lane=kwargs.get("lane"), size=kwargs.get("size"))
+                      lane=kwargs.get("lane"), size=kwargs.get("size"),
+                      title=kwargs.get("title"))
     return tid
 
 
 dispatch.dispatch = spy_dispatch
 issues[20]["state"] = "CLOSED"
 
-# coxd-ready with no size label -> exact old signature (no size kwarg)
-add(50, labels=("coxd-ready",))
+# coxd-ready with no size label -> no size kwarg, cleaned title forwarded
+add(50, labels=("coxd-ready",), title="Fix\u200b widget\u202e alignment\ufeff")
 check("unsized ready dispatched", intake.poll_once() == 1)
-check("unsized ready exact old signature",
+check("unsized ready has no size kwarg and stores cleaned title",
       len(dispatch_calls) == 1
       and len(dispatch_calls[-1][0]) == 2
-      and dispatch_calls[-1][1] == {})
+      and dispatch_calls[-1][1] == {"title": "Fix widget alignment"}
+      and store.get_task(f"widgets-sz-{len(dispatch_calls)}")["title"]
+      == "Fix widget alignment")
+issues[50]["state"] = "CLOSED"
 issues[150]["state"] = "CLOSED"
 
-# coxd-ready with size:small -> size passed and stored
+# coxd-ready with size:small -> size and title passed and stored
 add(51, labels=("coxd-ready", "size:small"))
 check("sized ready dispatched", intake.poll_once() == 1)
 check("size:small passed to dispatch and stored",
-      dispatch_calls[-1][1] == {"size": "small"}
+      dispatch_calls[-1][1] == {"size": "small", "title": "Add a thing"}
       and store.get_task(f"widgets-sz-{len(dispatch_calls)}")["size"] == "small")
 issues[51]["state"] = "CLOSED"
 

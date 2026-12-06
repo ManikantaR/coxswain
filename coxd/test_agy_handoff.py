@@ -14,6 +14,7 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+os.environ.pop("COXD_WORKER_USER", None)  # sandbox.wrap is a no-op off the NAS
 os.environ["COXD_HOME"] = tempfile.mkdtemp(prefix="coxd-agy-")
 os.environ["COXD_WORKTREES"] = tempfile.mkdtemp(prefix="coxd-agy-wt-")
 os.environ.pop("COXD_WORKER_USER", None)  # sandbox.wrap needs root; not under test here
