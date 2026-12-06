@@ -1372,7 +1372,7 @@ textarea{resize:vertical}.drow{display:flex;gap:8px}.drow input{flex:1}#dgo.go{b
 #foff{background:#b3261e;color:#fff;font-weight:600;text-align:center;padding:6px;letter-spacing:.05em}#foff[hidden]{display:none}
 #fspend{background:#b8860b;color:#fff;font-weight:600;text-align:center;padding:6px}#fspend[hidden]{display:none}
 #nextup{max-width:820px;margin:12px auto 0;padding:0 16px}#nextup[hidden]{display:none}.nup{background:var(--panel);border:2px solid #138d90;border-radius:12px;padding:12px 14px;display:grid;gap:8px}.nuprow{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.nuprow code{font-family:ui-monospace,monospace;font-size:13px;padding:4px 8px;background:#0006;border-radius:6px;user-select:all}.nuprow button{margin-top:0}
-#board[hidden],#ciwrap[hidden]{display:none}.cisum{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}.cilist{margin-top:6px;display:grid;gap:4px;font-size:12.5px}.cihdr{font-size:11px;text-transform:uppercase;color:var(--dim);margin-top:10px}.cidot{display:inline-block;width:8px;height:8px;border-radius:50%;flex:0 0 auto}.cidot.idle{background:var(--ok)}.cidot.busy{background:var(--acc)}.cidot.off{background:var(--bad)}.cilnk{color:#6cb6ff;text-decoration:none}.cilnk:hover{text-decoration:underline}
+#board[hidden],#ciwrap[hidden]{display:none}.cisum{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}.cilist{margin-top:6px;display:grid;gap:4px;font-size:12.5px}.cihdr{font-size:11px;text-transform:uppercase;color:var(--dim);margin-top:10px}.cidot{display:inline-block;width:8px;height:8px;border-radius:50%;flex:0 0 auto}.cidot.idle{background:var(--ok)}.cidot.busy{background:var(--acc)}.cidot.off{background:var(--bad)}.cilnk{color:#6cb6ff;text-decoration:none}.cilnk:hover{text-decoration:underline}.civerd{font-weight:600}.cv-stuck{background:#2b1213;border-color:#7a2628;color:var(--bad)}.cv-busy{background:#10233b;border-color:#264c7a;color:#6cb6ff}.cv-ok{background:#0f2417;border-color:#1f4d2b;color:var(--ok)}.ciwait-amber{color:var(--warn);font-weight:600;font-size:12px}.ciwait-red{color:var(--bad);font-weight:600;font-size:12px}.cidet{margin-top:8px}.cidet>summary{cursor:pointer;font-size:12px;color:var(--dim);user-select:none}.cihosted{display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:12.5px}.cinote{font-size:12px;color:var(--warn);margin-top:6px}
 .offline{text-align:center;padding:40px 16px}.offline h2{margin:0 0 8px}
 header>#hostchip{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
 .conn{display:inline-flex;align-items:center;gap:6px}.cdot{width:8px;height:8px;border-radius:50%;background:var(--dim);flex:0 0 auto}.conn.ok .cdot{background:var(--ok)}.conn.warn .cdot{background:var(--warn)}.conn.bad .cdot{background:var(--bad)}.conn.warn{color:var(--warn)}.conn.bad{color:var(--bad)}
@@ -1568,7 +1568,7 @@ const prim=!t.archived&&t.state==='needs_human'?'<div class="cact retryrow"><but
  !t.archived&&t.state==='waiting_agy'?agyCardHtml(t):
  !t.archived&&t.choice?agyChoiceHtml(t.choice):
  !t.archived&&t.deployable?'<div class=cact><button type=button class="depb pbtn" data-repo="'+esc(t.repo)+'" title="Build + recreate this repo\\'s containers on the NAS at current main, then run migrations. Human-gated — coxd does the work; watch Events for progress.">Deploy ▸</button><span class=depmsg></span></div>':'';
-h+='<div class="card'+(t.needs_you?' needs':'')+(changed.has(t.id)?' flash':'')+'" data-id="'+esc(t.id)+'"><div class=ctop><span class="badge '+cls+'">'+esc(lab)+'</span><span class="lane '+(t.lane==='agy'?'agy':'')+'">'+(t.lane==='agy'?'AGY':'CLAUDE')+'</span>'+
+h+='<div class="card'+(t.needs_you?' needs':'')+(changed.has(t.id)?' flash':'')+'" id="task-'+esc(t.id)+'" data-id="'+esc(t.id)+'"><div class=ctop><span class="badge '+cls+'">'+esc(lab)+'</span><span class="lane '+(t.lane==='agy'?'agy':'')+'">'+(t.lane==='agy'?'AGY':'CLAUDE')+'</span>'+
 (t.over_budget?'<span class="chip budget" title="'+esc('Claude cost $'+(t.cost||0).toFixed(2)+' exceeds $'+(t.budget||3).toFixed(2)+' budget')+'">over budget</span>':'')+
 (t.cost?'<span class=cost>'+esc(usd(t.cost))+'</span>':'')+'</div>'+
 '<button type=button class=ctitle aria-expanded="'+(isExp?'true':'false')+'"><span>'+esc(t.title||t.id)+'</span><span class=chev aria-hidden=true>'+(isExp?'▾':'▸')+'</span></button>'+
@@ -1681,41 +1681,54 @@ document.getElementById('rno').onclick=()=>{document.getElementById('rconf').hid
 document.getElementById('ryes').onclick=async()=>{const m=document.getElementById('rmsg'),y=document.getElementById('ryes');y.disabled=true;try{const r=await(await fetch('/api/restart',{method:'POST'})).json();document.getElementById('rconf').hidden=true;m.textContent=r.error?'✗ '+r.error:'Restarting — the board will go blank for a few seconds.'}catch(e){document.getElementById('rconf').hidden=true;m.textContent='Restarting — the board will go blank for a few seconds.'}y.disabled=false};
 // --- read-only CI status tab (issue #169) ---
 function ciGhUrl(u){return typeof u==='string'&&u.startsWith('https://github.com/')?u:null}
-function ciLink(u,label){const s=ciGhUrl(u);return s?'<a class=cilnk href="'+esc(s)+'" target=_blank rel=noopener>'+esc(label)+'</a>':esc(label)}
+function ciLink(u,label,title){const s=ciGhUrl(u),t=title?' title="'+esc(title)+'"':'';return s?'<a class=cilnk href="'+esc(s)+'" target=_blank rel=noopener'+t+'>'+esc(label)+'</a>':(t?'<span'+t+'>'+esc(label)+'</span>':esc(label))}
 function ciPrLink(slug,n){if(n==null)return '';const ok=typeof slug==='string'&&/^[\\w.-]+\\/[\\w.-]+$/.test(slug);return ok?ciLink('https://github.com/'+slug+'/pull/'+encodeURIComponent(String(n)),'#'+String(n)):esc('#'+String(n))}
+function ciTaskLink(tid){if(!tid)return '';return '<a class=cilnk href="#task-'+esc(tid)+'" data-tid="'+esc(tid)+'">task</a>'}
+function ciVerdictPill(v){if(!v||typeof v!=='object')return '';const st=v.state==='stuck'?'stuck':(v.state==='busy'?'busy':'ok');const ic=st==='stuck'?'⛔':(st==='busy'?'●':'✓');const lbl=st==='stuck'?'Stuck':(st==='busy'?'Busy':'OK');return '<span class="pill civerd cv-'+st+'">'+ic+' '+lbl+'</span>'}
+function ciWaitHtml(q){const wl=q.wait_level==='red'?'red':(q.wait_level==='amber'?'amber':'');const ic=wl==='red'?'⛔ ':(wl==='amber'?'⚠ ':'');const cls=wl?'ciwait-'+wl:'meta';return '<span class="'+cls+'">'+ic+'waited '+esc(dur(q.waited_s))+'</span>'}
+function openCiTask(tid){if(!tid)return;expanded.add(tid);sig=null;const h='#task-'+encodeURIComponent(tid);if(location.hash!==h)location.hash=h;else setView('inbox');if(LAST)render(LAST);requestAnimationFrame(()=>{const el=document.querySelector('.card[data-id="'+CSS.escape(tid)+'"]');if(el)el.scrollIntoView({block:'center'})})}
+document.getElementById('cibody').addEventListener('click',e=>{const a=e.target&&e.target.closest?e.target.closest('a[data-tid]'):null;if(!a)return;e.preventDefault();openCiTask(a.dataset.tid)});
+function syncTaskHash(){const h=String(location.hash||'');if(!h.startsWith('#task-'))return;let tid='';try{tid=decodeURIComponent(h.slice(6))}catch(e){tid=h.slice(6)}if(!tid)return;expanded.add(tid);sig=null;if(LAST){render(LAST);requestAnimationFrame(()=>{const el=document.querySelector('.card[data-id="'+CSS.escape(tid)+'"]');if(el)el.scrollIntoView({block:'center'})})}}
 function renderCi(d){const el=document.getElementById('cibody');if(!d||typeof d!=='object'){el.innerHTML='<div class=empty>Could not load CI status.</div>';return}
 if(d.loading&&!(d.repos&&d.repos.length)){el.innerHTML='<div class=empty>Loading CI status…</div>';return}
 const rs=Array.isArray(d.repos)?d.repos:[];
 const upd=d.generated_at?'updated '+fmtTime(d.generated_at):'';
 let h='<div class=row><b>CI status</b><span class=spacer></span><span class=meta>'+esc(upd)+'</span></div>';
 if(!rs.length){el.innerHTML=h+'<div class=empty>No GitHub repos found.</div>';return}
-for(const repo of rs){const sum=repo.summary||{};const slugOk=typeof repo.slug==='string'&&/^[\\w.-]+\\/[\\w.-]+$/.test(repo.slug);
+const fullRepos=[],hostedQuiet=[];
+for(const repo of rs){const st=repo.verdict&&repo.verdict.state;const hasQ=Array.isArray(repo.queue)&&repo.queue.length>0;if(repo.hosted&&st!=='stuck'&&!hasQ)hostedQuiet.push(repo);else fullRepos.push(repo)}
+for(const repo of fullRepos){const sum=repo.summary||{};const slugOk=typeof repo.slug==='string'&&/^[\\w.-]+\\/[\\w.-]+$/.test(repo.slug);
 const hdr=slugOk?ciLink('https://github.com/'+repo.slug+'/actions',repo.slug):esc(repo.slug);
-h+='<div class=card><div class=row><b>'+hdr+'</b>'+(!repo.runners_visible?'<span class=pill>runners not visible</span>':repo.hosted?'<span class=pill>GitHub-hosted</span>':'')+'</div>';
+h+='<div class=card><div class=row style="flex-wrap:wrap">'+ciVerdictPill(repo.verdict)+'<b>'+hdr+'</b>'+(!repo.runners_visible?'<span class=pill>runners not visible</span>':repo.hosted?'<span class=pill>GitHub-hosted</span>':'')+'</div>';
+if(repo.verdict&&repo.verdict.reason){h+='<div class=meta style="margin-top:4px">'+esc(repo.verdict.reason)+'</div>'}
+if(repo.ci_note){h+='<div class=cinote>'+esc(repo.ci_note)+'</div>'}
 h+='<div class=cisum>';
 if(repo.runners_visible&&!repo.hosted){h+='<span class=pill>idle <b>'+esc(String(Number(sum.idle)||0))+'</b></span><span class=pill>busy <b>'+esc(String(Number(sum.busy)||0))+'</b></span><span class=pill>offline <b>'+esc(String(Number(sum.offline)||0))+'</b></span>'}
 h+='<span class=pill>running <b>'+esc(String(Number(sum.jobs_running)||0))+'</b></span><span class=pill>waiting <b>'+esc(String(Number(sum.jobs_waiting)||0))+'</b></span></div>';
 if(repo.runs_error){h+='<div class=meta style="color:var(--bad);margin-top:6px">'+esc(repo.runs_error)+'</div>'}
 if(!repo.runners_visible){h+='<div class=meta style="margin-top:8px">runners not visible</div>'}
 else if(repo.hosted){h+='<div class=meta style="margin-top:8px">GitHub-hosted</div>'}
-else{const rlist=Array.isArray(repo.runners)?repo.runners:[];h+='<div class=cihdr>Runners</div><div class=cilist>';
+else{const rlist=Array.isArray(repo.runners)?repo.runners:[];h+='<details class=cidet><summary>Runners ('+rlist.length+')</summary><div class=cilist>';
 for(const r of rlist){const st=r.status==='offline'?'offline':(r.busy?'busy':'idle');const dc=r.status==='offline'?'off':(r.busy?'busy':'idle');
 h+='<div class=row><span class="cidot '+dc+'"></span><span>'+esc(r.name)+'</span><span class=meta>'+esc(st)+'</span>';
 if(r.job){h+='<span>'+ciLink(r.url,r.job)+'</span>';if(r.run_name&&r.run_name!==r.job)h+='<span class=meta>('+esc(r.run_name)+')</span>';if(r.pr!=null)h+=ciPrLink(repo.slug,r.pr);if(r.minutes!=null)h+='<span class=meta>'+esc(String(r.minutes))+'m</span>'}
-h+='</div>'}h+='</div>'}
+h+='</div>'}h+='</div></details>'}
 const running=Array.isArray(repo.running)?repo.running:[];
-if((!repo.runners_visible||repo.hosted)&&running.length){h+='<div class=cihdr>Running</div><div class=cilist>';
-for(const rn of running){h+='<div class=row><span>'+ciLink(rn.url,rn.name)+'</span>'+(rn.branch?'<span class=meta>'+esc(rn.branch)+'</span>':'')+((rn.prs||[]).map(p=>ciPrLink(repo.slug,p)).join(' '))+(rn.elapsed_s!=null?'<span class=meta>'+esc(dur(rn.elapsed_s))+'</span>':'')+(ciGhUrl(rn.url)?ciLink(rn.url,'logs'):'')+'</div>'}
+if(running.length){h+='<div class=cihdr>Running</div><div class=cilist>';
+for(const rn of running){const rnLbl=rn.short_name||rn.name||'';const rnTitle=rn.name||rnLbl;h+='<div class=row><span>'+ciLink(rn.url,rnLbl,rnTitle)+'</span>'+(rn.branch?'<span class=meta>'+esc(rn.branch)+'</span>':'')+((rn.prs||[]).map(p=>ciPrLink(repo.slug,p)).join(' '))+(rn.task_id?ciTaskLink(rn.task_id):'')+(rn.elapsed_s!=null?'<span class=meta>'+esc(dur(rn.elapsed_s))+'</span>':'')+(ciGhUrl(rn.url)?ciLink(rn.url,'logs'):'')+'</div>'}
 h+='</div>'}
 const queue=Array.isArray(repo.queue)?repo.queue:[];
 h+='<div class=cihdr>Queue</div>';
 if(!queue.length){h+='<div class=meta>no waiting runs</div>'}
-else{h+='<div class=cilist>';for(const q of queue){h+='<div class=row><span>'+esc(q.name)+'</span>'+(q.branch?'<span class=meta>'+esc(q.branch)+'</span>':'')+((q.prs||[]).map(p=>ciPrLink(repo.slug,p)).join(' '))+'<span class=meta>waited '+esc(dur(q.waited_s))+'</span>'+(ciGhUrl(q.url)?ciLink(q.url,'logs'):'')+'</div>'}h+='</div>'}
+else{h+='<div class=cilist>';for(const q of queue){const qLbl=q.short_name||q.name||'';const qTitle=q.name||qLbl;h+='<div class=row><span title="'+esc(qTitle)+'">'+esc(qLbl)+'</span>'+(q.branch?'<span class=meta>'+esc(q.branch)+'</span>':'')+((q.prs||[]).map(p=>ciPrLink(repo.slug,p)).join(' '))+(q.task_id?ciTaskLink(q.task_id):'')+ciWaitHtml(q)+(ciGhUrl(q.url)?ciLink(q.url,'logs'):'')+'</div>'}h+='</div>'}
 h+='</div>'}
+if(hostedQuiet.length){let hRun=0,hWait=0;const slugs=hostedQuiet.map(r=>{const s=r.summary||{};const rn=Number(s.jobs_running)||0,wt=Number(s.jobs_waiting)||0;hRun+=rn;hWait+=wt;const ok=typeof r.slug==='string'&&/^[\\w.-]+\\/[\\w.-]+$/.test(r.slug);const lbl=ok?ciLink('https://github.com/'+r.slug+'/actions',r.slug):esc(r.slug);return lbl+(rn?' <span class=meta>('+rn+' running)</span>':'')});
+const notes=hostedQuiet.filter(r=>r.ci_note).map(r=>esc(r.slug)+': '+esc(r.ci_note));
+h+='<div class="card cihosted"><span class=pill>GitHub-hosted</span><span>'+slugs.join(', ')+'</span><span class=meta>'+hRun+' running · '+hWait+' waiting</span>'+(notes.length?'<div class=cinote style="flex:1 1 100%">'+notes.join('<br>')+'</div>':'')+'</div>'}
 el.innerHTML=h}
 let ciOpen=false,ciTimer=null,curView=null;
 const VIEWS=['inbox','ci','spend'];
-function viewFromHash(){const v=String(location.hash||'').replace(/^#\\/?/,'').toLowerCase();return VIEWS.includes(v)?v:'inbox'}
+function viewFromHash(){const h=String(location.hash||'');if(h.startsWith('#task-'))return 'inbox';const v=h.replace(/^#\\/?/,'').toLowerCase();return VIEWS.includes(v)?v:'inbox'}
 function setTabBadge(v,n){const el=document.getElementById('tb-'+v);if(!el)return;n=Number(n)||0;el.hidden=n<=0;el.textContent=n>99?'99+':String(n)}
 // Badge = repos with a stuck/failed verdict (verdicts land in a later issue; absent field -> 0). Accepts verdict as a string or {state}.
 function ciBadgeCount(d){const rs=d&&Array.isArray(d.repos)?d.repos:[];let n=0;for(const r of rs){if(!r||typeof r!=='object')continue;const v=r.verdict,st=v&&typeof v==='object'?v.state:v;if(st==='stuck'||st==='failed')n++}return n}
@@ -1726,7 +1739,9 @@ if(v==='spend')document.getElementById('spdet').open=true;
 if(changed)window.scrollTo(0,0)}
 {const f=parseFilters(location.search);LANE=f.lane;REPOS=new Set(f.repos);showArchived=f.archived}
 window.addEventListener('hashchange',()=>setView(viewFromHash()));
+window.addEventListener('hashchange',syncTaskHash);
 setView(viewFromHash());
+syncTaskHash();
 if(!ciOpen)loadCi();setInterval(()=>{if(!ciOpen&&!document.hidden)loadCi()},60000);
 startWatch();
 </script></body></html>"""
