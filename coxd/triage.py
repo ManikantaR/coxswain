@@ -45,6 +45,13 @@ TRIAGE: dict[str, dict] = {
             "more specific note or finish the fix by hand."
         ),
     },
+    "no-changes": {
+        "retry": False,
+        "next_step": (
+            "The worker made no changes. Check the issue is still needed, "
+            "then Resume with a note or Archive."
+        ),
+    },
     "gate-red": {
         "retry": False,
         "next_step": (
