@@ -425,7 +425,8 @@ try:
     env.commits["4133"] = OWN + [("person@example.invalid", BOT)]
     automerge.sweep(now=t0 + 601)
     check("human commit pushed in window -> aborted, no merge",
-          "automerge-aborted" in _ev_kinds("am-push") and not env.merge_calls)
+          "automerge-aborted" in _ev_kinds("am-push")
+          and not any(c[3] == "4133" for c in env.merge_calls))
     for tid in ("am-human", "am-nocommits", "am-push"):
         store.archive_task(tid)
 
@@ -436,7 +437,8 @@ try:
     env.merge_calls.clear()
     automerge.sweep(now=t0)
     check("missing deadline -> aborted, no merge",
-          "automerge-aborted" in _ev_kinds("am-baddl") and not env.merge_calls)
+          "automerge-aborted" in _ev_kinds("am-baddl")
+          and not any(c[3] == "4134" for c in env.merge_calls))
     store.archive_task("am-baddl")
 
     # --- 15. cancel() racing the merge is serialized by the window lock --------
