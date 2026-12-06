@@ -20,6 +20,7 @@ tempfile.tempdir = tempfile.mkdtemp(prefix="coxd-tmp-")
 os.environ.pop("COXD_WORKER_USER", None)
 os.environ["GH_TOKEN"] = "ghp_fake_for_test"
 
+import envscrub  # noqa: E402
 import sandbox  # noqa: E402
 
 fails = 0
@@ -62,7 +63,8 @@ os.environ.pop("COXD_CACHE_DIR", None)
 os.environ.pop("COXD_WORKER_TMPDIR", None)
 w = sandbox.wrap(["sh", "-c", "x"])
 env_part = w[:-3]
-for want in ("PNPM_STORE_DIR=/work/.cache/pnpm-store", "npm_config_store_dir=/work/.cache/pnpm-store",
+for want in ("PNPM_STORE_DIR=/work/.cache/pnpm-store",
+             "npm_config_store_dir=/work/.cache/pnpm-store",
              "PIP_CACHE_DIR=/work/.cache/pip", "UV_CACHE_DIR=/work/.cache/uv",
              "UV_LINK_MODE=hardlink", "TMPDIR=/tmp/coxd"):
     check(f"wrap passes {want}", want in env_part)
@@ -76,9 +78,9 @@ check("COXD_WORKER_TMPDIR override honored", "TMPDIR=/tmp/tmp-test" in w)
 os.environ.pop("COXD_WORKER_USER")
 check("wrap stays a no-op without a worker user (caches too)", sandbox.wrap(["x"]) == ["x"])
 os.environ["TMPDIR"] = "/tmp/coxd-keep"
-import envscrub  # noqa: E402
 se = envscrub.scrubbed_env()
-check("scrubbed_env keeps TMPDIR and drops secrets", se.get("TMPDIR") == "/tmp/coxd-keep" and "GH_TOKEN" not in se)
+check("scrubbed_env keeps TMPDIR and drops secrets",
+      se.get("TMPDIR") == "/tmp/coxd-keep" and "GH_TOKEN" not in se)
 
 print("OK" if not fails else f"{fails} FAILED")
 raise SystemExit(1 if fails else 0)
