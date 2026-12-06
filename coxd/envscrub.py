@@ -23,7 +23,7 @@ def scratch_home() -> str:
     try:
         os.chmod(p, 0o1777)  # the worker runs as another uid (sandbox.py)
     except PermissionError:
-        pass  # dir created by another uid (e.g. root); it is already usable
+        pass  # created earlier by another uid (root): already usable, we just can't re-chmod it
     return p
 
 
