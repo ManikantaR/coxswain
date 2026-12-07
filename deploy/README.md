@@ -176,6 +176,7 @@ venv, and test temp files fsync'd to the mirrored disks. Now:
   inside the `/work` volume on purpose: hard-links only work within one filesystem, so a
   separate cache volume would copy again. Set by `sandbox.wrap()` and `deploy/coxd-claude`.
 - `/tmp/coxd` is a 2 GB tmpfs (`COXD_WORKER_TMPDIR`) and is the worker's `TMPDIR` (and coxd's).
+  It is mounted `exec` (docker's tmpfs default is `noexec`, which breaks tests that run stub scripts).
   Anything bigger than 2 GB of temp data fails with ENOSPC rather than hitting the disks.
 - The entrypoint no longer `chown -R`s all of `/work` each start, only files with a wrong owner.
 - `provision` events now carry `secs`; the second install of a repo should be much faster.
