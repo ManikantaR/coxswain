@@ -114,10 +114,101 @@ for i in range(12):
 check("long streak alone yields proposed, not auto",
       registry.merge_level("plain-repo") == "proposed")
 check("approve sets auto", registry.approve_auto_merge(R2) and registry.merge_level(R2) == "auto")
+pings.clear()
+orig_pr_facts = landed._pr_facts
+landed._pr_facts = lambda pr_url, slug: (True, OWN)
 store.create_task("m99", R2, "b", "/tmp/wt")
-store.record_merge(R2, False, task_id="m99")
-landed._maybe_propose_auto(R2)
-check("non-clean merge / re-propose leaves auto untouched", registry.merge_level(R2) == "auto")
+store.set_pr_url("m99", "https://github.com/acme/orbit-gadgets/pull/4199")
+store.set_greenlight_tier("m99", "RED", ["1 high-severity finding(s)"])
+landed._record_streak(store.get_task("m99"), "acme/orbit-gadgets")
+check("non-clean merge on auto repo demotes to manual", registry.merge_level(R2) == "manual")
+check("demotion resets streak to 0 and sends one high-priority ping",
+      store.get_clean_streak(R2) == 0
+      and len(pings) == 1
+      and pings[0][0] == "coxd: auto-merge demoted"
+      and pings[0][2] == "high")
+
+# --- registry.demote_auto_merge guards
+check("demote_auto_merge unknown repo -> False",
+      registry.demote_auto_merge("no-such-repo") is False)
+check("demote_auto_merge on manual repo -> False",
+      registry.demote_auto_merge(R2) is False and registry.merge_level(R2) == "manual")
+check("demote_auto_merge on proposed repo -> False (leaves proposed)",
+      registry.demote_auto_merge("plain-repo") is False
+      and registry.merge_level("plain-repo") == "proposed")
+
+
+# --- demotion cases on auto repos: RED, medium finding, non-coxd commit, CI not green;
+#     clean GREEN and size-only AMBER keep auto; manual/proposed unaffected; idempotent re-run
+def _make_auto(repo_name: str) -> None:
+    registry.save(repo_name, {"test": "t", "merge_level": "auto"})
+    for idx in range(3):
+        tid = f"seed-{repo_name}-{idx}"
+        store.create_task(tid, repo_name, "b", "/tmp/wt")
+        store.record_merge(repo_name, True, task_id=tid)
+
+
+try:
+    for case, tier, reasons, facts in (
+        ("RED", "RED", ["1 high-severity finding(s)"], (True, OWN)),
+        ("medium-finding", "AMBER", ["1 medium finding(s)"], (True, OWN)),
+        ("non-coxd-commit", "GREEN", [], (True, HUMAN)),
+        ("ci-not-green", "GREEN", [], (False, OWN)),
+    ):
+        rname = f"auto-{case}"
+        _make_auto(rname)
+        pings.clear()
+        landed._pr_facts = lambda pr_url, slug, _f=facts: _f
+        tid = f"demote-{case}"
+        store.create_task(tid, rname, "b", "/tmp/wt")
+        store.set_pr_url(tid, f"https://github.com/acme/{rname}/pull/4201")
+        store.set_greenlight_tier(tid, tier, reasons)
+        trow = store.get_task(tid)
+        landed._record_streak(trow, f"acme/{rname}")
+        check(f"demotion ({case}) -> manual, streak 0, 1 high ping",
+              registry.merge_level(rname) == "manual"
+              and store.get_clean_streak(rname) == 0
+              and len(pings) == 1
+              and pings[0][0] == "coxd: auto-merge demoted"
+              and pings[0][2] == "high")
+        # Re-running _record_streak for the same task must not ping twice
+        landed._record_streak(trow, f"acme/{rname}")
+        check(f"re-running _record_streak ({case}) does not ping twice", len(pings) == 1)
+
+    # Clean GREEN and size-only AMBER keep auto (no ping)
+    for case, tier, reasons in (
+        ("clean-green", "GREEN", []),
+        ("size-only-amber", "AMBER", SIZE),
+    ):
+        rname = f"keep-{case}"
+        _make_auto(rname)
+        pings.clear()
+        landed._pr_facts = lambda pr_url, slug: (True, OWN)
+        tid = f"keep-{case}-1"
+        store.create_task(tid, rname, "b", "/tmp/wt")
+        store.set_pr_url(tid, f"https://github.com/acme/{rname}/pull/4202")
+        store.set_greenlight_tier(tid, tier, reasons)
+        landed._record_streak(store.get_task(tid), f"acme/{rname}")
+        check(f"{case} keeps auto with no demotion ping",
+              registry.merge_level(rname) == "auto"
+              and store.get_clean_streak(rname) == 4
+              and not pings)
+
+    # manual and proposed repos are unaffected by the demotion path (no demotion ping)
+    for lvl in ("manual", "proposed"):
+        rname = f"non-auto-{lvl}"
+        registry.save(rname, {"test": "t", "merge_level": lvl})
+        pings.clear()
+        landed._pr_facts = lambda pr_url, slug: (False, OWN)
+        tid = f"na-{lvl}-1"
+        store.create_task(tid, rname, "b", "/tmp/wt")
+        store.set_pr_url(tid, f"https://github.com/acme/{rname}/pull/4203")
+        store.set_greenlight_tier(tid, "RED", ["1 high-severity finding(s)"])
+        landed._record_streak(store.get_task(tid), f"acme/{rname}")
+        check(f"{lvl} repo sends no demotion ping on non-clean merge",
+              not any(p[0] == "coxd: auto-merge demoted" for p in pings))
+finally:
+    landed._pr_facts = orig_pr_facts
 
 # --- a broken streak withdraws the proposal; approve then refuses
 R3 = "delta-sprockets"
