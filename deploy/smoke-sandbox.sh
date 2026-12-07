@@ -56,6 +56,8 @@ allowed sh -c "touch $cache/pnpm-store/.probe && rm $cache/pnpm-store/.probe"
 allowed sh -c "touch $cache/pip/.probe && rm $cache/pip/.probe"
 allowed sh -c "touch $cache/uv/.probe && rm $cache/uv/.probe"
 allowed sh -c "touch $tmp/.probe && rm $tmp/.probe"
+# Tests write and run stub scripts in TMPDIR; a noexec tmpfs turns every gate red.
+allowed sh -c "printf '#!/bin/sh\\nexit 0\\n' > $tmp/.probe.sh && chmod +x $tmp/.probe.sh && $tmp/.probe.sh; rc=\$?; rm -f $tmp/.probe.sh; exit \$rc"
 [ "$(stat -c %d "$cache")" = "$(stat -c %d /work)" ] && ok "cache dir on the same device as /work" || bad "cache dir is NOT on the /work device (hard-links would copy)"
 [ "$(stat -f -c %T "$tmp")" = "tmpfs" ] && ok "worker TMPDIR is tmpfs" || bad "worker TMPDIR $tmp is not tmpfs"
 [ "$(as id -u)" = "$(id -u "$u")" ] && ok "worker uid is $(id -u "$u")" || bad "uid switch failed"
