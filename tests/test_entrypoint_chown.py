@@ -57,6 +57,8 @@ def _setup_env(tmp_path: Path, real_chown: str) -> tuple[dict[str, str], Path, P
         "COXD_WORK_DIR": str(work_dir),
         "COXD_CLAUDE_DIR": str(claude_dir),
         "COXD_HOME": str(coxd_home),
+        "COXD_CACHE_DIR": str(work_dir / ".cache"),
+        "COXD_WORKER_TMPDIR": str(work_dir.parent / "wtmp"),
         "COXD_GIT_PERMS": str(stub_lib),
     }
     return env, log_path, work_dir, claude_dir, coxd_home
@@ -126,6 +128,8 @@ def test_entrypoint_repairs_root_owned_file_as_root(tmp_path: Path) -> None:
         "COXD_WORK_DIR": str(work_dir),
         "COXD_CLAUDE_DIR": str(claude_dir),
         "COXD_HOME": str(coxd_home),
+        "COXD_CACHE_DIR": str(work_dir / ".cache"),
+        "COXD_WORKER_TMPDIR": str(work_dir.parent / "wtmp"),
         "COXD_GIT_PERMS": str(stub_lib),
     }
     r = subprocess.run(["sh", str(ENTRY_PATH), "true"], env=env, capture_output=True, text=True)

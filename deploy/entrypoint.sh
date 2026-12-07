@@ -20,7 +20,8 @@ if [ -n "$u" ]; then
     # Shared pnpm store / pip / uv caches + base venvs (same fs as worktrees → hard-links).
     cache="${COXD_CACHE_DIR:-$work_dir/.cache}"
     mkdir -p "$cache/pnpm-store" "$cache/pip" "$cache/uv" "$cache/venvs"
-    chown "$u:$wg" "$cache" "$cache/pnpm-store" "$cache/pip" "$cache/uv" "$cache/venvs"
+    find "$cache" "$cache/pnpm-store" "$cache/pip" "$cache/uv" "$cache/venvs" -maxdepth 0 \
+        \( ! -user "$u" -o ! -group "$wg" \) -exec chown -h "$u:$wg" {} +
     # Worker TMPDIR is a tmpfs (compose); keep it world-writable+sticky.
     t="${COXD_WORKER_TMPDIR:-/tmp/coxd}"
     mkdir -p "$t" && chmod 1777 "$t"
