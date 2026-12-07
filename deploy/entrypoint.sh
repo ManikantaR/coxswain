@@ -8,7 +8,18 @@ u="${COXD_WORKER_USER:-}"
 if [ -n "$u" ]; then
     # Worker-owned: task worktrees, its claude login (it must read its own token).
     mkdir -p /work "/home/$u/.claude"
-    chown -R "$u:$u" /work "/home/$u/.claude"
+    # Only touch what is wrong: a blanket `chown -R` rewrites every inode of a 12 GB tree
+    # (incl. the shared package caches) on each restart. Missing -xdev is fine: no nested mounts.
+    chown "$u:$u" /work
+    find /work -xdev \( ! -user "$u" -o ! -group "$u" \) -exec chown -h "$u:$u" {} +
+    chown -R "$u:$u" "/home/$u/.claude"
+    # Shared pnpm store / pip / uv caches + base venvs (same fs as worktrees → hard-links).
+    cache="${COXD_CACHE_DIR:-/work/.cache}"
+    mkdir -p "$cache/pnpm-store" "$cache/pip" "$cache/uv" "$cache/venvs"
+    chown "$u:$u" "$cache" "$cache/pnpm-store" "$cache/pip" "$cache/uv" "$cache/venvs"
+    # Worker TMPDIR is a tmpfs (compose); keep it world-writable+sticky.
+    t="${COXD_WORKER_TMPDIR:-/tmp/coxd}"
+    mkdir -p "$t" && chmod 1777 "$t"
     chmod 2770 /work
     chmod 700 "/home/$u/.claude"
     # Target repos: the worker commits in its worktree, so the shared git object store

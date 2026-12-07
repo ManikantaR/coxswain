@@ -227,9 +227,29 @@ def _pr_facts(pr_url: str, slug: str) -> tuple[bool, list[tuple[str, str]]]:
     return (ci_green, commits)
 
 
+def _unclean_reason(tier: str | None, ci_green: bool, commits: list[tuple[str, str]],
+                    bot_emails: list[str], reasons: list[str] | None = None) -> str:
+    """Short human-readable explanation of why a merge was not clean."""
+    why: list[str] = []
+    if not (tier == "GREEN" or greenlight.is_size_only(tier, reasons)):
+        detail = f" ({'; '.join(str(r) for r in reasons)})" if reasons else ""
+        why.append(f"tier {tier or 'unknown'}{detail}")
+    if not ci_green:
+        why.append("CI not green")
+    bots = {b.strip().lower() for b in bot_emails if b and b.strip()}
+    if not bots:
+        why.append("coxd commit identity unknown")
+    elif not commits:
+        why.append("PR commits unavailable")
+    elif not all((a or "").lower() in bots and (c or "").lower() in bots for a, c in commits):
+        why.append("non-coxd commit")
+    return ", ".join(why) or "non-clean merge"
+
+
 def _record_streak(t: dict, slug: str) -> None:
     """Idempotent per task (store.record_merge dedupes on the task's 'streak' event)."""
     try:
+        already = any(e["kind"] == "streak" for e in store.events(t["id"]))
         ci_green, commits = _pr_facts(t["pr_url"], slug)
         bots = [coxd_identity_email(t.get("repo_path"))]
         bots += (registry.load(t["repo"]) or {}).get("bot_authors") or []
@@ -239,6 +259,14 @@ def _record_streak(t: dict, slug: str) -> None:
             reasons = []
         clean = is_clean_merge(t.get("greenlight_tier"), ci_green, commits, bots, reasons)
         store.record_merge(t["repo"], clean, task_id=t["id"])
+        if (not already and not clean and registry.merge_level(t["repo"]) == "auto"
+                and registry.demote_auto_merge(t["repo"])):
+            why = _unclean_reason(t.get("greenlight_tier"), ci_green, commits, bots, reasons)
+            notify.notify_async(
+                "coxd: auto-merge demoted",
+                f"{t['repo']}: returned to manual after non-clean merge ({why}).",
+                "high",
+            )
         _maybe_propose_auto(t["repo"])
     except Exception:  # noqa: BLE001 - bookkeeping must never block cleanup
         pass

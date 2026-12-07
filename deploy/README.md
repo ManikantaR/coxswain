@@ -160,11 +160,27 @@ See `coxd/sandbox.py` and `deploy/entrypoint.sh`.
 - After every coxd deploy, prove the boundary:
   `ssh nas 'docker exec -i coxd sh -s' < deploy/smoke-sandbox.sh` must print `ALL OK`.
   Its mount check is fail-closed: only the compose mountpoints (`/`, `/data/coxswain`, `/repo`,
-  `/work`, `/home/coxw/.claude`, `/etc/{hosts,hostname,resolv.conf}`, `/proc`, `/sys`, `/dev`) and
+  `/work`, `/tmp/coxd` (tmpfs), `/home/coxw/.claude`, `/etc/{hosts,hostname,resolv.conf}`, `/proc`, `/sys`, `/dev`) and
   local filesystem types are allowed, and every disk/network-backed mount (btrfs, ext*, xfs, nfs*,
   cifs, smb*, fuse*) must be a docker named volume (`@docker/volumes/<name>/_data`) or a container
   `resolv.conf`/`hostname`/`hosts` file. A NAS share bound anywhere, even onto `/repo`, prints FAIL.
   A repo with `data_globs` may get `intake: true` only after this passes.
+
+### Disk writes: shared caches + tmpfs TMPDIR (#206)
+
+coxd wrote ~115 GB/day because every task worktree did a cold `pnpm install` and its own
+venv, and test temp files fsync'd to the mirrored disks. Now:
+
+- `/work/.cache/{pnpm-store,pip,uv}` (`COXD_CACHE_DIR`) hold the shared pnpm store and pip/uv
+  caches (`PNPM_STORE_DIR`, `PIP_CACHE_DIR`, `UV_CACHE_DIR`, `UV_LINK_MODE=hardlink`). They sit
+  inside the `/work` volume on purpose: hard-links only work within one filesystem, so a
+  separate cache volume would copy again. Set by `sandbox.wrap()` and `deploy/coxd-claude`.
+- `/tmp/coxd` is a 2 GB tmpfs (`COXD_WORKER_TMPDIR`) and is the worker's `TMPDIR` (and coxd's).
+  Anything bigger than 2 GB of temp data fails with ENOSPC rather than hitting the disks.
+- The entrypoint no longer `chown -R`s all of `/work` each start, only files with a wrong owner.
+- `provision` events now carry `secs`; the second install of a repo should be much faster.
+- Not done: a per-repo base venv rebuilt on lockfile change; only the pip/uv cache is shared.
+- Measure: `docker stats --no-stream --format '{{.BlockIO}}' coxd` before and after a few tasks.
 
 ## Deployer (optional, opt-in)
 

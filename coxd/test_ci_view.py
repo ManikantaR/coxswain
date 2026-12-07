@@ -19,9 +19,12 @@ os.environ.setdefault("COXD_HOME", tempfile.mkdtemp(prefix="coxd-ci-view-"))
 os.environ.pop("COXD_OWNER_USER", None)
 os.environ.pop("COXD_PROXY_SECRET", None)
 
+import ci_parity  # noqa: E402
 import ci_triage  # noqa: E402
 import ci_view  # noqa: E402
+import registry  # noqa: E402
 import repos  # noqa: E402
+import store  # noqa: E402
 
 
 @contextmanager
@@ -186,10 +189,13 @@ def test_wait_time_and_clock_skew() -> None:
     assert len(shaped["queue"]) == 2
     assert shaped["queue"][0] == {
         "name": "CI",
+        "short_name": "CI",
         "branch": "pr-901",
         "prs": [901],
         "url": "https://github.com/owner-test/repo-test/actions/runs/701",
         "waited_s": 150,
+        "wait_level": "",
+        "task_id": None,
     }
     assert shaped["queue"][1]["waited_s"] == 0
 
@@ -551,6 +557,255 @@ def test_api_ci_and_html() -> None:
     assert "rerun" not in ci_block.lower()
     assert "<button" not in ci_block.lower()
     assert "POST" not in ci_block
+    assert "Runners (" in ci_block
+    assert "<details" in ci_block
+    assert "⛔" in ci_block and "⚠" in ci_block and "✓" in ci_block
+
+
+def test_compute_verdict_cases() -> None:
+    # Stuck: waiting 31 min with 1 idle runner.
+    v = ci_view.compute_verdict(
+        {"idle": 1, "busy": 0, "offline": 0, "jobs_running": 0, "jobs_waiting": 1},
+        [{"waited_s": 31 * 60}],
+        True,
+        False,
+        None,
+    )
+    assert v["state"] == "stuck"
+    assert "runs-on" in v["reason"]
+
+    # Not stuck: waiting 31 min with all runners busy -> Busy.
+    v_busy_wait = ci_view.compute_verdict(
+        {"idle": 0, "busy": 2, "offline": 0, "jobs_running": 2, "jobs_waiting": 1},
+        [{"waited_s": 31 * 60}],
+        True,
+        False,
+        None,
+    )
+    assert v_busy_wait["state"] == "busy"
+
+    # Stuck: waiting 2 h 1 min with no idle runner.
+    v_long = ci_view.compute_verdict(
+        {"idle": 0, "busy": 2, "offline": 0, "jobs_running": 2, "jobs_waiting": 1},
+        [{"waited_s": 2 * 3600 + 60}],
+        True,
+        False,
+        None,
+    )
+    assert v_long["state"] == "stuck"
+    assert "2 h 1 min" in v_long["reason"]
+
+    # Stuck: waiting 6 h 40 min with an idle runner -> includes "6 h 40 min" and "runs-on".
+    v_6h40 = ci_view.compute_verdict(
+        {"idle": 1, "busy": 0, "offline": 0, "jobs_running": 0, "jobs_waiting": 1},
+        [{"waited_s": 6 * 3600 + 40 * 60}],
+        True,
+        False,
+        None,
+    )
+    assert v_6h40["state"] == "stuck"
+    assert "6 h 40 min" in v_6h40["reason"]
+    assert "runs-on" in v_6h40["reason"]
+
+    # Stuck: hosted / not-visible runners with waiting > 2 h.
+    v_hosted = ci_view.compute_verdict(
+        {"idle": 0, "busy": 0, "offline": 0, "jobs_running": 0, "jobs_waiting": 1},
+        [{"waited_s": 7201}],
+        True,
+        True,
+        None,
+    )
+    assert v_hosted["state"] == "stuck"
+    v_invisible = ci_view.compute_verdict(
+        {"idle": 1, "busy": 0, "offline": 0, "jobs_running": 0, "jobs_waiting": 1},
+        [{"waited_s": 7201}],
+        False,
+        False,
+        None,
+    )
+    assert v_invisible["state"] == "stuck"
+    # Invisible runners cannot apply the idle-runner 30m rule.
+    v_inv_31m = ci_view.compute_verdict(
+        {"idle": 1, "busy": 0, "offline": 0, "jobs_running": 0, "jobs_waiting": 1},
+        [{"waited_s": 31 * 60}],
+        False,
+        False,
+        None,
+    )
+    assert v_inv_31m["state"] == "busy"
+
+    # Busy: only running jobs.
+    v_running = ci_view.compute_verdict(
+        {"idle": 0, "busy": 1, "offline": 0, "jobs_running": 1, "jobs_waiting": 0},
+        [],
+        True,
+        False,
+        None,
+    )
+    assert v_running["state"] == "busy"
+
+    # OK: empty.
+    v_ok = ci_view.compute_verdict(
+        {"idle": 1, "busy": 0, "offline": 0, "jobs_running": 0, "jobs_waiting": 0},
+        [],
+        True,
+        False,
+        None,
+    )
+    assert v_ok["state"] == "ok"
+
+    # Boundary: exactly 1800 s is not stuck.
+    v_boundary = ci_view.compute_verdict(
+        {"idle": 1, "busy": 0, "offline": 0, "jobs_running": 0, "jobs_waiting": 1},
+        [{"waited_s": 1800}],
+        True,
+        False,
+        None,
+    )
+    assert v_boundary["state"] == "busy"
+
+    # runs_error produces a caveat reason.
+    v_err = ci_view.compute_verdict(
+        {"idle": 0, "busy": 0, "offline": 0, "jobs_running": 0, "jobs_waiting": 0},
+        [],
+        True,
+        False,
+        "queued runs failed (HTTP 500)",
+    )
+    assert v_err["state"] == "ok"
+    assert "incomplete" in v_err["reason"].lower()
+
+
+def test_shorten_run_name() -> None:
+    assert (
+        ci_view.shorten_run_name("pip in /backend for Pillow, Pillow, pytest")
+        == "deps: Pillow, pytest (pip, /backend)"
+    )
+
+    repeated_56 = "pip in /backend for " + ", ".join(["Pillow"] * 56)
+    short_rep = ci_view.shorten_run_name(repeated_56)
+    assert short_rep == "deps: Pillow (pip, /backend)"
+    assert len(short_rep) <= 60
+
+    distinct_56 = "pip in /backend for " + ", ".join(f"pkg-{i}" for i in range(56))
+    short_dist = ci_view.shorten_run_name(distinct_56)
+    assert short_dist.startswith("deps: pkg-0")
+    assert short_dist.endswith("… (pip, /backend)")
+    assert len(short_dist) <= 60
+
+    assert ci_view.shorten_run_name("CI") == "CI"
+
+    long_other = "Integration and end-to-end verification workflow across multiple platforms"
+    truncated = ci_view.shorten_run_name(long_other)
+    assert len(truncated) <= 60
+    assert truncated.endswith("…")
+
+
+def test_queue_ordering_and_wait_levels() -> None:
+    now = datetime(2026, 11, 29, 12, 0, 0, tzinfo=UTC).timestamp()
+
+    def iso_ago(sec: int) -> str:
+        return datetime.fromtimestamp(now - sec, tz=UTC).isoformat()
+
+    queued = [
+        {"id": 1, "name": "CI", "head_branch": "b1", "prs": [901], "created_at": iso_ago(300)},
+        {"id": 2, "name": "CI", "head_branch": "b2", "prs": [902], "created_at": iso_ago(22000)},
+        {"id": 3, "name": "CI", "head_branch": "b3", "prs": [903], "created_at": iso_ago(4000)},
+    ]
+    shaped = ci_view.shape_repo("owner-test/repo-test", [], [], queued, {}, now)
+    assert [q["waited_s"] for q in shaped["queue"]] == [22000, 4000, 300]
+    assert [q["wait_level"] for q in shaped["queue"]] == ["red", "amber", ""]
+
+
+def test_task_id_matching_and_ci_note_in_refresh() -> None:
+    ci_view.reset_cache()
+    fake_repos = [
+        {"name": "repo-alpha", "path": "/tmp/repo-alpha"},
+        {"name": "repo-beta", "path": "/tmp/repo-beta"},
+    ]
+    slug_map = {
+        "/tmp/repo-alpha": "owner-test/repo-alpha",
+        "/tmp/repo-beta": "owner-test/repo-beta",
+    }
+
+    def fake_api(path: str, params=None):
+        if path.endswith("/actions/runners"):
+            return 200, {"runners": []}
+        if path.endswith("/actions/runs") and (params or {}).get("status") == "in_progress":
+            if "repo-alpha" in path:
+                return 200, {
+                    "workflow_runs": [
+                        {
+                            "id": 11,
+                            "name": "pip in /app for ruff, ruff",
+                            "head_branch": "feat-a",
+                            "pull_requests": [{"number": 901}],
+                            "created_at": "2026-11-29T11:55:00Z",
+                            "html_url": "https://github.com/owner-test/repo-alpha/actions/runs/11",
+                        }
+                    ]
+                }
+            return 200, {"workflow_runs": []}
+        if path.endswith("/actions/runs") and (params or {}).get("status") == "queued":
+            if "repo-alpha" in path:
+                return 200, {
+                    "workflow_runs": [
+                        {
+                            "id": 12,
+                            "name": "CI",
+                            "head_branch": "feat-a",
+                            "pull_requests": [{"number": 901}],
+                            "created_at": "2026-11-29T11:50:00Z",
+                            "html_url": "https://github.com/owner-test/repo-alpha/actions/runs/12",
+                        },
+                        {
+                            "id": 13,
+                            "name": "CI",
+                            "head_branch": "feat-unmatched",
+                            "pull_requests": [{"number": 999}],
+                            "created_at": "2026-11-29T11:52:00Z",
+                            "html_url": "https://github.com/owner-test/repo-alpha/actions/runs/13",
+                        },
+                    ]
+                }
+            return 200, {"workflow_runs": []}
+        if path.endswith("/jobs"):
+            return 200, {"jobs": []}
+        raise AssertionError(f"unexpected path: {path}")
+
+    fake_tasks = [
+        {
+            "id": "task-test-901",
+            "repo": "repo-alpha",
+            "pr_url": "https://github.com/owner-test/repo-alpha/pull/901",
+        }
+    ]
+
+    def fake_parity(name, _path, _entry):
+        if name == "repo-alpha":
+            return {"ok": False, "ci_only": ["mypy", "e2e"], "mismatched": [], "note": ""}
+        return {"ok": True, "ci_only": [], "mismatched": [], "note": ""}
+
+    now_ts = datetime(2026, 11, 29, 12, 0, 0, tzinfo=UTC).timestamp()
+    with (
+        _patch(repos, "list_repos", lambda: fake_repos),
+        _patch(ci_triage, "repo_slug", lambda p: slug_map.get(p)),
+        _patch(ci_view, "_gh_api", fake_api),
+        _patch(store, "list_tasks", lambda: fake_tasks),
+        _patch(ci_parity, "cached", fake_parity),
+        _patch(registry, "load", lambda _n: {}),
+    ):
+        payload = ci_view.get_ci(now=lambda: now_ts)
+
+    assert payload["hosted_repos"] == ["owner-test/repo-alpha", "owner-test/repo-beta"]
+    by_slug = {r["slug"]: r for r in payload["repos"]}
+    alpha = by_slug["owner-test/repo-alpha"]
+    assert alpha["running"][0]["short_name"] == "deps: ruff (pip, /app)"
+    assert alpha["running"][0]["task_id"] == "task-test-901"
+    assert alpha["queue"][0]["task_id"] == "task-test-901"
+    assert alpha["queue"][1]["task_id"] is None
+    assert alpha["ci_note"] is not None and "mypy" in alpha["ci_note"]
+    assert by_slug["owner-test/repo-beta"]["ci_note"] is None
 
 
 if __name__ == "__main__":

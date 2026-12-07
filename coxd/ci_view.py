@@ -13,11 +13,25 @@ import threading
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
+from pathlib import Path
 
+import ci_parity
 import ci_triage
+import registry
 import repos
+import store
 
 _HTTP_STATUS_RE = re.compile(r"\bHTTP\s+(\d{3})\b")
+_PR_URL_RE = re.compile(r"github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)")
+_DEPENDABOT_RUN_RE = re.compile(
+    r"^(pip|npm|pnpm|yarn|uv|poetry|bundler|cargo|composer|docker|gomod|gradle|maven|nuget|"
+    r"github-actions|pub|swift|terraform|mix|elm|devcontainers|bun|gitsubmodule|conda|helm)"
+    r" in (\S+) for (.+)$"
+)
+_STUCK_IDLE_S = 1800
+_STUCK_MAX_S = 7200
+_WAIT_AMBER_S = 3600
+_WAIT_RED_S = 21600
 _TTL_S = 30.0
 _LOCK = threading.Lock()
 _FETCH_LOCK = threading.Lock()
@@ -181,6 +195,119 @@ def fetch_repo(slug: str) -> dict:
     }
 
 
+def _truncate(text: str, limit: int) -> str:
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    if limit == 1:
+        return "…"
+    head = text[: limit - 1].rstrip()
+    return (head or text[: limit - 1]) + "…"
+
+
+def shorten_run_name(name: str, limit: int = 60) -> str:
+    """Collapse repeated Dependabot package names and truncate long run names to limit."""
+    match = _DEPENDABOT_RUN_RE.match(name)
+    if not match:
+        return _truncate(name, limit)
+
+    eco, loc, pkgs_raw = match.group(1), match.group(2), match.group(3)
+    pkgs = list(dict.fromkeys(p.strip() for p in pkgs_raw.split(", ") if p.strip()))
+    if not pkgs:
+        return _truncate(name, limit)
+
+    prefix = "deps: "
+    suffix = f" ({eco}, {loc})"
+    full = f"{prefix}{', '.join(pkgs)}{suffix}"
+    if len(full) <= limit:
+        return full
+
+    avail = limit - len(prefix) - len(suffix)
+    if avail >= 1:
+        kept: list[str] = []
+        for pkg in pkgs:
+            cand = ", ".join([*kept, pkg])
+            if len(cand) + 3 <= avail:
+                kept.append(pkg)
+            else:
+                break
+        if kept:
+            return f"{prefix}{', '.join(kept)}, …{suffix}"
+        first = pkgs[0]
+        return f"{prefix}{first[: max(0, avail - 1)]}…{suffix}"
+    return _truncate(full, limit)
+
+
+def _fmt_wait(seconds: int) -> str:
+    s = max(0, int(seconds))
+    hours = s // 3600
+    minutes = (s % 3600) // 60
+    if hours and minutes:
+        return f"{hours} h {minutes} min"
+    if hours:
+        return f"{hours} h"
+    if minutes:
+        return f"{minutes} min"
+    return f"{s} s"
+
+
+def _wait_level(waited_s: int) -> str:
+    if waited_s > _WAIT_RED_S:
+        return "red"
+    if waited_s > _WAIT_AMBER_S:
+        return "amber"
+    return ""
+
+
+def compute_verdict(
+    summary: dict,
+    queue: list[dict],
+    runners_visible: bool,
+    hosted: bool,
+    runs_error: str | None,
+) -> dict:
+    """Return {state: 'stuck'|'busy'|'ok', reason: str} for one repo's CI status."""
+    idle = int(summary.get("idle") or 0)
+    jobs_running = int(summary.get("jobs_running") or 0)
+    jobs_waiting = max(int(summary.get("jobs_waiting") or 0), len(queue))
+    oldest_s = max((int(q.get("waited_s") or 0) for q in queue), default=0)
+
+    has_idle = bool(runners_visible and not hosted and idle > 0)
+    stuck_idle = has_idle and oldest_s > _STUCK_IDLE_S
+    stuck_long = oldest_s > _STUCK_MAX_S
+
+    if stuck_idle:
+        state = "stuck"
+        base = (
+            f"Queued {_fmt_wait(oldest_s)} with an idle runner — check runs-on labels "
+            "or Dependabot runner permissions"
+        )
+    elif stuck_long:
+        state = "stuck"
+        base = f"Oldest queued run has waited {_fmt_wait(oldest_s)} without starting"
+    elif jobs_running > 0 or jobs_waiting > 0:
+        state = "busy"
+        if jobs_running > 0 and jobs_waiting > 0:
+            base = f"{jobs_running} running and {jobs_waiting} waiting"
+        elif jobs_running > 0:
+            base = f"{jobs_running} running, queue empty"
+        else:
+            base = f"{jobs_waiting} waiting in queue"
+    else:
+        state = "ok"
+        base = "No runs running or waiting"
+
+    if runs_error:
+        if state == "ok":
+            reason = "Could not fetch all CI runs; status is incomplete."
+        else:
+            reason = f"{base} (status is incomplete)."
+    else:
+        reason = f"{base}."
+    return {"state": state, "reason": reason}
+
+
 def shape_repo(
     slug: str,
     runners: list[dict] | None,
@@ -248,25 +375,33 @@ def shape_repo(
     for run in in_progress:
         created_ts = _parse_iso(run.get("created_at"))
         elapsed_s = max(0, int(now - created_ts)) if created_ts is not None else 0
+        run_name = str(run.get("name") or "")
         running_rows.append({
-            "name": str(run.get("name") or ""),
+            "name": run_name,
+            "short_name": shorten_run_name(run_name),
             "branch": str(run.get("head_branch") or ""),
             "prs": _run_prs(run),
             "url": str(run.get("html_url") or ""),
             "elapsed_s": elapsed_s,
+            "task_id": None,
         })
 
     queue_rows: list[dict] = []
     for run in queued:
         created_ts = _parse_iso(run.get("created_at"))
         waited_s = max(0, int(now - created_ts)) if created_ts is not None else 0
+        run_name = str(run.get("name") or "")
         queue_rows.append({
-            "name": str(run.get("name") or ""),
+            "name": run_name,
+            "short_name": shorten_run_name(run_name),
             "branch": str(run.get("head_branch") or ""),
             "prs": _run_prs(run),
             "url": str(run.get("html_url") or ""),
             "waited_s": waited_s,
+            "wait_level": _wait_level(waited_s),
+            "task_id": None,
         })
+    queue_rows.sort(key=lambda r: r["waited_s"], reverse=True)
 
     runner_list = runners or []
     offline = sum(1 for r in runner_list if r.get("status") == "offline")
@@ -276,6 +411,13 @@ def shape_repo(
     idle = sum(
         1 for r in runner_list if r.get("status") == "online" and not bool(r.get("busy"))
     )
+    summary = {
+        "idle": idle,
+        "busy": busy_count,
+        "offline": offline,
+        "jobs_running": len(in_progress),
+        "jobs_waiting": len(queued),
+    }
 
     return {
         "slug": slug,
@@ -284,14 +426,10 @@ def shape_repo(
         "runners": runner_rows,
         "running": running_rows,
         "queue": queue_rows,
-        "summary": {
-            "idle": idle,
-            "busy": busy_count,
-            "offline": offline,
-            "jobs_running": len(in_progress),
-            "jobs_waiting": len(queued),
-        },
+        "summary": summary,
+        "verdict": compute_verdict(summary, queue_rows, runners_visible, hosted, runs_error),
         "runs_error": runs_error,
+        "ci_note": None,
     }
 
 
@@ -301,18 +439,64 @@ def reset_cache() -> None:
         _CACHE.clear()
 
 
+def _task_pr_map() -> dict[tuple[str, int], str]:
+    task_map: dict[tuple[str, int], str] = {}
+    try:
+        tasks = store.list_tasks()
+    except Exception:  # noqa: BLE001
+        return task_map
+    for task in tasks or ():
+        if not isinstance(task, dict):
+            continue
+        tid = task.get("id")
+        pr_url = task.get("pr_url")
+        if not tid or not isinstance(pr_url, str):
+            continue
+        match = _PR_URL_RE.search(pr_url)
+        if match:
+            task_map.setdefault((match.group(1), int(match.group(2))), str(tid))
+    return task_map
+
+
+def _match_task_id(
+    task_map: dict[tuple[str, int], str],
+    slug: str,
+    prs: list[int] | tuple[int, ...],
+) -> str | None:
+    for pr in prs:
+        tid = task_map.get((slug, pr))
+        if tid is not None:
+            return tid
+    return None
+
+
+def _repo_ci_note(name: str | None, path: str) -> str | None:
+    if not name:
+        return None
+    try:
+        parity = ci_parity.cached(name, path, registry.load(name))
+    except Exception:  # noqa: BLE001
+        return None
+    ci_only = parity.get("ci_only") if isinstance(parity, dict) else None
+    if not ci_only:
+        return None
+    return "CI steps the local gate can't run: " + ", ".join(str(step) for step in ci_only)
+
+
 def _refresh(ts: float) -> dict:
     try:
         repo_entries = repos.list_repos()
     except Exception:  # noqa: BLE001
         repo_entries = []
 
+    task_map = _task_pr_map()
     seen: set[str] = set()
     shaped_repos: list[dict] = []
     for entry in repo_entries:
         path = entry.get("path") if isinstance(entry, dict) else None
         if not path:
             continue
+        name = (entry.get("name") if isinstance(entry, dict) else None) or Path(path).name
         try:
             slug = ci_triage.repo_slug(path)
         except Exception:  # noqa: BLE001
@@ -320,6 +504,7 @@ def _refresh(ts: float) -> dict:
         if not slug or slug in seen:
             continue
         seen.add(slug)
+        ci_note = _repo_ci_note(name, path)
         try:
             fetched = fetch_repo(slug)
             shaped = shape_repo(
@@ -331,7 +516,20 @@ def _refresh(ts: float) -> dict:
                 ts,
                 runs_error=fetched["runs_error"],
             )
+            shaped["ci_note"] = ci_note
+            for row in shaped["running"]:
+                row["task_id"] = _match_task_id(task_map, slug, row.get("prs") or ())
+            for row in shaped["queue"]:
+                row["task_id"] = _match_task_id(task_map, slug, row.get("prs") or ())
         except Exception as exc:  # noqa: BLE001
+            err = str(exc) or type(exc).__name__
+            summary = {
+                "idle": 0,
+                "busy": 0,
+                "offline": 0,
+                "jobs_running": 0,
+                "jobs_waiting": 0,
+            }
             shaped = {
                 "slug": slug,
                 "runners_visible": False,
@@ -339,17 +537,14 @@ def _refresh(ts: float) -> dict:
                 "runners": [],
                 "running": [],
                 "queue": [],
-                "summary": {
-                    "idle": 0,
-                    "busy": 0,
-                    "offline": 0,
-                    "jobs_running": 0,
-                    "jobs_waiting": 0,
-                },
-                "runs_error": str(exc) or type(exc).__name__,
+                "summary": summary,
+                "verdict": compute_verdict(summary, [], False, False, err),
+                "runs_error": err,
+                "ci_note": ci_note,
             }
         shaped_repos.append(shaped)
-    return {"generated_at": ts, "repos": shaped_repos}
+    hosted_repos = [r["slug"] for r in shaped_repos if r.get("hosted")]
+    return {"generated_at": ts, "repos": shaped_repos, "hosted_repos": hosted_repos}
 
 
 def get_ci(now: Callable[[], float] = time.time) -> dict:
