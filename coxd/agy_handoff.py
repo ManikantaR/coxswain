@@ -626,7 +626,7 @@ def notify_queue(now: float | None = None) -> list[str]:
     changed = False
     for r in ready_rows:
         t = by_id.get(r["id"])
-        if t is None or not state["blocked"].get(r["id"]):
+        if t is None or not (state["blocked"].get(r["id"]) or replan_skipped_pending(r["id"])):
             continue
         try:
             changed = refresh_unblocked(t) in ("refreshed", "replan") or changed
@@ -874,6 +874,20 @@ def replan_pending(task_id: str) -> bool:
         if e.get("kind") == AGY_REPLAN:
             pending = True
         elif e.get("kind") in ("plan", "agy-salvaged"):
+            pending = False
+    return pending
+
+
+def replan_skipped_pending(task_id: str) -> bool:
+    """True while an `agy-replan-skipped` event (a refresh postponed because agy was
+    active) is newer than any `base-refreshed`/`agy-replan`/`plan`/`agy-salvaged` event.
+    The queue pass retries such tasks so a postponed re-plan is never dropped."""
+    pending = False
+    for e in store.events(task_id):
+        k = e.get("kind")
+        if k == "agy-replan-skipped":
+            pending = True
+        elif k in ("base-refreshed", AGY_REPLAN, "plan", "agy-salvaged"):
             pending = False
     return pending
 

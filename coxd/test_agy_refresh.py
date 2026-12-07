@@ -252,8 +252,13 @@ stale_ts = time.time() - agy_handoff.AGY_ACTIVE_WINDOW_S - 60.0
 with store._conn() as conn:
     conn.execute("UPDATE events SET ts=? WHERE task_id=? AND kind='plan'", (stale_ts - 10.0, t7))
     conn.execute("UPDATE events SET ts=? WHERE task_id=? AND kind='agy-status'", (stale_ts, t7))
-check("stale status resumes replan",
-      agy_handoff.refresh_unblocked(store.get_task(t7)) == "replan")
+check("skipped replan is pending", agy_handoff.replan_skipped_pending(t7))
+state = agy_handoff._load_notify_state()
+state["blocked"] = {}  # t7 is NOT newly unblocked: the postponed replan must still be retried
+agy_handoff._save_notify_state(state)
+agy_handoff.notify_queue(now=2000.0)
+check("stale status resumes replan via queue pass", "agy-replan" in kinds(t7))
+check("replan no longer pending", not agy_handoff.replan_skipped_pending(t7))
 tk7_after = store.get_task(t7)
 check("queued with agy-replan after stale",
       tk7_after["state"] == "queued" and tk7_after["reason"] == "agy-replan")

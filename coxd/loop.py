@@ -45,6 +45,9 @@ async def _salvage_and_continue(task_id: str, t: dict, remote: str,
         return _terminal(task_id, "needs_human", "agy-salvage-error")
     if res == "none":
         return None
+    # Note: after a salvage `base_sha`/`plan_md` keep their pre-replan values and no `plan`
+    # event is written; `agy-salvaged` clears `replan_pending` instead. That is safe because
+    # the remote head now differs from `base_sha`, so `refresh_unblocked` leaves the branch alone.
     emit("agy-salvaged", {
         "remote": remote,
         "main": main_sha,
@@ -94,16 +97,20 @@ async def _plan_and_hand_off(task_id: str, t: dict, emit) -> str:
     branch = f"{AGY_BRANCH_PREFIX}{task_id}"
     if repo_path is None:
         return _terminal(task_id, "needs_human", "agy-push-error")
+    lease_base = old_base
     if replan and main_sha:
         remote = await asyncio.to_thread(agy_handoff.remote_head, str(repo_path), task_id)
         if remote and remote != old_base:
             salvaged = await _salvage_and_continue(task_id, t, remote, main_sha, emit)
             if salvaged is not None:
                 return salvaged
+            # "none": the remote head is already contained in our HEAD, so nothing to
+            # preserve; lease against what is actually there instead of the stale base.
+            lease_base = remote
     # From the main checkout (as ship.py does), a bare SHA -> new remote branch.
     push_args = ["push", "origin", f"{sha}:refs/heads/{branch}"]
     if replan:  # the branch exists at the old base: move it, guarded by a lease
-        push_args.insert(1, f"--force-with-lease=refs/heads/{branch}:{old_base}")
+        push_args.insert(1, f"--force-with-lease=refs/heads/{branch}:{lease_base}")
     push = await asyncio.to_thread(_git, repo_path, *push_args)
     if push.returncode != 0:
         emit("agy-error", {"stage": "push", "err": push.stderr[-300:]})
