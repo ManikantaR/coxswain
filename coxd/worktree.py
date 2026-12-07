@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import time
 from pathlib import Path
 
 import envscrub
@@ -87,11 +88,13 @@ def provision(wt: Path) -> dict:
     else:
         return {"skipped": "no node manifest"}
     last: dict = {}
+    t0 = time.monotonic()
     for cmd in plans:
         # install runs package lifecycle scripts the worker may have edited → no secrets
         r = subprocess.run(sandbox.wrap(["sh", "-c", cmd]), cwd=wt, capture_output=True,
                            text=True, env=envscrub.scrubbed_env())
-        last = {"ran": cmd, "ok": r.returncode == 0}
+        # secs: the 2nd install of a repo should be mostly hard-links from the shared store
+        last = {"ran": cmd, "ok": r.returncode == 0, "secs": round(time.monotonic() - t0, 1)}
         if r.returncode == 0:
             return last
         last["err"] = (r.stderr or r.stdout)[-400:]

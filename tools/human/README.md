@@ -13,7 +13,7 @@ Install: `ln -sf "$PWD/tools/human/agy-next" ~/.local/bin/agy-next`
 
 `export COXD_URL=http://<board-host>:<port>` in your shell profile (required; exit 2 if unset), then:
 
-    agy-next <task_id> [--model <agy-model-id>] [--no-sandbox]
+    agy-next <task_id> [--model <agy-model-id>] [--no-sandbox] [--force]
     agy-next --next [--no-sandbox]
     agy-next --prune [--dry-run]
 
@@ -26,8 +26,16 @@ a worktree at `~/repo/<repo>.agy/<task_id>` on branch `coxd-agy/<task_id>`, writ
 temp file outside the worktree and runs `agy -p ... --output-format stream-json --print-timeout 30m`
 in the foreground. It never passes `--dangerously-skip-permissions`.
 
+Before starting agy it checks that the task is still `waiting_agy` on the board (`/api/tasks`).
+If coxd has already picked up the push (`queued`, `gating`, `pr_ready`, ...) it prints
+`Nothing to do: round <n> was pushed <age> ago (commit <sha>). coxd is now checking it (state: <state>).`
+and exits 0 without running agy. If the board is unreachable (or does not list the task) it
+skips when `origin/coxd-agy/<task_id>` already has an `agy: <task_id> round <n>` commit newer than
+the task's `waiting_since`. `--force` skips both checks and runs agy anyway.
+
 Afterwards: if nothing changed (agy can report success falsely) it prints
-"agy made no changes" and exits 1 without publishing. Otherwise leftovers are committed as
+"agy made no changes: agy finished but changed no files; the task stays waiting_agy. Re-run, or resume it in coxd with a note."
+and exits 1 without publishing. Otherwise leftovers are committed as
 `agy: <task_id> round <n>`, `git diff --stat` is shown, and you are asked y/N before the
 branch `coxd-agy/<task_id>` is pushed to origin. Token usage is printed and appended to
 `~/.local/state/agy-next.log`. Requires `bash`, `curl`, `git`, `python3` (and optionally `gh`

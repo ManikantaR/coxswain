@@ -17,6 +17,13 @@ if [ -n "$u" ]; then
     for d in "$work_dir" "$claude_dir"; do
         find "$d" -xdev \( ! -user "$u" -o ! -group "$wg" \) -exec chown -h "$u:$wg" {} +
     done
+    # Shared pnpm store / pip / uv caches + base venvs (same fs as worktrees → hard-links).
+    cache="${COXD_CACHE_DIR:-$work_dir/.cache}"
+    mkdir -p "$cache/pnpm-store" "$cache/pip" "$cache/uv" "$cache/venvs"
+    chown "$u:$wg" "$cache" "$cache/pnpm-store" "$cache/pip" "$cache/uv" "$cache/venvs"
+    # Worker TMPDIR is a tmpfs (compose); keep it world-writable+sticky.
+    t="${COXD_WORKER_TMPDIR:-/tmp/coxd}"
+    mkdir -p "$t" && chmod 1777 "$t"
     chmod 2770 "$work_dir"
     chmod 700 "$claude_dir"
     # Target repos: the worker commits in its worktree, so the shared git object store
