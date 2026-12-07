@@ -222,3 +222,191 @@ def test_job_history_capped_and_logs_deleted(tmp_path, monkeypatch):
             time.sleep(0.02)
     assert len(d.jobs) <= 3
     assert len(list((tmp_path / "logs").glob("*.log"))) <= 3
+
+
+def _init_work(tmp_path, name="widgets"):
+    work = tmp_path / name
+    work.mkdir()
+    _git(work, "init", "-q")
+    _git(work, "commit", "-q", "--allow-empty", "-m", "init")
+    return work
+
+
+def _run_with_entry(tmp_path, entry, timeout_s=None, job_timeout_s=srv.DEFAULT_JOB_TIMEOUT_S):
+    d = srv.Deployer({"widgets": entry}, TOKEN, str(tmp_path / "logs"),
+                     job_timeout_s=job_timeout_s)
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.make_handler(d))
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        base = f"http://127.0.0.1:{httpd.server_port}"
+        q = f"?timeout_s={timeout_s}" if timeout_s is not None else ""
+        code, b = call(f"{base}/deploy/widgets/{head(Path(entry['cwd']))}{q}", "POST")
+        assert code == 202
+        jid = json.loads(b)["id"]
+        st = wait_done(base, jid)
+        _, log = call(f"{base}/deploys/{jid}/log")
+        return st, log
+    finally:
+        httpd.shutdown()
+
+
+def _append_cmd(path, text):
+    line = text + "\n"
+    return [sys.executable, "-c", f"open({str(path)!r}, 'a').write({line!r})"]
+
+
+def test_prestep_order(tmp_path):
+    work = _init_work(tmp_path)
+    marker = tmp_path / "order.txt"
+    entry = {
+        "cmd": _append_cmd(marker, "deploy"),
+        "cwd": str(work),
+        "backup": {"cmd": _append_cmd(marker, "backup"), "dir": str(tmp_path / "backups")},
+        "rollback": {"cmd": _append_cmd(marker, "rollback")},
+    }
+    st, log = _run_with_entry(tmp_path, entry)
+    assert st["status"] == "succeeded" and st["exit_code"] == 0 and st["reason"] is None
+    assert marker.read_text().splitlines() == ["backup", "rollback", "deploy"]
+    i_b = log.index(b"deployer: step backup")
+    i_r = log.index(b"deployer: step rollback")
+    i_d = log.index(b"deployer: step deploy")
+    assert i_b < i_r < i_d
+
+
+def test_backup_dir_dated(tmp_path):
+    work = _init_work(tmp_path)
+    broot = tmp_path / "backups"
+    entry = {
+        "cmd": [sys.executable, "-c", "pass"],
+        "cwd": str(work),
+        "backup": {
+            "cmd": [
+                sys.executable, "-c",
+                "import os, pathlib; "
+                "(pathlib.Path(os.environ['BACKUP_DIR']) / 'db.dump')"
+                ".write_text(os.environ['EXPECTED_SHA'])",
+            ],
+            "dir": str(broot),
+        },
+    }
+    st, _ = _run_with_entry(tmp_path, entry)
+    assert st["status"] == "succeeded"
+    dated = broot / time.strftime("%Y-%m-%d")
+    assert dated.is_dir()
+    assert (dated / "db.dump").read_text() == head(work)
+
+
+def test_backup_failure_blocks_deploy(tmp_path):
+    work = _init_work(tmp_path)
+    marker = tmp_path / "order.txt"
+    entry = {
+        "cmd": _append_cmd(marker, "deploy"),
+        "cwd": str(work),
+        "backup": {
+            "cmd": [sys.executable, "-c", "import sys; print('dump failed'); sys.exit(3)"],
+            "dir": str(tmp_path / "backups"),
+        },
+        "rollback": {"cmd": _append_cmd(marker, "rollback")},
+    }
+    st, log = _run_with_entry(tmp_path, entry)
+    assert st["status"] == "failed"
+    assert st["reason"] == "backup-failed"
+    assert st["exit_code"] == 3
+    assert not marker.exists()
+    assert b"deployer: step backup" in log and b"dump failed" in log
+
+
+def test_rollback_failure_blocks_deploy(tmp_path):
+    work = _init_work(tmp_path)
+    marker = tmp_path / "order.txt"
+    entry = {
+        "cmd": _append_cmd(marker, "deploy"),
+        "cwd": str(work),
+        "backup": {"cmd": _append_cmd(marker, "backup"), "dir": str(tmp_path / "backups")},
+        "rollback": {"cmd": [sys.executable, "-c", "import sys; print('no img'); sys.exit(2)"]},
+    }
+    st, log = _run_with_entry(tmp_path, entry)
+    assert st["status"] == "failed"
+    assert st["reason"] == "rollback-tag-failed"
+    assert st["exit_code"] == 2
+    assert marker.read_text().splitlines() == ["backup"]
+    assert b"deployer: step rollback" in log and b"no img" in log
+
+
+def test_no_backup_config_unchanged(tmp_path):
+    work = _init_work(tmp_path)
+    marker = tmp_path / "order.txt"
+    entry = {"cmd": _append_cmd(marker, "deploy"), "cwd": str(work)}
+    st, _ = _run_with_entry(tmp_path, entry)
+    assert st["status"] == "succeeded" and st["exit_code"] == 0 and st["reason"] is None
+    assert marker.read_text().splitlines() == ["deploy"]
+
+
+def test_prestep_oserror_and_shared_timeout(tmp_path):
+    work = _init_work(tmp_path)
+    marker = tmp_path / "order.txt"
+    entry_missing = {
+        "cmd": _append_cmd(marker, "deploy"),
+        "cwd": str(work),
+        "backup": {"cmd": ["/nonexistent-bin-xyz"], "dir": str(tmp_path / "backups")},
+    }
+    st, log = _run_with_entry(tmp_path, entry_missing)
+    assert st["status"] == "failed" and st["reason"] == "backup-failed" and st["exit_code"] != 0
+    assert not marker.exists() and b"failed to start" in log
+
+    entry_timeout = {
+        "cmd": _append_cmd(marker, "deploy"),
+        "cwd": str(work),
+        "backup": {"cmd": [sys.executable, "-c", "import time; time.sleep(0.3)"],
+                   "dir": str(tmp_path / "backups")},
+        "rollback": {"cmd": [sys.executable, "-c", "import time; time.sleep(5)"]},
+    }
+    st2, log2 = _run_with_entry(tmp_path, entry_timeout, timeout_s=2)
+    assert st2["status"] == "failed" and st2["reason"] == "rollback-tag-failed"
+    assert st2["exit_code"] == 124
+    assert not marker.exists() and b"timed out" in log2
+
+
+def test_load_allowlist_rejects_bad_backup(tmp_path):
+    root = tmp_path / "src"
+    root.mkdir()
+    cwd = str(root / "app")
+    bdir = str(root / "backups")
+
+    def write_cfg(extra):
+        f = tmp_path / "allow.json"
+        f.write_text(json.dumps({"app": {"cmd": ["true"], "cwd": cwd, **extra}}))
+        return str(f)
+
+    parsed = srv.load_allowlist(
+        write_cfg({"backup": {"cmd": ["pg_dump"], "dir": bdir},
+                   "rollback": {"cmd": ["docker", "tag", "a:latest", "a:rollback"]}}),
+        str(root),
+    )
+    assert parsed["app"]["backup"] == {"cmd": ["pg_dump"], "dir": bdir}
+    assert parsed["app"]["rollback"] == {"cmd": ["docker", "tag", "a:latest", "a:rollback"]}
+
+    bad_configs = [
+        {"backup": "not-an-object"},
+        {"backup": {"cmd": "pg_dump", "dir": bdir}},
+        {"backup": {"cmd": [], "dir": bdir}},
+        {"backup": {"cmd": [123], "dir": bdir}},
+        {"backup": {"cmd": ["pg_dump"], "dir": "relative/dir"}},
+        {"backup": {"cmd": ["pg_dump"], "dir": str(tmp_path / "outside")}},
+        {"backup": {"cmd": ["pg_dump"]}},
+        {"rollback": "not-an-object"},
+        {"rollback": {"cmd": "docker tag a b"}},
+        {"rollback": {"cmd": []}},
+    ]
+    for bad in bad_configs:
+        with pytest.raises(ValueError):
+            srv.load_allowlist(write_cfg(bad), str(root))
+
+    broot = tmp_path / "alt-backups"
+    broot.mkdir()
+    ok = srv.load_allowlist(
+        write_cfg({"backup": {"cmd": ["pg_dump"], "dir": str(broot / "app")}}),
+        str(root),
+        backup_root=str(broot),
+    )
+    assert ok["app"]["backup"]["dir"] == str(broot / "app")
