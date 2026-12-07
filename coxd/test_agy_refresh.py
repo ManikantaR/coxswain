@@ -10,6 +10,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -19,6 +20,8 @@ os.environ.pop("COXD_WORKER_USER", None)  # sandbox.wrap is a no-op off the NAS
 tempfile.tempdir = tempfile.mkdtemp(prefix="coxd-refresh-tmp-")
 
 import agy_handoff  # noqa: E402
+import ci_triage  # noqa: E402
+import gate  # noqa: E402
 import lane  # noqa: E402
 import loop  # noqa: E402
 import notify  # noqa: E402
@@ -213,6 +216,168 @@ store.create_task("ready-1", "widgets", "b", "/wt", repo_path=str(repo))
 store.set_state("ready-1", "waiting_agy")
 store.set_plan("ready-1", "p", "0" * 40)
 check("non-agy lane skipped", agy_handoff.refresh_unblocked(store.get_task("ready-1")) == "skipped")
+
+# ---- agy_active helper checks ----------------------------------------------------------
+check("agy_active true within window",
+      agy_handoff.agy_active([{"kind": "plan", "ts": 100.0},
+                              {"kind": "agy-status", "ts": 500.0}], now=1000.0))
+check("agy_active false outside window",
+      not agy_handoff.agy_active([{"kind": "plan", "ts": 100.0},
+                                  {"kind": "agy-status", "ts": 500.0}],
+                                 now=500.0 + agy_handoff.AGY_ACTIVE_WINDOW_S))
+check("agy_active ignores prior round status",
+      not agy_handoff.agy_active([{"kind": "agy-status", "ts": 90.0},
+                                  {"kind": "plan", "ts": 100.0}], now=120.0))
+
+# ---- postponed replan while agy is active ----------------------------------------------
+t7 = new_task()
+store.append_event(t7, "agy-status", {"step": 1, "action": "editing a.py"})
+main_7 = main_commit("a.py", "x = 20\n")
+check("postponed while agy active",
+      agy_handoff.refresh_unblocked(store.get_task(t7)) == "skipped")
+tk7 = store.get_task(t7)
+check("stays waiting_agy", tk7["state"] == "waiting_agy")
+check("no agy-replan while active", "agy-replan" not in kinds(t7))
+skipped_7 = [e for e in store.events(t7) if e["kind"] == "agy-replan-skipped"]
+check("one agy-replan-skipped with reason agy-active",
+      len(skipped_7) == 1
+      and skipped_7[0]["data"].get("reason") == "agy-active"
+      and skipped_7[0]["data"].get("to") == main_7)
+check("repeat call while active stays skipped",
+      agy_handoff.refresh_unblocked(store.get_task(t7)) == "skipped")
+check("agy-replan-skipped deduped", kinds(t7).count("agy-replan-skipped") == 1)
+
+# Backdate plan + agy-status so status stays in round but is older than AGY_ACTIVE_WINDOW_S.
+stale_ts = time.time() - agy_handoff.AGY_ACTIVE_WINDOW_S - 60.0
+with store._conn() as conn:
+    conn.execute("UPDATE events SET ts=? WHERE task_id=? AND kind='plan'", (stale_ts - 10.0, t7))
+    conn.execute("UPDATE events SET ts=? WHERE task_id=? AND kind='agy-status'", (stale_ts, t7))
+check("stale status resumes replan",
+      agy_handoff.refresh_unblocked(store.get_task(t7)) == "replan")
+tk7_after = store.get_task(t7)
+check("queued with agy-replan after stale",
+      tk7_after["state"] == "queued" and tk7_after["reason"] == "agy-replan")
+
+# ---- salvage: agy pushed after replan was queued (no clobber, no planner spend) --------
+ci_triage.repo_slug = lambda p: None
+registry.get_or_scout = lambda r, w: {}
+gate.run_gate = lambda wt, entry, path="full": {"passed": True, "steps": {"test": "ok"}}
+
+
+async def fake_review(diff, model, emit, effort="medium", *, worktree):
+    return lane.ReviewOutcome("reviewed", "approve", [], 0.02)
+
+
+lane.review = fake_review
+
+t8 = new_task()
+main_8 = main_commit("a.py", "x = 30\n")
+check("salvage task queued for replan",
+      agy_handoff.refresh_unblocked(store.get_task(t8)) == "replan")
+git(human, "fetch", "-q", "origin")
+git(human, "checkout", "-q", "-B", "w", f"origin/coxd-agy/{t8}")
+(human / "c.py").write_text("z = 2\n")
+git(human, "add", ".")
+git(human, "commit", "-q", "-m", "human work before replan")
+git(human, "push", "-q", "origin", f"w:refs/heads/coxd-agy/{t8}")
+agy_sha8 = git(human, "rev-parse", "HEAD")
+
+salvage_plan_calls: list = []
+
+
+async def fake_plan_no_push(brief, model, emit, effort="medium", *, worktree):
+    salvage_plan_calls.append(Path(worktree))
+    return lane.PlanOutcome("planned", "## Files\n- a.py\n", 0.01, files=["a.py"])
+
+
+lane.plan = fake_plan_no_push
+store.set_state(t8, "working")
+res8 = asyncio.run(loop.run_task(t8))
+tk8 = store.get_task(t8)
+git(repo, "fetch", "-q", "origin")
+remote_8 = remote_branch(t8)
+check("salvage reaches pr_ready", res8 == "pr_ready" and tk8["state"] == "pr_ready")
+check("not needs_human agy-push-error",
+      not (tk8["state"] == "needs_human" and tk8.get("reason") == "agy-push-error"))
+check("no agy-push-error event",
+      not any(e["kind"] == "agy-error" and (e.get("data") or {}).get("stage") == "push"
+              for e in store.events(t8)))
+salv_8 = [e for e in store.events(t8) if e["kind"] == "agy-salvaged"]
+check("agy-salvaged event recorded",
+      len(salv_8) == 1
+      and salv_8[0]["data"].get("remote") == agy_sha8
+      and salv_8[0]["data"].get("main") == main_8
+      and salv_8[0]["data"].get("branch") == f"coxd-agy/{t8}")
+check("remote contains agy commit (fast-forward)",
+      subprocess.run(["git", "merge-base", "--is-ancestor", agy_sha8, remote_8],
+                     cwd=repo).returncode == 0)
+check("remote contains main commit",
+      subprocess.run(["git", "merge-base", "--is-ancestor", main_8, remote_8],
+                     cwd=repo).returncode == 0)
+check("remote not reset to main", remote_8 != main_8)
+check("planner skipped before reset (zero planner spend)", salvage_plan_calls == [])
+check("replan_pending cleared by agy-salvaged", not agy_handoff.replan_pending(t8))
+
+# ---- salvage mid-plan race: agy pushes while planner is running ------------------------
+t9 = new_task()
+main_9 = main_commit("a.py", "x = 40\n")
+check("race task queued for replan",
+      agy_handoff.refresh_unblocked(store.get_task(t9)) == "replan")
+race_agy_sha: list[str] = []
+
+
+async def fake_plan_race(brief, model, emit, effort="medium", *, worktree):
+    git(human, "fetch", "-q", "origin")
+    git(human, "checkout", "-q", "-B", "w", f"origin/coxd-agy/{t9}")
+    (human / "c.py").write_text("z = 3\n")
+    git(human, "add", ".")
+    git(human, "commit", "-q", "-m", "human pushed during plan")
+    git(human, "push", "-q", "origin", f"w:refs/heads/coxd-agy/{t9}")
+    race_agy_sha.append(git(human, "rev-parse", "HEAD"))
+    return lane.PlanOutcome("planned", "## Files\n- a.py\n", 0.01, files=["a.py"])
+
+
+lane.plan = fake_plan_race
+store.set_state(t9, "working")
+res9 = asyncio.run(loop.run_task(t9))
+tk9 = store.get_task(t9)
+git(repo, "fetch", "-q", "origin")
+remote_9 = remote_branch(t9)
+check("mid-plan race salvaged to pr_ready", res9 == "pr_ready" and tk9["state"] == "pr_ready")
+check("mid-plan race emitted agy-salvaged", "agy-salvaged" in kinds(t9))
+check("mid-plan race fast-forwarded agy commit",
+      len(race_agy_sha) == 1
+      and subprocess.run(["git", "merge-base", "--is-ancestor", race_agy_sha[0], remote_9],
+                         cwd=repo).returncode == 0)
+check("mid-plan race contains main commit",
+      subprocess.run(["git", "merge-base", "--is-ancestor", main_9, remote_9],
+                         cwd=repo).returncode == 0)
+
+# ---- salvage conflict: agy and main edit the same line ---------------------------------
+t10 = new_task()
+main_commit("a.py", "x = 99\n")
+check("conflict task queued for replan",
+      agy_handoff.refresh_unblocked(store.get_task(t10)) == "replan")
+git(human, "fetch", "-q", "origin")
+git(human, "checkout", "-q", "-B", "w", f"origin/coxd-agy/{t10}")
+(human / "a.py").write_text("x = 42\n")
+git(human, "add", ".")
+git(human, "commit", "-q", "-m", "human conflicting edit")
+git(human, "push", "-q", "origin", f"w:refs/heads/coxd-agy/{t10}")
+agy_sha10 = git(human, "rev-parse", "HEAD")
+
+lane.plan = fake_plan_no_push
+store.set_state(t10, "working")
+res10 = asyncio.run(loop.run_task(t10))
+tk10 = store.get_task(t10)
+check("conflict -> needs_human agy-salvage-conflict",
+      res10 == "needs_human"
+      and tk10["state"] == "needs_human"
+      and tk10["reason"] == "agy-salvage-conflict")
+check("remote branch unchanged on conflict", remote_branch(t10) == agy_sha10)
+check("merge aborted cleanly on conflict",
+      subprocess.run(["git", "rev-parse", "-q", "--verify", "MERGE_HEAD"],
+                     cwd=tk10["worktree"], capture_output=True).returncode != 0)
 
 check("agy never invoked", agy_calls == [])
 print("FAILED" if fails else "all passed")

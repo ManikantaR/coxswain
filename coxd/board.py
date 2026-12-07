@@ -390,6 +390,10 @@ def status_line(kind, data, state=None, *, fix_round: int | None = None) -> str:
         if isinstance(action, str) and action.strip() and "{" not in action:
             return f"agy: {action.strip()}"
         return "Running agy"
+    if kind == "agy-replan-skipped":
+        return "Skipped re-plan while agy is running"
+    if kind == "agy-salvaged":
+        return "Merged agy work onto latest main"
     if kind == "gate":
         passed = data.get("passed")
         if passed is True:

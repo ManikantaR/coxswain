@@ -14,6 +14,7 @@ import tempfile
 import time
 from pathlib import Path
 
+import gitident
 import notify
 import registry
 import sandbox
@@ -394,7 +395,33 @@ def queue_inputs() -> tuple[
 
 
 DEFAULT_PING_DEBOUNCE_S = 600.0
+AGY_ACTIVE_WINDOW_S = 1200.0
 _PR_URL_NUM_RE = re.compile(r"/pull/(\d+)(?:[/?#]|$)")
+
+
+def _active_window_s() -> float:
+    raw = os.environ.get("COXD_AGY_ACTIVE_WINDOW_S")
+    if raw is None or not raw.strip():
+        return float(AGY_ACTIVE_WINDOW_S)
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return float(AGY_ACTIVE_WINDOW_S)
+
+
+def agy_active(evs: list[dict], now: float | None = None) -> bool:
+    """True when an `agy-status` event in the current round is within `AGY_ACTIVE_WINDOW_S`."""
+    ts_now = time.time() if now is None else float(now)
+    window = _active_window_s()
+    for e in _round_events(evs):
+        if e.get("kind") != "agy-status":
+            continue
+        ts_raw = e.get("ts")
+        if isinstance(ts_raw, bool) or not isinstance(ts_raw, (int, float)):
+            continue
+        if ts_now - float(ts_raw) < window:
+            return True
+    return False
 
 
 def _ping_debounce_s() -> float:
@@ -840,13 +867,13 @@ def remote_head(repo_path: str, task_id: str) -> str | None:
 
 
 def replan_pending(task_id: str) -> bool:
-    """True while an `agy-replan` event is newer than the latest `plan` event. The
-    supervisor clears the queued reason on claim, so run_task reads this marker."""
+    """True while an `agy-replan` event is newer than the latest `plan` or `agy-salvaged`
+    event. The supervisor clears the queued reason on claim, so run_task reads this marker."""
     pending = False
     for e in store.events(task_id):
         if e.get("kind") == AGY_REPLAN:
             pending = True
-        elif e.get("kind") == "plan":
+        elif e.get("kind") in ("plan", "agy-salvaged"):
             pending = False
     return pending
 
@@ -867,13 +894,13 @@ def default_branch_sha(repo_path: str) -> str | None:
     return sha if r.returncode == 0 and _SHA.match(sha) else None
 
 
-def refresh_unblocked(task: dict) -> str:
+def refresh_unblocked(task: dict, now: float | None = None) -> str:
     """A blocked agy task just became ready: bring its branch up to date with main.
 
     Returns "refreshed" (untouched branch re-pointed at main, base_sha updated, plan
     kept), "replan" (a planned file changed on main, so queue a new plan round),
-    "skipped" (nothing to do, or the branch carries human commits), or "error".
-    Plain git only; agy is never run.
+    "skipped" (nothing to do, agy is active, or the branch carries human commits),
+    or "error". Plain git only; agy is never run.
     """
     tid = task.get("id")
     repo_path, base = task.get("repo_path"), task.get("base_sha")
@@ -888,6 +915,17 @@ def refresh_unblocked(task: dict) -> str:
         return "skipped"  # human commits (or the branch is gone): leave it alone
     main_sha = default_branch_sha(repo_path)
     if not main_sha or main_sha == base:
+        return "skipped"
+    if agy_active(evs, now=now):
+        already = any(
+            e.get("kind") == "agy-replan-skipped"
+            and isinstance(e.get("data"), dict)
+            and e["data"].get("to") == main_sha
+            for e in _round_events(evs)
+        )
+        if not already:
+            store.append_event(tid, "agy-replan-skipped",
+                               {"reason": "agy-active", "to": main_sha})
         return "skipped"
     cwd = Path(repo_path)
     try:
@@ -918,6 +956,84 @@ def refresh_unblocked(task: dict) -> str:
     store.set_plan(tid, task.get("plan_md") or "", main_sha)
     store.append_event(tid, "base-refreshed", {"old": base, "new": main_sha, "branch": branch})
     return "refreshed"
+
+
+def salvage_remote_branch(task: dict, main_sha: str) -> str:
+    """Preserve remote `coxd-agy/<id>` commits when agy pushed ahead of `base_sha`.
+
+    Fetches `origin/coxd-agy/<id>` into `repo_path`, checks that the remote head has
+    commits not in the worktree HEAD, resets the worktree to the remote head, merges
+    `main_sha` (`--no-edit`) inside the worktree sandbox, and pushes a plain
+    fast-forward to `origin` from `repo_path` (no force, no lease).
+    Returns "salvaged", "conflict", "error", or "none" (remote not ahead).
+    """
+    tid = task.get("id")
+    repo_path, wt = task.get("repo_path"), task.get("worktree")
+    if not tid or not repo_path or not wt or not main_sha:
+        return "error"
+    remote = remote_head(repo_path, tid)
+    if not remote:
+        return "none"
+    cwd = Path(repo_path)
+    branch = f"{BRANCH_PREFIX}{tid}"
+    remote_ref = f"refs/remotes/origin/{branch}"
+    try:
+        fetch = _git(cwd, "fetch", "origin", f"+refs/heads/{branch}:{remote_ref}")
+    except (OSError, subprocess.SubprocessError):
+        return "error"
+    if fetch.returncode != 0:
+        return "error"
+    try:
+        anc = sandbox.run_in_worktree(
+            ["git", "merge-base", "--is-ancestor", remote, "HEAD"], wt)
+    except (OSError, subprocess.SubprocessError):
+        return "error"
+    if anc.returncode == 0:
+        return "none"
+    if anc.returncode != 1:
+        return "error"
+    try:
+        rs = sandbox.run_in_worktree(["git", "reset", "--hard", remote], wt)
+    except (OSError, subprocess.SubprocessError):
+        return "error"
+    if rs.returncode != 0:
+        return "error"
+    ident = gitident.identity(repo_path) or ("coxd", "coxd@local")
+    try:
+        mg = sandbox.run_in_worktree(
+            ["git", "-c", f"user.name={ident[0]}", "-c", f"user.email={ident[1]}",
+             "merge", "--no-edit", main_sha],
+            wt,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "error"
+    if mg.returncode != 0:
+        try:
+            mh = sandbox.run_in_worktree(
+                ["git", "rev-parse", "-q", "--verify", "MERGE_HEAD"], wt)
+        except (OSError, subprocess.SubprocessError):
+            return "error"
+        if mh.returncode == 0:
+            try:
+                sandbox.run_in_worktree(["git", "merge", "--abort"], wt)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            return "conflict"
+        return "error"
+    try:
+        head = sandbox.run_in_worktree(["git", "rev-parse", "HEAD"], wt)
+    except (OSError, subprocess.SubprocessError):
+        return "error"
+    merged_sha = head.stdout.strip() if head.returncode == 0 else ""
+    if not _SHA.match(merged_sha):
+        return "error"
+    try:
+        push = _git(cwd, "push", "origin", f"{merged_sha}:refs/heads/{branch}")
+    except (OSError, subprocess.SubprocessError):
+        return "error"
+    if push.returncode != 0:
+        return "error"
+    return "salvaged"
 
 
 def last_seen(task: dict) -> str | None:
