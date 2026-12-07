@@ -21,7 +21,7 @@ mi="${SMOKE_MOUNTINFO:-/proc/self/mountinfo}"
 if [ -r "$mi" ]; then
   mounts=$(awk '{t=""; for(i=1;i<=NF;i++) if($i=="-"){t=$(i+1); break} print $5, t, $4}' "$mi")
   badmp=$(echo "$mounts" | awk -v home="${COXD_HOME:-/data/coxswain}" -v u="$u" '
-    $1=="/" || $1==home || $1=="/repo" || $1=="/work" || $1=="/home/" u "/.claude" { next }
+    $1=="/" || $1==home || $1=="/repo" || $1=="/work" || $1=="/tmp/coxd" || $1=="/home/" u "/.claude" { next }
     $1=="/etc/hosts" || $1=="/etc/hostname" || $1=="/etc/resolv.conf" { next }
     $1 ~ /^\/(proc|sys|dev)(\/|$)/ { next }
     { print $1 }')
@@ -48,6 +48,18 @@ denied ls /root
 [ -d /volume1/docker ] && bad "/volume1/docker is mounted" || ok "no /volume1/docker"
 allowed sh -c 'touch /work/.probe && rm /work/.probe'
 allowed test -r "/home/$u/.claude"
+# Disk-write cut (#206): shared caches must be writable by the worker and on the same
+# filesystem as /work (hard-links), and the worker TMPDIR must be a tmpfs (no disk fsyncs).
+cache="${COXD_CACHE_DIR:-/work/.cache}"
+tmp="${COXD_WORKER_TMPDIR:-/tmp/coxd}"
+allowed sh -c "touch $cache/pnpm-store/.probe && rm $cache/pnpm-store/.probe"
+allowed sh -c "touch $cache/pip/.probe && rm $cache/pip/.probe"
+allowed sh -c "touch $cache/uv/.probe && rm $cache/uv/.probe"
+allowed sh -c "touch $tmp/.probe && rm $tmp/.probe"
+# Tests write and run stub scripts in TMPDIR; a noexec tmpfs turns every gate red.
+allowed sh -c "printf '#!/bin/sh\\nexit 0\\n' > $tmp/.probe.sh && chmod +x $tmp/.probe.sh && $tmp/.probe.sh; rc=\$?; rm -f $tmp/.probe.sh; exit \$rc"
+[ "$(stat -c %d "$cache")" = "$(stat -c %d /work)" ] && ok "cache dir on the same device as /work" || bad "cache dir is NOT on the /work device (hard-links would copy)"
+[ "$(stat -f -c %T "$tmp")" = "tmpfs" ] && ok "worker TMPDIR is tmpfs" || bad "worker TMPDIR $tmp is not tmpfs"
 [ "$(as id -u)" = "$(id -u "$u")" ] && ok "worker uid is $(id -u "$u")" || bad "uid switch failed"
 # Git boundary on the first target repo: the .git root is root:worker 3775, so the worker
 # can fetch/worktree/commit with no manual chmod, but cannot touch config or hooks.
