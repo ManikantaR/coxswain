@@ -105,3 +105,11 @@ def remove(repo_path: Path, wt: Path, branch: str) -> None:
     # Best-effort, like before.
     sandbox.run_in_worktree(["git", "worktree", "remove", "--force", str(wt)], repo_path)
     subprocess.run(["git", "branch", "-D", branch], cwd=repo_path, capture_output=True)
+
+
+def prune(repo_path: Path) -> None:
+    """Prune stale worktree admin entries in `repo_path` (best-effort)."""
+    try:
+        sandbox.run_in_worktree(["git", "worktree", "prune"], repo_path)
+    except OSError:
+        pass

@@ -48,6 +48,9 @@ denied ls /root
 [ -d /volume1/docker ] && bad "/volume1/docker is mounted" || ok "no /volume1/docker"
 allowed sh -c 'touch /work/.probe && rm /work/.probe'
 allowed test -r "/home/$u/.claude"
+[ "$(stat -c '%U:%G' /work)" = "$u:$u" ] && ok "/work owned by $u:$u" || bad "/work not owned by $u:$u"
+badwork=$(find /work -maxdepth 2 \( ! -user "$u" -o ! -group "$u" \) 2>/dev/null | head -n 1)
+[ -z "$badwork" ] && ok "/work entries owned by $u:$u" || bad "/work entry wrong owner: $badwork"
 [ "$(as id -u)" = "$(id -u "$u")" ] && ok "worker uid is $(id -u "$u")" || bad "uid switch failed"
 # Git boundary on the first target repo: the .git root is root:worker 3775, so the worker
 # can fetch/worktree/commit with no manual chmod, but cannot touch config or hooks.

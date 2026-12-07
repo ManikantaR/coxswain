@@ -43,6 +43,8 @@ ssh nas 'docker exec coxd python /app/coxd/cli.py list'   # empty list = healthy
 - Dispatch/status/tail from any lead session over the CLI (`docker exec coxd python /app/coxd/cli.py …`)
   or the board API on `:8791`. The `/coxd` skill knows the flow.
 - Update coxd: re-run `./deploy/deploy-coxd.sh` (rebuilds; the volumes persist store + creds + repos).
+  Startup skips already-owned files in `/work` and runs worktree pruning in the background, so the
+  board API (`/api/tasks`) should answer within ~30 s of the container starting.
 - Per-repo config (deploy command, sacred_globs) lives in the `coxd-data` volume at
   `/data/coxswain/repos/<name>.json` — edit with `docker exec`.
 

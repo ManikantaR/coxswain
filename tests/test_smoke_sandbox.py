@@ -39,3 +39,9 @@ def test_share_bound_onto_repo_fails(tmp_path):
     r = run(tmp_path, GOOD + "11 1 0:5 /documents /repo rw - btrfs /dev/y rw\n")
     assert r.returncode == 1
     assert "FAIL mount not backed by a docker volume: /repo" in r.stdout
+
+
+def test_smoke_script_checks_work_ownership():
+    text = SCRIPT.read_text()
+    assert "/work owned by" in text
+    assert "/work entries owned by" in text
