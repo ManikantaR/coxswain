@@ -7,21 +7,26 @@ umask 007   # files coxd creates are never world-readable
 u="${COXD_WORKER_USER:-}"
 if [ -n "$u" ]; then
     # Worker-owned: task worktrees, its claude login (it must read its own token).
-    mkdir -p /work "/home/$u/.claude"
-    # Only touch what is wrong: a blanket `chown -R` rewrites every inode of a 12 GB tree
-    # (incl. the shared package caches) on each restart. Missing -xdev is fine: no nested mounts.
-    chown "$u:$u" /work
-    find /work -xdev \( ! -user "$u" -o ! -group "$u" \) -exec chown -h "$u:$u" {} +
-    chown -R "$u:$u" "/home/$u/.claude"
+    # Only chown entries whose owner or group differs (-h avoids following worker symlinks;
+    # no -L, and -xdev stays on each mount). Skipping already-owned worktrees/node_modules
+    # keeps container restarts fast instead of walking every file on every boot.
+    work_dir="${COXD_WORK_DIR:-/work}"
+    claude_dir="${COXD_CLAUDE_DIR:-/home/$u/.claude}"
+    wg="${COXD_WORKER_GROUP:-$u}"
+    mkdir -p "$work_dir" "$claude_dir"
+    for d in "$work_dir" "$claude_dir"; do
+        find "$d" -xdev \( ! -user "$u" -o ! -group "$wg" \) -exec chown -h "$u:$wg" {} +
+    done
     # Shared pnpm store / pip / uv caches + base venvs (same fs as worktrees → hard-links).
-    cache="${COXD_CACHE_DIR:-/work/.cache}"
+    cache="${COXD_CACHE_DIR:-$work_dir/.cache}"
     mkdir -p "$cache/pnpm-store" "$cache/pip" "$cache/uv" "$cache/venvs"
-    chown "$u:$u" "$cache" "$cache/pnpm-store" "$cache/pip" "$cache/uv" "$cache/venvs"
+    find "$cache" "$cache/pnpm-store" "$cache/pip" "$cache/uv" "$cache/venvs" -maxdepth 0 \
+        \( ! -user "$u" -o ! -group "$wg" \) -exec chown -h "$u:$wg" {} +
     # Worker TMPDIR is a tmpfs (compose); keep it world-writable+sticky.
     t="${COXD_WORKER_TMPDIR:-/tmp/coxd}"
     mkdir -p "$t" && chmod 1777 "$t"
-    chmod 2770 /work
-    chmod 700 "/home/$u/.claude"
+    chmod 2770 "$work_dir"
+    chmod 700 "$claude_dir"
     # Target repos: the worker commits in its worktree, so the shared git object store
     # and refs are group-writable (core.sharedRepository=group is set system-wide).
     # harden_git_dir (git-perms.sh) makes the .git root root:$u 3775 and pins root-owned
@@ -38,7 +43,9 @@ if [ -n "$u" ]; then
     chmod 711 "$h"
     for f in "$h"/coxd.sqlite*; do [ -e "$f" ] && chmod 600 "$f"; done
     [ -d "$h/repos" ] && chmod -R go-rwx "$h/repos"
-    [ -d "$h/worktrees" ] && chown -R "$u:$u" "$h/worktrees"
+    if [ -d "$h/worktrees" ]; then
+        find "$h/worktrees" -xdev \( ! -user "$u" -o ! -group "$wg" \) -exec chown -h "$u:$wg" {} +
+    fi
 fi
 # Root's own git (fetch, push, rebase in coxd/) runs in repos the worker can write to.
 # Command-line-scope config beats anything in a repo's config files, so pin the settings

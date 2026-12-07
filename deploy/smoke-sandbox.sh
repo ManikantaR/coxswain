@@ -48,6 +48,9 @@ denied ls /root
 [ -d /volume1/docker ] && bad "/volume1/docker is mounted" || ok "no /volume1/docker"
 allowed sh -c 'touch /work/.probe && rm /work/.probe'
 allowed test -r "/home/$u/.claude"
+[ "$(stat -c '%U:%G' /work)" = "$u:$u" ] && ok "/work owned by $u:$u" || bad "/work not owned by $u:$u"
+badwork=$(find /work -maxdepth 2 \( ! -user "$u" -o ! -group "$u" \) 2>/dev/null | head -n 1)
+[ -z "$badwork" ] && ok "/work entries owned by $u:$u" || bad "/work entry wrong owner: $badwork"
 # Disk-write cut (#206): shared caches must be writable by the worker and on the same
 # filesystem as /work (hard-links), and the worker TMPDIR must be a tmpfs (no disk fsyncs).
 cache="${COXD_CACHE_DIR:-/work/.cache}"
