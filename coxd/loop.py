@@ -453,6 +453,8 @@ async def _ship_tail(task_id: str, wt: Path, emit) -> str:
                 rb_outcome = await asyncio.to_thread(rebase.rebase_ci_watching, task_id)
                 emit("ci-rebase", {"outcome": rb_outcome})
                 if rb_outcome == "rebased":
+                    # Post-rebase triage must not re-enter the rebase (one attempt only);
+                    # a second "conflict" falls through to needs_human below.
                     ci_outcome, detail = await asyncio.to_thread(
                         ci_triage.watch_and_triage, url, slug, wt, False)
                     emit("ci-triage", {"outcome": ci_outcome, "detail": detail})

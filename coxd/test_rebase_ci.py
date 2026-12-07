@@ -6,6 +6,7 @@ Standalone (temp local repos + a local bare "remote", no network, invented data)
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import os
 import subprocess
@@ -147,7 +148,11 @@ real_max_wait = ci_triage._MAX_WAIT_S
 real_poll_interval = ci_triage._POLL_INTERVAL_S
 
 
-def run_watch_case(pr_view_result: subprocess.CompletedProcess, checks_stdout: str = "[]"):
+def run_watch_case(
+    pr_view_result: subprocess.CompletedProcess,
+    checks_stdout: str = "[]",
+    detect_conflict: bool = True,
+):
     sleeps: list[float] = []
     gh_calls: list[list[str]] = []
 
@@ -164,7 +169,12 @@ def run_watch_case(pr_view_result: subprocess.CompletedProcess, checks_stdout: s
     ci_triage._MAX_WAIT_S = 0.05
     ci_triage._POLL_INTERVAL_S = 0.01
     try:
-        out = ci_triage.watch_and_triage("https://github.com/o/r/pull/101", "o/r", Path("."))
+        out = ci_triage.watch_and_triage(
+            "https://github.com/o/r/pull/101",
+            "o/r",
+            Path("."),
+            detect_conflict=detect_conflict,
+        )
     finally:
         ci_triage._run = real_ci_run
         ci_triage.time.sleep = real_sleep
@@ -226,6 +236,37 @@ finally:
 check("watch_and_triage: late conflict exits on second poll (1 sleep)",
       out_late == ("conflict", "pr-conflicting") and len(late_sleeps) == 1)
 
+# detect_conflict=False skips pr_conflicting during polling and checks once after the loop.
+out_post_c, sleeps_post_c, calls_post_c = run_watch_case(
+    cp(0, json.dumps({"mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY"})),
+    detect_conflict=False,
+)
+view_calls_post_c = [c for c in calls_post_c if c[:3] == ["gh", "pr", "view"]]
+check("watch_and_triage (detect_conflict=False): CONFLICTING -> pr-conflicting-after-rebase",
+      out_post_c == ("conflict", "pr-conflicting-after-rebase")
+      and len(sleeps_post_c) >= 1
+      and len(view_calls_post_c) == 1)
+
+out_post_m, sleeps_post_m, calls_post_m = run_watch_case(
+    cp(0, json.dumps({"mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN"})),
+    detect_conflict=False,
+)
+view_calls_post_m = [c for c in calls_post_m if c[:3] == ["gh", "pr", "view"]]
+check("watch_and_triage (detect_conflict=False): MERGEABLE -> ci-checks-unavailable",
+      out_post_m == ("needs_human", "ci-checks-unavailable")
+      and len(sleeps_post_m) >= 1
+      and len(view_calls_post_m) == 1)
+
+out_post_e, sleeps_post_e, calls_post_e = run_watch_case(
+    cp(1, "", "gh failed"),
+    detect_conflict=False,
+)
+view_calls_post_e = [c for c in calls_post_e if c[:3] == ["gh", "pr", "view"]]
+check("watch_and_triage (detect_conflict=False): gh error -> ci-checks-unavailable",
+      out_post_e == ("needs_human", "ci-checks-unavailable")
+      and len(sleeps_post_e) >= 1
+      and len(view_calls_post_e) == 1)
+
 # ---------------------------------------------------------------------------
 # 3. Local git repo + bare remote fixtures for rebase_ci_watching & _ship_tail
 # ---------------------------------------------------------------------------
@@ -267,6 +308,7 @@ wt_cas = make_task("task-ci-10", "feat10.txt", "cas check\n", 210)
 wt_mid_cas = make_task("task-ci-11", "feat11.txt", "mid cas check\n", 211)
 wt_pii = make_task("task-ci-12", "feat12.txt", "pii check\n", 212)
 wt_noid = make_task("task-ci-13", "feat13.txt", "no id check\n", 213)
+wt_post_rb_conf = make_task("task-ci-14", "feat14.txt", "post rebase conflict\n", 214)
 
 # Advance origin/main so every branch above is behind (and shared.txt conflicts).
 commit(repo, "shared.txt", "upstream change\n")
@@ -425,6 +467,8 @@ real_ship = ship.ship
 
 
 def run_ship_tail(tid: str, wt: Path, pr_num: int):
+    # Collect unclosed sqlite3.Connection refcycles from prior store calls (Python 3.14).
+    gc.collect()
     url = f"https://github.com/o/r/pull/{pr_num}"
 
     def fake_ship(task_id: str):
@@ -577,6 +621,48 @@ t9 = store.get_task("task-ci-9")
 check("_ship_tail caps rebase loop to one attempt",
       st_9 == "needs_human" and t9["state"] == "needs_human"
       and rb_cap_n["c"] == 1 and watch_cap_n["c"] == 2)
+
+# 8g. Post-rebase PR still conflicting with no checks -> needs_human/pr-conflicting-after-rebase
+pushes.clear()
+rb_after_n = {"c": 0}
+watch_after_args: list[bool] = []
+
+
+def spy_rebase_after(tid: str):
+    rb_after_n["c"] += 1
+    return real_rebase_ci(tid)
+
+
+def spy_watch_after(pr_url, slug, wt, detect_conflict=True):
+    watch_after_args.append(detect_conflict)
+    return real_watch(pr_url, slug, wt, detect_conflict)
+
+
+rebase.rebase_ci_watching = spy_rebase_after
+ci_triage.watch_and_triage = spy_watch_after
+ci_triage._run = lambda args, cwd=None: (
+    cp(0, "[]") if args[:3] == ["gh", "pr", "checks"]
+    else cp(0, json.dumps({"mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY"}))
+)
+ci_triage.time.sleep = lambda s: None
+ci_triage._MAX_WAIT_S = 0.02
+ci_triage._POLL_INTERVAL_S = 0.01
+try:
+    st_14 = run_ship_tail("task-ci-14", wt_post_rb_conf, 214)
+finally:
+    rebase.rebase_ci_watching = real_rebase_ci
+    ci_triage.watch_and_triage = real_watch
+    ci_triage._run = real_ci_run
+    ci_triage.time.sleep = real_sleep
+    ci_triage._MAX_WAIT_S = real_max_wait
+    ci_triage._POLL_INTERVAL_S = real_poll_interval
+t14 = store.get_task("task-ci-14")
+check("_ship_tail post-rebase conflict: needs_human/pr-conflicting-after-rebase, 1 rebase",
+      st_14 == "needs_human" and t14["state"] == "needs_human"
+      and t14["reason"] == "ci-red: pr-conflicting-after-rebase"
+      and rb_after_n["c"] == 1
+      and watch_after_args == [True, False]
+      and len(pushes) == 1)
 
 print("OK" if not fails else f"{fails} FAILED")
 raise SystemExit(1 if fails else 0)
