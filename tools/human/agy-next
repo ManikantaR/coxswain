@@ -657,7 +657,7 @@ filter() { python3 -u -c '
 import json, os, subprocess, sys, threading, time
 raw = open(sys.argv[1], "w")
 url = os.environ.get("AGY_STATUS_URL", "")
-steps, last_post, posts = [0], [0.0], []
+steps, last_post, posters = [0], [0.0], []
 def tokens():
     return int(usage.get("total_tokens") or (usage.get("input_tokens", 0) + usage.get("output_tokens", 0)))
 def post(action):
@@ -674,9 +674,9 @@ def post(action):
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
         except Exception:
             pass
-    th = threading.Thread(target=go, daemon=True)
-    th.start()
-    posts.append(th)
+    t = threading.Thread(target=go, daemon=True)
+    posters.append(t)
+    t.start()
 cwd = os.getcwd().rstrip("/") + "/"
 usage, t0, last = {}, time.time(), [time.time()]
 def stamp():
@@ -745,8 +745,8 @@ for line in sys.stdin:
         usage = ev["usage"]
     if ev.get("event") in ("result", "done", "finished") or ev.get("type") == "result":
         print("%s agy finished" % stamp(), flush=True)
-for th in posts:  # let in-flight status posts finish (curl -m 2 bounds this)
-    th.join(6)
+for t in posters:  # let in-flight status posts finish (curl is capped at 2s)
+    t.join(5)
 open(sys.argv[2], "w").write(json.dumps(usage))
 open(sys.argv[3], "w").write(str(steps[0]))
 ' "$@"; }

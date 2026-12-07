@@ -20,6 +20,7 @@ import factory
 import intake
 import landed
 import loop
+import prune
 import quota
 import rebase
 import registry
@@ -30,6 +31,7 @@ import uvicorn
 import watchdog
 
 _CLEANUP_INTERVAL_S = 60
+_PRUNE_INTERVAL_S = 86400
 
 # Populated by `_runner`, read by `cancel()` — lets the board stop an in-flight
 # task (kill its asyncio.Task, which propagates a CancelledError into whatever
@@ -289,6 +291,17 @@ async def _cleanup_loop(concurrency: int = 2) -> None:
         await asyncio.sleep(_CLEANUP_INTERVAL_S)
 
 
+async def _prune_loop() -> None:
+    """Prune worktrees of old terminal tasks on startup (non-blocking) and daily.
+    First iteration runs immediately in the gather so the board API stays fast."""
+    while True:
+        try:
+            await asyncio.to_thread(prune.sweep)
+        except Exception as e:  # noqa: BLE001 - log and keep polling, never die
+            print(f"worktree prune pass failed: {e}")
+        await asyncio.sleep(_PRUNE_INTERVAL_S)
+
+
 async def serve(host: str | None = None, port: int = 8791, concurrency: int = 2,
                 worker_model: str | None = None,
                 review_model: str | None = None,
@@ -320,5 +333,6 @@ async def serve(host: str | None = None, port: int = 8791, concurrency: int = 2,
     await asyncio.gather(server.serve(),
                          _runner(concurrency, worker_model, review_model, effort),
                          _cleanup_loop(concurrency),
+                         _prune_loop(),
                          watchdog.run(),
                          intake.run())

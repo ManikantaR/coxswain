@@ -43,6 +43,8 @@ ssh nas 'docker exec coxd python /app/coxd/cli.py list'   # empty list = healthy
 - Dispatch/status/tail from any lead session over the CLI (`docker exec coxd python /app/coxd/cli.py …`)
   or the board API on `:8791`. The `/coxd` skill knows the flow.
 - Update coxd: re-run `./deploy/deploy-coxd.sh` (rebuilds; the volumes persist store + creds + repos).
+  Startup skips already-owned files in `/work` and runs worktree pruning in the background, so the
+  board API (`/api/tasks`) should answer within ~30 s of the container starting.
 - Per-repo config (deploy command, sacred_globs) lives in the `coxd-data` volume at
   `/data/coxswain/repos/<name>.json` — edit with `docker exec`.
 
@@ -193,24 +195,46 @@ internal `deployer-internal` network. It is behind a compose profile, so plain
    ```
    DEPLOYER_TOKEN=<long random string>
    ```
-2. Create `deploy/deployer/allowlist.json` on the NAS (never commit it). Repo name -> argv + cwd.
+2. Create `deploy/deployer/allowlist.json` on the NAS (never commit it). Repo name -> argv + cwd
+   (plus optional `backup` and `rollback` pre-steps).
    `cwd` must be inside `DEPLOYER_SRC_ROOT` (default `/volume1/docker`, mounted at the same path
    inside the container). Invented example:
    ```json
    {
      "example-app": {
        "cmd": ["sh", "-c", "git fetch origin && git checkout --detach \"$EXPECTED_SHA\" && docker compose up -d --build"],
-       "cwd": "/volume1/docker/example-app"
+       "cwd": "/volume1/docker/example-app",
+       "backup": {
+         "cmd": ["sh", "-c", "pg_dump -Fc -f \"$BACKUP_DIR/db.dump\" \"$DATABASE_URL\""],
+         "dir": "/volume1/docker/backups/example-app"
+       },
+       "rollback": {
+         "cmd": ["docker", "tag", "example-app:latest", "example-app:rollback"]
+       }
      }
    }
    ```
+   Optional pre-steps run before `cmd` (sharing the job timeout budget and job log) in order:
+   `backup` → `rollback` → `cmd` (each logged with `deployer: step <name>`):
+   - `backup`: `{"cmd": [argv...], "dir": "/abs/backup/root"}` (for repos with a database).
+     `dir` must be absolute and inside `DEPLOYER_SRC_ROOT` (or `DEPLOYER_BACKUP_ROOT` if set).
+     Before running `backup.cmd` in `cwd`, the deployer creates `<dir>/<YYYY-MM-DD>` and passes
+     it as `BACKUP_DIR` (alongside `EXPECTED_SHA`). If `backup` exits non-zero, times out, or
+     fails to start, the job fails with `reason` `"backup-failed"` and `rollback`/`cmd` never run.
+   - `rollback`: `{"cmd": [argv...]}`. Runs after `backup` and before `cmd` in `cwd` (e.g.
+     tagging the currently running image `:rollback`). If it exits non-zero, times out, or fails
+     to start, the job fails with `reason` `"rollback-tag-failed"` and `cmd` never runs. On a
+     first deploy where no image is running yet, `docker tag` fails; wrap it in
+     `["sh", "-c", "docker tag example-app:latest example-app:rollback || true"]` if you want
+     first deploys to proceed.
    The command must sync to `$EXPECTED_SHA` before building; the deployer only verifies HEAD
    afterwards (a stale tree fails the job). If the checkout is owned by another uid, add
    `-c safe.directory=<cwd>` to the git calls in the command as well.
 3. Start it: `docker compose -f docker-compose.coxd.yml --profile deployer up -d --build deployer`.
 
-If the allowlist is missing, a directory, or has a cwd outside the root, the deployer logs a
-`FATAL config error` line and exits (retried at most 3 times).
+If the allowlist is missing, a directory, or has invalid entries (such as a `cwd` or `backup.dir`
+outside the allowed root), the deployer logs a `FATAL config error` line and exits (retried at
+most 3 times).
 
 API: `POST /deploy/<repo>/<sha>[?timeout_s=N]`, `GET /deploys/<id>/status`, `GET /deploys/<id>/log`, bearer token.
 Only the last 50 deploys are kept (older logs are deleted); history is in memory and is lost on

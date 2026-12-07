@@ -167,8 +167,10 @@ def watch_and_triage(pr_url: str, repo_slug: str, wt,
     """Returns (outcome, detail).
 
     outcome: 'green' | 'flaky-cleared' | 'conflict' | 'needs_human'.
-    detect_conflict=False skips the conflict early-exit (used right after our own
-    rebase push, when GitHub may still report the stale DIRTY mergeability).
+    detect_conflict=False skips the conflict early-exit during polling (used right
+    after our own rebase push, when GitHub may still report stale DIRTY
+    mergeability), then checks pr_conflicting once after the poll loop ends if
+    no checks appeared and returns ('conflict', 'pr-conflicting-after-rebase').
     """
     pr_number = pr_url.rstrip("/").rsplit("/", 1)[-1]
     reruns = 0
@@ -177,6 +179,8 @@ def watch_and_triage(pr_url: str, repo_slug: str, wt,
         if not checks:
             if detect_conflict and pr_conflicting(pr_number, repo_slug):
                 return ("conflict", "pr-conflicting")
+            elif not detect_conflict and pr_conflicting(pr_number, repo_slug):
+                return ("conflict", "pr-conflicting-after-rebase")
             return ("needs_human", "ci-checks-unavailable")
         failing = [c for c in checks if c.get("bucket") == "fail"]
         if not failing:
