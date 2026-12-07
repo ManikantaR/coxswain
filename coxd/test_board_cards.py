@@ -213,6 +213,117 @@ def test_static_html_readable_cards() -> None:
     assert "confirm(" not in stop_js and "alert(" not in stop_js
 
 
+def test_landed_compact_card_and_badge_markers() -> None:
+    html = board._HTML
+    assert "card one" in html
+    assert "✓ Landed" in html
+    assert "PR merged into main" in html
+    badge_line = html.split("const BADGE=")[1].split("\n")[0]
+    assert "✓ merged" not in badge_line
+    assert "data-mode=archive" in html and "gbtn arb" in html
+    ck_line = html.split("function cardKey")[1].split("\n")[0]
+    assert "t.merged_at" in ck_line and "t.deployed_at" in ck_line and "t.pr_url" in ck_line
+    sig_seg = html.split("const k=JSON.stringify")[1].split("\n")[0]
+    assert "t.merged_at" in sig_seg and "t.deployed_at" in sig_seg and "t.pr_url" in sig_seg
+
+
+def test_deployable_and_last_deploy_at_payload() -> None:
+    with tempfile.TemporaryDirectory(prefix="coxd-cards-deploy-") as td:
+        prev = _fresh_home(Path(td))
+        orig_has_deploy = board._repo_has_deploy
+        board._repo_has_deploy = lambda _repo: True
+        try:
+            store.create_task("task-test-1", "demo-repo-test", "Ship feature", "/tmp/wt-1")
+            store.set_state("task-test-1", "landed", "merged")
+            store.create_task("task-test-2", "demo-repo-test", "Earlier task", "/tmp/wt-2")
+            store.set_state("task-test-2", "landed", "merged")
+
+            p0 = board._tasks_payload()
+            r1 = next(r for r in p0["tasks"] if r["id"] == "task-test-1")
+            assert r1["deployable"] is True
+            assert r1["merged_at"] is not None
+            assert r1["deployed_at"] is None
+            assert r1["last_deploy_at"] is None
+
+            merged_ts = float(r1["merged_at"])
+            store.append_event("task-test-2", "deployed", {"command": "./deploy.sh"})
+            with store._conn() as conn:
+                conn.execute(
+                    "UPDATE events SET ts=? WHERE task_id=? AND kind='deployed'",
+                    (merged_ts - 60.0, "task-test-2"),
+                )
+            p1 = board._tasks_payload()
+            r1_before = next(r for r in p1["tasks"] if r["id"] == "task-test-1")
+            assert r1_before["deployable"] is True
+            assert r1_before["last_deploy_at"] == merged_ts - 60.0
+
+            with store._conn() as conn:
+                conn.execute(
+                    "UPDATE events SET ts=? WHERE task_id=? AND kind='deployed'",
+                    (merged_ts + 60.0, "task-test-2"),
+                )
+            p2 = board._tasks_payload()
+            r1_after = next(r for r in p2["tasks"] if r["id"] == "task-test-1")
+            assert r1_after["deployable"] is False
+            assert r1_after["last_deploy_at"] == merged_ts + 60.0
+        finally:
+            board._repo_has_deploy = orig_has_deploy
+            _restore_home(prev)
+
+
+def test_archive_landed_task_endpoint() -> None:
+    with tempfile.TemporaryDirectory(prefix="coxd-cards-arch-") as td:
+        prev = _fresh_home(Path(td))
+        try:
+            store.create_task("task-test-arch", "demo-repo-test", "Landed fix", "/tmp/wt-a")
+            store.set_state("task-test-arch", "landed", "merged")
+            client = TestClient(board.app, base_url="http://localhost:8791")
+            resp = client.post("/api/task/task-test-arch/archive")
+            assert resp.status_code == 200 and resp.json() == {"ok": True}
+            row = store.get_task("task-test-arch")
+            assert row is not None and store.is_archived(row)
+            vis = client.get("/api/tasks").json()["tasks"]
+            assert not any(r["id"] == "task-test-arch" for r in vis)
+            all_rows = client.get("/api/tasks?all=1").json()["tasks"]
+            arch_row = next(r for r in all_rows if r["id"] == "task-test-arch")
+            assert arch_row["archived"] is True
+        finally:
+            _restore_home(prev)
+
+
+def test_recent_limit_and_show_all_markers() -> None:
+    with tempfile.TemporaryDirectory(prefix="coxd-cards-recent-") as td:
+        prev = _fresh_home(Path(td))
+        try:
+            for idx in range(1, 9):
+                tid = f"task-test-r{idx}"
+                store.create_task(tid, "demo-repo-test", f"Task {idx}", f"/tmp/wt-{idx}")
+                store.set_state(tid, "landed", "merged")
+            client = TestClient(board.app, base_url="http://localhost:8791")
+            tasks = client.get("/api/tasks").json()["tasks"]
+            assert len([t for t in tasks if t["state"] == "landed"]) == 8
+            html = board._HTML
+            assert "RECENT_LIMIT=5" in html
+            assert "Show all (" in html
+            assert "Show fewer" in html
+        finally:
+            _restore_home(prev)
+
+
+def test_overflow_menu_and_css_markers() -> None:
+    html = board._HTML
+    assert "aria-haspopup=menu" in html
+    assert "role=menu" in html
+    assert "role=menuitem" in html
+    assert "e.key==='Escape'" in html
+    assert ".crow{display:flex;flex-wrap:wrap" in html
+    assert ".vpipe{display:flex;flex-direction:row" in html
+    assert "@media(max-width:600px)" in html
+    assert ".card.one{" in html
+    assert ".gbtn{" in html
+    assert ".ovf{" in html and ".ovm{" in html
+
+
 if __name__ == "__main__":
     for _name, _fn in sorted(globals().items()):
         if _name.startswith("test_") and callable(_fn):

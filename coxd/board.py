@@ -652,6 +652,7 @@ def _tasks_payload(show_archived: bool = False, *, fetch_queue: bool = True) -> 
     all_evs: list[list[dict]] = []
     all_lanes: list[str] = []
     evs_by_id: dict[str, list[dict]] = {}
+    last_deploy: dict[str, float] = {}  # newest `deployed` event per repo, once per poll
     levels: dict[str, str] = {}  # one registry read per repo per poll
     budgets: dict[str, float] = {}  # one registry read per repo per poll
     parity: dict[str, dict | None] = {}  # gate-vs-CI check, once per repo per poll
@@ -662,6 +663,14 @@ def _tasks_payload(show_archived: bool = False, *, fetch_queue: bool = True) -> 
         all_evs.append(evs)  # month spend + scorecard count every task, archived or not
         all_lanes.append(stepspend.normalize_lane(t.get("lane")))
         evs_by_id[t["id"]] = evs
+        for e in evs:
+            if e.get("kind") == "deployed" and e.get("ts") is not None:
+                ts_val = float(e["ts"])
+                repo_name = t["repo"]
+                if repo_name not in last_deploy or ts_val > last_deploy[repo_name]:
+                    last_deploy[repo_name] = ts_val
+    for t in all_tasks:
+        evs = evs_by_id[t["id"]]
         arch = _is_archived(t)
         if arch:
             archived_count += 1
@@ -691,6 +700,31 @@ def _tasks_payload(show_archived: bool = False, *, fetch_queue: bool = True) -> 
             else:
                 agy_cmd = qrow.get("cmd") or f"agy-next {t['id']}"
         last_status = _last_status(evs, t["state"])
+        timing = timeline.derive(t, evs, now)
+        merged_at = (
+            next(
+                (
+                    float(e["ts"])
+                    for e in reversed(evs)
+                    if e.get("kind") == "state"
+                    and isinstance(e.get("data"), dict)
+                    and e["data"].get("state") == "landed"
+                    and e.get("ts") is not None
+                ),
+                None,
+            )
+            or timing.get("finished_at")
+        ) if t["state"] == "landed" else None
+        deployed_at = max(
+            (float(e["ts"]) for e in evs if e.get("kind") == "deployed" and e.get("ts") is not None),
+            default=None,
+        )
+        repo_last_deploy = last_deploy.get(t["repo"])
+        deployable = bool(
+            t["state"] == "landed"
+            and _repo_has_deploy(t["repo"])
+            and (repo_last_deploy is None or (merged_at is not None and repo_last_deploy < merged_at))
+        )
         rows.append({
             "id": t["id"], "title": task_title(t), "repo": t["repo"],
             "state": t["state"], "reason": t["reason"],
@@ -724,13 +758,15 @@ def _tasks_payload(show_archived: bool = False, *, fetch_queue: bool = True) -> 
             **({"agy_usage": agyusage.latest(evs)} if is_agy else {}),
             "choice": _choice_payload(t, evs) if t["state"] == "needs_choice" else None,
             "quota_wait_at": agy_handoff.quota_wait_at(t) if t.get("lane") == "agy-handoff" else None,
-            # Deploy button shows on a landed task whose repo has a deploy command.
+            # Deploy shows on a landed task with a deploy command not yet deployed after merge.
             "approve_auto": levels.setdefault(
                 t["repo"], registry.merge_level(t["repo"])) == "proposed",
             "automerge_at": automerge.window_deadline(t, evs),
-            "deployable": t["state"] == "landed" and _repo_has_deploy(t["repo"]),
+            "deployable": deployable,
+            **({"merged_at": merged_at, "deployed_at": deployed_at,
+                "last_deploy_at": repo_last_deploy} if t["state"] == "landed" else {}),
             "last": last_status,
-            "timing": timeline.derive(t, evs, now),
+            "timing": timing,
             "models": (info["models"] if is_agy else
                        _plan_claude_models(evs, pinfo["plan_model"]) if pinfo else
                        {str(k): v for k, v in stepspend.stage_models(evs).items()}),
@@ -1346,8 +1382,8 @@ html{overflow-x:hidden}
 header{position:sticky;top:0;z-index:20;height:52px;background:var(--bg);border-bottom:1px solid var(--line);padding:0 12px;display:flex;gap:8px;align-items:center;flex-wrap:nowrap;overflow:hidden}
 header>*{flex:0 0 auto;white-space:nowrap;margin-top:0}header>.spacer{flex:1 1 0;min-width:0}
 h1{font-size:15px;margin:0;min-width:0}.pill{font-size:12px;color:var(--dim);background:var(--panel);border:1px solid var(--line);border-radius:999px;padding:3px 10px}
-.pill b{color:var(--fg)}.spacer{flex:1}#conn{color:var(--dim)}main{padding:16px;max-width:820px;margin:0 auto;display:grid;gap:12px}
-.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px}.card.needs{border-color:#5a4310}
+.pill b{color:var(--fg)}.spacer{flex:1}#conn{color:var(--dim)}main{padding:16px;max-width:820px;margin:0 auto;display:grid;gap:8px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px}.card.needs{border-color:#5a4310}
 .row{display:flex;gap:10px;align-items:center}.badge{font-size:11px;font-weight:600;padding:2px 8px;border-radius:6px;text-transform:uppercase}
 .b-work{background:#10233b;color:#6cb6ff}.b-warn{background:#2a2110;color:var(--warn)}.b-ok{background:#0f2417;color:var(--ok)}.b-bad{background:#2b1213;color:var(--bad)}.b-arch{background:#222;color:#888}.was{font-size:11px;color:var(--dim)}
 .tid{font-weight:600;word-break:break-all}.meta{color:var(--dim);font-size:12px;margin-top:2px}.last{font-size:12.5px;margin-top:6px;color:var(--fg);opacity:.85}
@@ -1355,11 +1391,19 @@ h1{font-size:15px;margin:0;min-width:0}.pill{font-size:12px;color:var(--dim);bac
 .ctitle{display:flex;align-items:flex-start;justify-content:space-between;gap:8px;width:100%;margin:6px 0 0;padding:4px 0;border:0;background:none;color:var(--fg);text-align:left;font-size:15px;font-weight:600;line-height:1.35;white-space:normal;word-break:break-word;overflow-wrap:anywhere}.ctitle:hover{color:#fff}.chev{flex:0 0 auto;color:var(--dim);font-size:13px;padding-top:2px}
 .cprog{display:flex;align-items:center;gap:6px;margin-top:8px;font-size:12px;color:var(--dim);flex-wrap:wrap}.cdots{display:inline-flex;align-items:center;gap:4px}.cdot-s{width:8px;height:8px;border-radius:50%;background:var(--line);display:inline-block}.cdot-s.done{background:var(--ok)}.cdot-s.active{background:var(--acc)}.cdot-s.error{background:var(--bad)}
 .stxt{font-size:13px;line-height:1.45;margin-top:6px;color:var(--fg);opacity:.9;overflow-wrap:anywhere}
-.cact{margin-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}.pbtn{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:44px;padding:8px 14px;border-radius:8px;font-weight:600;font-size:14px;background:var(--acc);border:1px solid var(--acc);color:#fff;text-decoration:none;cursor:pointer;margin-top:0}.pbtn:hover{filter:brightness(1.08)}
-.cdet{margin-top:12px;padding-top:12px;border-top:1px solid var(--line);display:grid;gap:10px}.cdet[hidden]{display:none}
-.vpipe{display:grid;gap:4px}.vstep{display:flex;flex-direction:row;align-items:center;gap:10px;font-size:12.5px;text-transform:none;color:var(--dim);padding:4px 6px;border-radius:6px;cursor:pointer}.vstep .dot{margin-bottom:0;flex:0 0 auto}.vstep .vlbl{font-weight:600}.vstep .mdl{display:inline;margin-left:auto;font-size:11.5px;color:var(--dim)}
+.crow{display:flex;flex-wrap:wrap;gap:8px;align-items:center;min-width:0}.crow>*{margin-top:0}.cact{margin-top:10px}
+.pbtn{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:44px;padding:8px 14px;border-radius:8px;font-weight:600;font-size:14px;background:var(--acc);border:1px solid var(--acc);color:#fff;text-decoration:none;cursor:pointer;margin-top:0}.pbtn:hover{filter:brightness(1.08)}
+.gbtn{display:inline-flex;align-items:center;justify-content:center;gap:4px;min-height:40px;padding:6px 11px;border-radius:8px;font-size:13px;background:transparent;border:1px solid var(--line);color:var(--fg);cursor:pointer;margin-top:0;text-decoration:none}.gbtn:hover{background:#1c2333;border-color:#3d475c}
+button:focus-visible,a:focus-visible,[role=menuitem]:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+.ovf{position:relative;display:inline-flex;align-items:center}.ovb{min-width:40px;min-height:40px;padding:6px 10px;background:transparent;border:1px solid var(--line);border-radius:8px;color:var(--fg);font-size:16px;line-height:1;margin-top:0}.ovb:hover{background:#1c2333}.ovm{position:absolute;right:0;top:calc(100% + 4px);z-index:35;min-width:190px;max-width:calc(100vw - 32px);background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:4px;box-shadow:0 8px 24px #000a;display:grid;gap:2px}.ovm[hidden]{display:none}.ovm [role=menuitem]{display:flex;align-items:center;width:100%;text-align:left;min-height:40px;padding:6px 10px;border:0;border-radius:6px;background:transparent;color:var(--fg);font-size:13px;margin-top:0;cursor:pointer}.ovm [role=menuitem]:hover,.ovm [role=menuitem]:focus-visible{background:#1c2333}.ovm [role=menuitem].danger{color:var(--bad)}.ovm [role=menuitem].danger:hover,.ovm [role=menuitem].danger:focus-visible{background:#2b1213}
+.cdet{margin-top:12px;padding-top:12px;border-top:1px solid var(--line);display:grid;gap:10px;min-width:0}.cdet>*{min-width:0}.cdet[hidden]{display:none}
+.vpipe{display:flex;flex-direction:row;align-items:flex-start;gap:4px;min-width:0;max-width:100%}.vpipe .vstep{display:flex;flex-direction:column;align-items:center;flex:0 0 auto;gap:2px;font-size:11px;text-transform:none;color:var(--dim);padding:4px 6px;border-radius:6px;cursor:pointer;text-align:center;min-width:0}.vpipe .vstep .dot{margin-bottom:2px;flex:0 0 auto}.vpipe .vstep .vlbl{font-weight:600;white-space:nowrap}.vpipe .vstep .vmodel,.vmodel{display:block;font-size:10px;color:var(--dim);white-space:nowrap}.vpipe .seg{flex:1 1 14px;height:2px;background:var(--line);min-width:10px;margin-top:15px;position:relative;overflow:hidden}
+@media(max-width:600px){.vpipe{flex-wrap:wrap;row-gap:8px}.vpipe .seg{display:none}.vpipe .vstep{flex:1 1 28%;min-width:72px}}
+.card.one{display:flex;align-items:center;gap:8px;min-height:40px;padding:8px 12px;flex-wrap:nowrap}.card.one .badge{flex:0 0 auto}.card.one .ctitle{flex:1 1 160px;min-width:0;margin:0;padding:4px 0;min-height:40px;align-items:center;font-size:14px;white-space:nowrap;overflow:hidden}.card.one .ctitle>span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}.card.one .meta,.card.one .gbtn,.card.one .ovf{flex:0 0 auto;margin-top:0;white-space:nowrap}.card.one .depmsg:empty{display:none}
+@media(max-width:640px){.card.one{flex-wrap:wrap}.card.one .ctitle{flex:1 1 100%;order:2}.card.one .badge{order:1}.card.one .arb,.card.one .ovf{order:1}.card.one .ovf{margin-left:auto}.card.one .meta{order:3}}
+.rmore{justify-self:start;margin-top:2px}
 .idrow{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.slug{font-family:ui-monospace,monospace;font-size:12px;color:var(--dim);background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:4px 8px;max-width:100%;overflow:hidden;text-overflow:ellipsis}.cidb{margin-top:0;padding:4px 10px;font-size:12px}
-.dacts{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.dacts button{margin-top:0}button.danger{background:#2b1213;border-color:#7a2628;color:var(--bad)}.spconf button.danger{background:#b3261e;border-color:#b3261e;color:#fff}.spmsg{font-size:12px;color:var(--dim)}
+button.danger{background:#2b1213;border-color:#7a2628;color:var(--bad)}.spconf button.danger{background:#b3261e;border-color:#b3261e;color:#fff}.spmsg{font-size:12px;color:var(--dim)}
 .agychoice ul{margin:6px 0;padding-left:18px}.chip{border-radius:8px;padding:1px 7px;font-size:11px;color:#fff;background:#888}.chip.sev-critical{background:#c0392b}.chip.sev-major{background:#d68910}.chip.sev-minor{background:#7f8c8d}.chip.budget{background:#b8860b;color:#fff}.lane{border-radius:4px;padding:1px 6px;font-size:10px;font-weight:700;letter-spacing:.5px;color:#fff;background:#555}.lane.agy{background:#138d90}.agybox{border:1px solid #138d90;border-radius:8px;padding:8px 10px;margin-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}.agybox code{flex:1 1 200px;min-width:0;overflow-x:auto;font-family:ui-monospace,monospace;font-size:13px;padding:6px 8px;background:#0006;border-radius:6px;margin:0;user-select:all}.agyplan{white-space:normal;max-height:300px;overflow:auto;padding:6px;border:1px solid #444;margin-top:6px;font-size:12px}.agyplan pre{background:#0006;padding:6px;overflow:auto}.agyc{font-size:15px;padding:10px 16px;flex:1}.agyc small{font-size:11px;opacity:.8}
 #scwrap{border-bottom:1px solid var(--line);background:var(--panel)}#scorecard summary{cursor:pointer;font-weight:600;user-select:none}
 #agycmp{border-bottom:1px solid var(--line);background:var(--panel)}#agycmpd summary{cursor:pointer;font-weight:600;user-select:none}.acgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px;margin-top:8px}.acblk{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px}.acblk h4{margin:0 0 6px;font-size:12px;text-transform:uppercase;color:var(--dim)}.actbl{width:100%;border-collapse:collapse;font-size:12px}.actbl th,.actbl td{padding:3px 6px;border-bottom:1px solid var(--line);text-align:right}.actbl th:first-child,.actbl td:first-child{text-align:left;color:var(--dim)}.acspark{display:inline-flex;gap:2px;vertical-align:middle}.acdot{display:inline-block;width:8px;height:8px;border-radius:2px}.acdot.ac-ok{background:var(--ok)}.acdot.ac-fix{background:var(--warn)}.acdot.ac-bad{background:var(--bad)}.achint-ok{background:#0f2417;color:var(--ok);border-color:var(--ok)}.achint-warn{background:#2a2110;color:var(--warn);border-color:var(--warn)}.achint-dim{background:var(--bg);color:var(--dim);border-color:var(--line)}
@@ -1459,7 +1503,7 @@ header>#hostchip{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsi
 </div>
 <nav id=tabs aria-label=Views><a href="#inbox" data-view=inbox><span class=ti aria-hidden=true>✉</span><span class=tl>Inbox</span><b class=tbadge id=tb-inbox hidden></b></a><a href="#ci" data-view=ci><span class=ti aria-hidden=true>⚙</span><span class=tl>CI</span><b class=tbadge id=tb-ci hidden></b></a><a href="#spend" data-view=spend><span class=ti aria-hidden=true>$</span><span class=tl>Spend</span></a></nav>
 <script>
-const open=new Set(),expanded=new Set(),esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));const planOpen=new Set(),cardKeys=new Map();let STAGES=['implement','gate','review','merge'],sig=null,spSig=null,scSig=null;
+const open=new Set(),expanded=new Set(),esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));const planOpen=new Set(),cardKeys=new Map(),RECENT_LIMIT=5;let STAGES=['implement','gate','review','merge'],sig=null,spSig=null,scSig=null,recentAll=false,forceCard=null;
 const UNK_LABEL='before model tracking',UNK_TIP='older result events have no model data';
 const STAGE_TIP=[
  'IMPLEMENT — the worker (Claude) writes code in an isolated git worktree and commits. It never pushes; the control plane does that later.',
@@ -1469,11 +1513,10 @@ const STAGE_TIP=[
 ];
 const PLAN_TIP='PLAN — a planner model reads the repo and writes the implementation plan the worker then follows (plan_first). Its model and cost are shown here; View plan expands the plan itself.';
 const STAGE_LABEL={plan:'Plan',implement:'Implement',agy:'agy',gate:'Checks',review:'Review',merge:'Merge',pr:'PR'};
-const BADGE={queued:['b-work','○ queued'],provisioning:['b-work','⚙ setup'],working:['b-work','● working'],gating:['b-work','● checks'],fixing:['b-work','↻ fixing'],reviewing:['b-work','◎ review'],shipping:['b-work','↑ shipping'],'ci-watching':['b-work','◎ CI'],pr_ready:['b-ok','✓ ready'],needs_human:['b-warn','! needs you'],landed:['b-ok','✓ merged'],waiting_quota:['b-warn','⏸ quota'],planning:['b-work','✎ planning'],waiting_agy:['b-warn','▸ run agy'],needs_choice:['b-warn','? choose']};
+const BADGE={queued:['b-work','○ queued'],provisioning:['b-work','⚙ setup'],working:['b-work','● working'],gating:['b-work','● checks'],fixing:['b-work','↻ fixing'],reviewing:['b-work','◎ review'],shipping:['b-work','↑ shipping'],'ci-watching':['b-work','◎ CI'],pr_ready:['b-ok','✓ ready'],needs_human:['b-warn','! needs you'],landed:['b-ok','✓ Landed'],waiting_quota:['b-warn','⏸ quota'],planning:['b-work','✎ planning'],waiting_agy:['b-warn','▸ run agy'],needs_choice:['b-warn','? choose']};
 function midTrunc(s,n){s=String(s||'');n=n||30;if(s.length<=n)return s;const a=Math.ceil((n-1)/2),b=Math.floor((n-1)/2);return s.slice(0,a)+'…'+s.slice(s.length-b)}
 function compactPipe(st,names){const ST=names||STAGES;let dots='';for(let k=0;k<ST.length;k++){let c='';if(k<st.i)c='done';else if(k===st.i)c=st.status==='done'?'done':st.status==='error'?'error':'active';dots+='<span class="cdot-s'+(c?' '+c:'')+'"></span>'}const cur=ST[st.i]||ST[0]||'';const lbl=STAGE_LABEL[cur]||cur;return '<div class=cprog><span class=cdots aria-hidden=true>'+dots+'</span><span>'+esc(lbl)+' · step '+(st.i+1)+' of '+ST.length+'</span></div>'}
-function vpipe(st,models,names,notes,planFirst){models=models||{};notes=notes||{};const ST=names||STAGES,AG=!!names&&!planFirst;let h='<div class=vpipe>';for(let k=0;k<ST.length;k++){let c,ic;if(k<st.i){c='done';ic='✓'}else if(k===st.i){c=st.status==='done'?'done':st.status==='error'?'error':'active';ic=st.status==='error'?'✕':(c==='done'?'✓':k+1)}else{c='';ic=k+1}const lbl=STAGE_LABEL[ST[k]]||ST[k];
-h+='<div class="step vstep '+c+'"'+(AG?'':' data-stage="'+(planFirst?k-1:k)+'" title="'+esc(planFirst?(k?STAGE_TIP[k-1]:PLAN_TIP):STAGE_TIP[k])+'"')+'><span class=dot>'+ic+'</span><span class=vlbl>'+esc(lbl)+'</span>'+(AG&&k===1?'<span class=mdl>you'+(notes[1]?' · '+esc(notes[1]):'')+'</span>':models[k]?'<span class=mdl>'+esc(models[k])+'</span>':'')+'</div>'}return h+'</div>'}
+function vpipe(st,models,names,notes,planFirst){models=models||{};notes=notes||{};const ST=names||STAGES,AG=!!names&&!planFirst;let h='<div class=vpipe>';for(let k=0;k<ST.length;k++){let c,ic;if(k<st.i){c='done';ic='✓'}else if(k===st.i){c=st.status==='done'?'done':st.status==='error'?'error':'active';ic=st.status==='error'?'✕':(c==='done'?'✓':k+1)}else{c='';ic=k+1}const lbl=STAGE_LABEL[ST[k]]||ST[k];const mdl=AG&&k===1?'you'+(notes[1]?' · '+notes[1]:''):(models[k]||'');if(k>0)h+='<span class="seg'+(k<=st.i||(st.status==='done'&&k===st.i)?' on':'')+'"></span>';h+='<div class="step vstep '+c+'"'+(AG?'':' data-stage="'+(planFirst?k-1:k)+'" title="'+esc(planFirst?(k?STAGE_TIP[k-1]:PLAN_TIP):STAGE_TIP[k])+'"')+'><span class=dot>'+ic+'</span><span class=vlbl>'+esc(lbl)+'</span>'+(mdl?'<span class="mdl vmodel">'+esc(mdl)+'</span>':'')+'</div>'}return h+'</div>'}
 function prNumOf(u){const m=u&&String(u).match(/\\/pull\\/(\\d+)/);return m?m[1]:null}
 function cardAge(t){const m=t.timing;if(!m||typeof m!=='object')return '';if(t.state==='queued'&&num(m.queued_at))return 'queued '+dur(Date.now()/1000-m.queued_at);if(m.in_progress&&num(m.started_at)&&t.state!=='waiting_quota')return dur(Date.now()/1000-m.started_at);if(num(m.finished_at))return ago(m.finished_at);if(num(m.started_at))return ago(m.started_at);if(num(m.queued_at))return ago(m.queued_at);return ''}
 let LANE='all',REPOS=new Set(),showArchived=false,LAST=null;
@@ -1494,8 +1537,8 @@ function applyFilters(tasks,f){return tasks.filter(t=>(f.archived||!t.archived)&
 function filterCounts(tasks,f){const vis=tasks.filter(t=>f.archived||!t.archived),ln=t=>t.lane==='agy'?'agy':'claude',inR=t=>!f.repos.length||f.repos.includes(t.repo),inL=t=>f.lane==='all'||ln(t)===f.lane;const lane={all:0,claude:0,agy:0},repos={};for(const t of vis){if(inR(t)){lane.all++;lane[ln(t)]++}if(inL(t)&&t.repo)repos[t.repo]=(repos[t.repo]||0)+1}return{total:vis.length,shown:vis.filter(t=>inR(t)&&inL(t)).length,lane,repos,needs_you:vis.filter(t=>t.needs_you).length,active:vis.filter(t=>t.active).length}}
 function parseFilters(search){const p=new URLSearchParams(search||''),l=p.get('lane');return{lane:l==='claude'||l==='agy'?l:'all',repos:Array.from(new Set((p.get('repo')||'').split(',').map(x=>x.trim()).filter(Boolean))),archived:p.get('archived')==='1'}}
 function buildQuery(f){const q=[];if(f.lane&&f.lane!=='all')q.push('lane='+encodeURIComponent(f.lane));if(f.repos&&f.repos.length)q.push('repo='+f.repos.map(encodeURIComponent).join(','));if(f.archived)q.push('archived=1');return q.length?'?'+q.join('&'):''}
-function cardKey(t){return JSON.stringify([t.title,t.status_text,t.issue_num,(typeof expanded!=='undefined'&&expanded.has(t.id)),t.lane,t.agy_pickup,t.claude_split,t.claude_total,t.waiting_since&&Math.floor(Date.now()/60000),t.agy_status&&[t.agy_status.ts,Math.floor(Date.now()/10000)],t.state,t.reason,t.archived,t.cost,t.over_budget,t.plan_cost,t.plan_md&&t.plan_md.length,t.models,t.last,t.issue_url,t.resume_at,t.agy_round,t.quota_wait_at,t.timing&&[t.timing.started_at,t.timing.queued_at,t.timing.finished_at,t.timing.in_progress,t.timing.review_rounds,Math.floor((t.timing.paused_quota_s||0)/60)],t.agy_cmd,t.agy_wait,t.agy_usage,t.needs_you,t.choice,t.pr_url,t.deployable,t.approve_auto,t.automerge_at,t.archivable,t.resumable,t.stage,t.stages,t.active,t.budget,t.repo])}
-function cardBusy(el){const a=document.activeElement;if(a&&el.contains(a)){const n=String(a.tagName||'').toUpperCase();if(n==='INPUT'||n==='TEXTAREA'||n==='SELECT'||a.isContentEditable)return true}const rn=el.querySelector('.rsnote');if(rn&&String(rn.value||'')!=='')return true;const sc=el.querySelector('.spconf');if(sc&&!sc.hidden)return true;return !!(el.querySelector('.agyb[data-copied]')||el.querySelector('.cidb[data-copied]'))}
+function cardKey(t){return JSON.stringify([t.title,t.status_text,t.issue_num,(typeof expanded!=='undefined'&&expanded.has(t.id)),t.lane,t.agy_pickup,t.claude_split,t.claude_total,t.waiting_since&&Math.floor(Date.now()/60000),t.agy_status&&[t.agy_status.ts,Math.floor(Date.now()/10000)],t.state,t.reason,t.archived,t.cost,t.over_budget,t.plan_cost,t.plan_md&&t.plan_md.length,t.models,t.last,t.issue_url,t.resume_at,t.agy_round,t.quota_wait_at,t.timing&&[t.timing.started_at,t.timing.queued_at,t.timing.finished_at,t.timing.in_progress,t.timing.review_rounds,Math.floor((t.timing.paused_quota_s||0)/60)],t.agy_cmd,t.agy_wait,t.agy_usage,t.needs_you,t.choice,t.pr_url,t.deployable,t.merged_at,t.deployed_at,t.last_deploy_at,t.approve_auto,t.automerge_at,t.archivable,t.resumable,t.stage,t.stages,t.active,t.budget,t.repo])}
+function cardBusy(el){const a=document.activeElement;if(a&&el.contains(a)){const n=String(a.tagName||'').toUpperCase();if(n==='INPUT'||n==='TEXTAREA'||n==='SELECT'||a.isContentEditable)return true}const rn=el.querySelector('.rsnote');if(rn&&String(rn.value||'')!=='')return true;const sc=el.querySelector('.spconf');if(sc&&!sc.hidden)return true;if(el.querySelector('.ovm:not([hidden])'))return true;return !!(el.querySelector('.agyb[data-copied]')||el.querySelector('.cidb[data-copied]'))}
 // Inbox view (issue #176): one first-match-wins group per task. pr_ready and waiting_agy are
 // needs_you states server-side but get their own labelled groups; the rest of needs_you is 'needs'.
 const GROUPS=[['needs','Needs you'],['ready','Ready to merge'],['mac','Waiting on your Mac'],['running','Running'],['queued','Queued'],['recent','Recent']];
@@ -1506,7 +1549,14 @@ function renderNextUp(q){const el=document.getElementById('nextup');const rdy=(q
 function agyLiveHtml(a){const age=Math.max(0,Math.floor(Date.now()/1000-a.ts));if(age>=120)return '<div class="meta agylive">agy idle</div>';const m=Math.floor(a.elapsed_s/60);return '<div class="meta agylive">agy: '+esc(a.action)+' · step '+a.step+' · '+m+'m · '+Math.round(a.tokens/1000)+'k tokens · updated '+age+'s ago</div>'}
 function planL(t){return planOpen.has(t.id)?'Hide plan':'View plan'}
 function planH(t){return planOpen.has(t.id)?'':' hidden'}
-function planCardHtml(t){return t.plan_md?'<div class=meta><button type=button class=planb>'+planL(t)+'</button><div class=agyplan'+planH(t)+'>'+mdHtml(t.plan_md)+'</div></div>':''}
+function planCardHtml(t){return t.plan_md?'<div class=agyplan'+planH(t)+'>'+mdHtml(t.plan_md)+'</div>':''}
+function badgeHtml(t){const[cls,lab]=t.archived?['b-arch','▪ ARCHIVED']:(BADGE[t.state]||['b-work',t.state]);const tip=!t.archived&&t.state==='landed'?' title="PR merged into main"':'';return '<span class="badge '+cls+'"'+tip+'>'+esc(lab)+'</span>'}
+function primHtml(t,prNum){if(t.archived)return '';if(t.state==='needs_human')return '<button type=button class="rsb pbtn" title="Keeps the existing session and any commits already made, and gives it your note as the next instruction.">Resume with a note</button><input class=rsnote hidden placeholder="what should it try differently?"><button type=button class="rsgo pbtn" hidden>Go</button><span class=rsmsg></span>';if(t.state==='pr_ready'&&t.pr_url)return '<a class="pbtn prlnk" href="'+esc(t.pr_url)+'" target=_blank rel=noopener>Open PR'+(prNum?' #'+esc(prNum):'')+' ↗</a>'+(num(t.automerge_at)?'<button type=button class="pbtn danger cam" title="Stop coxd from auto-merging this commit. The PR stays ready for manual merge.">Cancel auto-merge</button><span class="meta amcd" data-am='+t.automerge_at+'>'+(t.automerge_at>Date.now()/1000?'auto-merging in '+amFmt(t.automerge_at-Date.now()/1000):'auto-merging soon')+'</span><span class=cammsg></span>':'');return ''}
+function ovHtml(items){return items.length?'<div class=ovf><button type=button class=ovb aria-haspopup=menu aria-expanded=false aria-label="More actions">⋯</button><div class=ovm role=menu hidden>'+items.join('')+'</div></div>':''}
+function actionRow(t){const prNum=prNumOf(t.pr_url),parts=[];const p=primHtml(t,prNum);if(p)parts.push(p);parts.push('<button type=button class="gbtn fb">'+(open.has(t.id)?'Hide':'Events')+'</button>');if(t.plan_md)parts.push('<button type=button class="gbtn planb">'+planL(t)+'</button>');const ov=[];if(!t.archived&&t.deployable)ov.push('<button type=button role=menuitem class=depb data-repo="'+esc(t.repo)+'" title="Build + recreate this repo\\'s containers on the NAS at current main, then run migrations. Human-gated — coxd does the work; watch Events for progress.">Deploy ▸</button>');if(!t.archived&&t.state==='needs_human')ov.push('<button type=button role=menuitem class=rtb data-pr="'+(t.pr_url?'1':'')+'" title="Starts over from the original brief in a fresh worker call — discards this session\\'s context.">Retry from scratch</button>');if(t.archived)ov.push('<button type=button role=menuitem class=arb data-mode=unarchive title="Bring this task back into the normal board view.">Unarchive</button>');else if(t.archivable)ov.push('<button type=button role=menuitem class=arb data-mode=archive title="Hide this completed task from the board now — same as it aging out on its own, just immediate.">Archive</button>');if(!t.archived&&t.active)ov.push('<button type=button role=menuitem class="spb danger" data-pr="'+(t.pr_url?'1':'')+'">Stop</button>');const m=ovHtml(ov);if(m)parts.push(m);return '<div class="crow cact">'+parts.join('')+'</div>'}
+function closeMenus(root,refocus){for(const ovf of (root||document).querySelectorAll('.ovf')){const b=ovf.querySelector('.ovb'),m=ovf.querySelector('.ovm');if(m&&!m.hidden){m.hidden=true;m.style.right='';m.style.left='';if(b){b.setAttribute('aria-expanded','false');if(refocus)b.focus()}}}}
+document.addEventListener('click',e=>{for(const m of document.querySelectorAll('.ovm:not([hidden])')){const ovf=m.closest('.ovf');if(ovf&&!ovf.contains(e.target))closeMenus(ovf,false)}});
+document.addEventListener('keydown',e=>{if(e.key==='Escape'){const m=document.querySelector('.ovm:not([hidden])');if(m){e.preventDefault();closeMenus(m.closest('.ovf'),true)}}});
 function agyCardHtml(t){let h='';
 if(t.state==='waiting_agy'&&t.agy_cmd){h+='<div class=agybox><code>'+esc(t.agy_cmd)+'</code><button type=button class="agyb pbtn" data-cmd="'+esc(t.agy_cmd)+'">Copy</button></div>'}
 else if(t.state==='waiting_agy'&&t.agy_wait){h+='<div class=agybox><div class=meta>'+esc(t.agy_wait)+'</div></div>'}
@@ -1577,18 +1627,35 @@ function renderFactory(f){if(!f)return;FACTORY_PAUSED=!!f.paused;document.getEle
 function agyChoiceHtml(c){const chips=c.findings.map(f=>'<li><span class="chip sev-'+esc(f.severity)+'">'+esc(f.severity)+'</span> '+esc(f.summary)+(f.file?' <code>'+esc(f.file)+(f.line?':'+esc(String(f.line)):'')+'</code>':'')+'</li>').join('');const dis=c.capped?' disabled title="'+esc(c.cap_reason||'')+'"':'';const cost=c.claude_cost!=null?'uses Claude quota, about $'+c.claude_cost.toFixed(2)+' last time':'uses Claude quota';return '<div class=agychoice><b>Review findings</b> (round '+c.round+')<ul>'+(chips||'<li>none listed</li>')+'</ul><div class=retryrow>'+(c.send_enabled?'<button class=agyc data-choice=send'+dis+'>Send to agy<br><small>you run agy-next again</small></button>':'')+'<button class=agyc data-choice=claude'+dis+'>Let Claude fix<br><small>'+esc(cost)+'</small></button></div>'+(c.capped?'<div class=meta>'+esc(c.cap_reason)+'</div>':'')+(c.send_enabled?'':'<div class=meta>agy gets only the reviewed plan; fixes are done by Claude</div>')+'</div>'}
 function render(s){LAST=s;const all=s.tasks;if(all.length&&showArchived){const have=new Set(all.map(t=>t.repo));let dropped=false;for(const r of Array.from(REPOS))if(!have.has(r)){REPOS.delete(r);dropped=true}if(dropped)syncUrl()}const F=curF(),C=filterCounts(all,F);s=Object.assign({},s,{tasks:applyFilters(all,F),needs_you:C.needs_you,active:C.active});GOT=true;clearTimeout(offT);{const sp=s.spend,sl=document.getElementById('spline');if(sp){sl.hidden=false;sl.classList.toggle('over',!!sp.banner);sl.textContent='$'+sp.mtd.toFixed(2)+' this month'+(sp.banner&&sp.limit!=null?' · over $'+String(+Number(sp.limit).toFixed(2))+' alert':'')+' ›'}else{sl.hidden=true}}STAGES=s.stages||STAGES;renderFactory(s.factory);renderSpend(s.model_spend,s.phase_bars,s.cost_trend,s.agy_spend);document.getElementById('spdet').hidden=document.getElementById('mspend').hidden;renderScorecard(s.scorecard);renderAgyCompare(s.agy_compare);renderNextUp(nextUpRest(s.agy_queue,s.tasks));{const pd=document.getElementById('spii'),q=s.pii;if(q){pd.textContent=q.text;pd.style.color=q.level==='ok'?'':(q.level==='due'?'#e0b040':'#e07070')}else{pd.textContent='—';pd.style.color=''}}{if(s.tz)TZ=s.tz;const n=s.intake,el=document.getElementById('sintake');if(n&&n.at){const k=Number(n.taken)||0;el.textContent='Last checked '+fmt({hour:'numeric',minute:'2-digit',hourCycle:'h12'},n.at)+' · took '+k+' issue'+(k===1?'':'s')+(n.blocked?' · blocked ('+n.blocked+')':'')}else{el.textContent='not checked yet'}}document.querySelector('#pn b').textContent=s.needs_you;setTabBadge('inbox',s.needs_you);document.querySelector('#pa b').textContent=s.active;
 renderFilters(C,F,s);
-if(s.tz)TZ=s.tz;const rk=LANE+'|'+Array.from(REPOS).sort().join(',');const k=JSON.stringify(s.tasks.map(t=>[rk,t.id,t.title,t.status_text,t.issue_num,expanded.has(t.id),t.archived,t.plan_cost,t.timing&&[t.timing.started_at,t.timing.queued_at,t.timing.finished_at,t.timing.in_progress,t.timing.review_rounds,Math.floor((t.timing.paused_quota_s||0)/60)],t.lane,t.agy_pickup,t.claude_split,t.claude_total,t.waiting_since&&Math.floor(Date.now()/60000),t.agy_status&&[t.agy_status.ts,Math.floor(Date.now()/10000)],t.state,t.reason,t.cost,t.over_budget,t.plan_md&&t.plan_md.length,t.models,t.last,t.issue_url,t.resume_at,t.agy_round,t.quota_wait_at,t.agy_cmd,t.agy_wait,t.agy_usage,t.automerge_at,inboxGroup(t),s.agy_queue]));if(k===sig){for(const id of open){const el=document.querySelector('.card[data-id="'+CSS.escape(id)+'"] .feed');if(el)loadFeed(id,el)}return}sig=k;
+if(s.tz)TZ=s.tz;const rk=LANE+'|'+Array.from(REPOS).sort().join(',');const k=JSON.stringify(s.tasks.map(t=>[rk,t.id,t.title,t.status_text,t.issue_num,expanded.has(t.id),t.archived,t.plan_cost,t.timing&&[t.timing.started_at,t.timing.queued_at,t.timing.finished_at,t.timing.in_progress,t.timing.review_rounds,Math.floor((t.timing.paused_quota_s||0)/60)],t.lane,t.agy_pickup,t.claude_split,t.claude_total,t.waiting_since&&Math.floor(Date.now()/60000),t.agy_status&&[t.agy_status.ts,Math.floor(Date.now()/10000)],t.state,t.reason,t.cost,t.over_budget,t.plan_md&&t.plan_md.length,t.models,t.last,t.issue_url,t.resume_at,t.agy_round,t.quota_wait_at,t.agy_cmd,t.agy_wait,t.agy_usage,t.automerge_at,inboxGroup(t),s.agy_queue,t.pr_url,t.deployable,t.merged_at,t.deployed_at,t.last_deploy_at,recentAll]));if(k===sig){for(const id of open){const el=document.querySelector('.card[data-id="'+CSS.escape(id)+'"] .feed');if(el)loadFeed(id,el)}return}sig=k;
 const changed=new Set();for(const t of s.tasks){if(prevState.has(t.id)&&prevState.get(t.id)!==t.state)changed.add(t.id);prevState.set(t.id,t.state)}
-const b=document.getElementById('board');if(!s.tasks.length){cardKeys.clear();if(C.total===0){b.innerHTML='<div class=empty>No tasks yet.</div>'}else{b.innerHTML='<div class=empty>No tasks match these filters <button id=clr type=button>Clear</button></div>';document.getElementById('clr').onclick=clearFilters}return}const cards=[];for(const t of s.tasks){let h='';const[cls,lab]=t.archived?['b-arch','▪ ARCHIVED']:(BADGE[t.state]||['b-work',t.state]);
+const b=document.getElementById('board');if(!s.tasks.length){cardKeys.clear();if(C.total===0){b.innerHTML='<div class=empty>No tasks yet.</div>'}else{b.innerHTML='<div class=empty>No tasks match these filters <button id=clr type=button>Clear</button></div>';document.getElementById('clr').onclick=clearFilters}return}const cards=[];for(const t of s.tasks){let h='';
 const issueNum=t.issue_num!=null?t.issue_num:(t.issue_url?t.issue_url.split('/').pop():null);
 const prNum=prNumOf(t.pr_url),isExp=expanded.has(t.id),stxt=t.status_text||t.last||'',age=cardAge(t);
+const depDone=num(t.last_deploy_at)&&num(t.merged_at)&&t.last_deploy_at>=t.merged_at;
+const depAge=depDone?(ago(t.last_deploy_at)||'just now'):'';
+if(!isExp&&(t.state==='landed'||t.archived)){
+const ov=[];
+if(t.plan_md)ov.push('<button type=button role=menuitem class=planb>'+planL(t)+'</button>');
+ov.push('<button type=button role=menuitem class=fb>'+(open.has(t.id)?'Hide':'Events')+'</button>');
+if(t.deployable)ov.push('<button type=button role=menuitem class=depb data-repo="'+esc(t.repo)+'" title="Build + recreate this repo\\'s containers on the NAS at current main, then run migrations. Human-gated — coxd does the work; watch Events for progress.">Deploy ▸</button>');
+if(t.archived)ov.push('<button type=button role=menuitem class=arb data-mode=unarchive title="Bring this task back into the normal board view.">Unarchive</button>');
+else if(t.archivable)ov.push('<button type=button role=menuitem class=arb data-mode=archive title="Hide this completed task from the board now — same as it aging out on its own, just immediate.">Archive</button>');
+const wallStr=t.timing&&num(t.timing.wall_s)&&t.timing.wall_s>0?'<span class=meta>'+esc(dur(t.timing.wall_s))+'</span>':'';
+h+='<div class="card one'+(changed.has(t.id)?' flash':'')+'" id="task-'+esc(t.id)+'" data-id="'+esc(t.id)+'">'+badgeHtml(t)+
+'<button type=button class=ctitle aria-expanded="false"><span>'+esc(t.title||t.id)+'</span><span class=chev aria-hidden=true>▸</span></button>'+
+'<span class=meta>'+esc(t.repo)+'</span>'+
+(t.pr_url?'<a class="meta cilnk" href="'+esc(t.pr_url)+'" target=_blank rel=noopener>PR'+(prNum?' #'+esc(prNum):'')+' ↗</a>':'')+
+(depDone?'<span class=meta>deployed ✓ '+esc(depAge)+'</span>':'')+
+(t.cost?'<span class=meta>'+esc(usd(t.cost))+'</span>':'')+
+wallStr+
+(age?'<span class=meta>'+esc(age)+'</span>':'')+
+(!t.archived&&t.archivable?'<button type=button class="gbtn arb" data-mode=archive title="Hide this completed task from the board now — same as it aging out on its own, just immediate.">Archive</button>':'')+
+ovHtml(ov)+(t.deployable?'<span class=depmsg></span>':'')+'</div>';
+}else{
 const metaParts=[esc(t.repo),issueNum!=null?(t.issue_url?'<a href="'+esc(t.issue_url)+'" target=_blank rel=noopener class=cilnk>#'+esc(String(issueNum))+'</a>':'#'+esc(String(issueNum))):'',age?esc(age):''].filter(Boolean).join(' · ');
-const prim=!t.archived&&t.state==='needs_human'?'<div class="cact retryrow"><button type=button class="rsb pbtn" title="Keeps the existing session and any commits already made, and gives it your note as the next instruction.">Resume with a note</button><input class=rsnote hidden placeholder="what should it try differently?"><button type=button class="rsgo pbtn" hidden>Go</button><span class=rsmsg></span></div>':
- !t.archived&&t.state==='pr_ready'&&t.pr_url?'<div class=cact><a class="pbtn prlnk" href="'+esc(t.pr_url)+'" target=_blank rel=noopener>Open PR'+(prNum?' #'+esc(prNum):'')+' ↗</a>'+(num(t.automerge_at)?'<button type=button class="pbtn danger cam" title="Stop coxd from auto-merging this commit. The PR stays ready for manual merge.">Cancel auto-merge</button><span class="meta amcd" data-am='+t.automerge_at+'>'+(t.automerge_at>Date.now()/1000?'auto-merging in '+amFmt(t.automerge_at-Date.now()/1000):'auto-merging soon')+'</span><span class=cammsg></span>':'')+'</div>':
- !t.archived&&t.state==='waiting_agy'?agyCardHtml(t):
- !t.archived&&t.choice?agyChoiceHtml(t.choice):
- !t.archived&&t.deployable?'<div class=cact><button type=button class="depb pbtn" data-repo="'+esc(t.repo)+'" title="Build + recreate this repo\\'s containers on the NAS at current main, then run migrations. Human-gated — coxd does the work; watch Events for progress.">Deploy ▸</button><span class=depmsg></span></div>':'';
-h+='<div class="card'+(t.needs_you?' needs':'')+(changed.has(t.id)?' flash':'')+'" id="task-'+esc(t.id)+'" data-id="'+esc(t.id)+'"><div class=ctop><span class="badge '+cls+'">'+esc(lab)+'</span><span class="lane '+(t.lane==='agy'?'agy':'')+'">'+(t.lane==='agy'?'AGY':'CLAUDE')+'</span>'+
+const prim=!t.archived&&t.state==='waiting_agy'?agyCardHtml(t):!t.archived&&t.choice?agyChoiceHtml(t.choice):(!isExp&&primHtml(t,prNum)?'<div class="crow cact">'+primHtml(t,prNum)+'</div>':'');
+h+='<div class="card'+(t.needs_you?' needs':'')+(changed.has(t.id)?' flash':'')+'" id="task-'+esc(t.id)+'" data-id="'+esc(t.id)+'"><div class=ctop>'+badgeHtml(t)+'<span class="lane '+(t.lane==='agy'?'agy':'')+'">'+(t.lane==='agy'?'AGY':'CLAUDE')+'</span>'+
 (t.over_budget?'<span class="chip budget" title="'+esc('Claude cost $'+(t.cost||0).toFixed(2)+' exceeds $'+(t.budget||3).toFixed(2)+' budget')+'">over budget</span>':'')+
 (t.cost?'<span class=cost>'+esc(usd(t.cost))+'</span>':'')+'</div>'+
 '<button type=button class=ctitle aria-expanded="'+(isExp?'true':'false')+'"><span>'+esc(t.title||t.id)+'</span><span class=chev aria-hidden=true>'+(isExp?'▾':'▸')+'</span></button>'+
@@ -1598,56 +1665,60 @@ compactPipe(t.stage,t.stages)+
 prim+
 '<div class=cdet'+(isExp?'':' hidden')+'>'+
 vpipe(t.stage,t.models,t.stages,t.agy_round?{1:'round '+t.agy_round}:null,t.lane==='claude'&&!!t.stages)+
-'<div class=idrow><code class=slug title="'+esc(t.id)+'">'+esc(midTrunc(t.id,30))+'</code><button type=button class=cidb data-cmd="'+esc(t.id)+'">Copy id</button></div>'+
+'<div class=idrow><code class=slug title="'+esc(t.id)+'">'+esc(midTrunc(t.id,30))+'</code><button type=button class="gbtn cidb" data-cmd="'+esc(t.id)+'">Copy id</button></div>'+
 (t.archived?'<div class=was>was: '+esc(t.state)+(t.reason?', '+esc(t.reason):'')+'</div>':'')+
 (t.cost&&t.plan_cost!=null?'<div class=meta>$'+t.cost.toFixed(3)+' (plan $'+t.plan_cost.toFixed(3)+')</div>':'')+
 timingLine(t)+
 (t.lane==='agy'?agyDetailHtml(t):'')+
 (t.quota_wait_at?'<div class=meta>Review waits for Claude reset at '+esc(new Date(t.quota_wait_at*1000).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',timeZone:TZ}))+'</div>':'')+
-(t.pr_url&&t.state!=='pr_ready'?'<div class=meta><a class=cilnk href="'+esc(t.pr_url)+'" target=_blank rel=noopener>Open PR'+(prNum?' #'+esc(prNum):'')+' ↗</a></div>':'')+
+(depDone?'<div class=meta>deployed ✓ '+esc(depAge)+'</div>':'')+
+(t.pr_url&&(t.archived||t.state!=='pr_ready')?'<div class=meta><a class=cilnk href="'+esc(t.pr_url)+'" target=_blank rel=noopener>Open PR'+(prNum?' #'+esc(prNum):'')+' ↗</a></div>':'')+
 planCardHtml(t)+
-'<div class=dacts><button type=button class=fb>'+(open.has(t.id)?'Hide':'Events')+'</button>'+
-(!t.archived&&t.state==='needs_human'?'<button type=button class=rtb data-pr="'+(t.pr_url?'1':'')+'" title="Starts over from the original brief in a fresh worker call — discards this session\\'s context.">Retry from scratch</button>':'')+
-(t.archived?'<button type=button class=arb data-mode=unarchive title="Bring this task back into the normal board view.">Unarchive</button>':t.archivable?'<button type=button class=arb data-mode=archive title="Hide this completed task from the board now — same as it aging out on its own, just immediate.">Archive</button>':'')+
-(!t.archived&&t.active?'<button type=button class="spb danger" data-pr="'+(t.pr_url?'1':'')+'">Stop</button>':'')+'</div>'+
+actionRow(t)+
 (!t.archived&&t.active?'<div class="sconf spconf" hidden><span>Stop this task now? Committed work is kept and you can resume with a note later.</span><button type=button class=spno>Cancel</button><button type=button class="spyes danger">Stop task</button></div><span class=spmsg></span>':'')+
+(!t.archived&&t.deployable?'<span class=depmsg></span>':'')+
 (!t.archived&&t.state==='pr_ready'&&t.resumable?'<div class=retryrow><button type=button class=rsb title="Review found something? Sends your note to the same session; the fix is gated, re-reviewed and pushed to this same PR.">Send fixes with a note</button><input class=rsnote hidden placeholder="what needs fixing?"><button type=button class=rsgo hidden>Go</button><span class=rsmsg></span></div>':'')+
 (!t.archived&&t.approve_auto?'<div class=retryrow><button type=button class=aab data-repo="'+esc(t.repo)+'" title="This repo earned a clean-merge streak. Approving lets coxd merge its PRs without you — only this button enables it.">Approve auto-merge</button><span class=aamsg></span></div>':'')+
-'<div class="feed'+(open.has(t.id)?' open':'')+'"></div></div></div>';cards.push([t.id,cardKey(t),h,inboxGroup(t)])}
+'<div class="feed'+(open.has(t.id)?' open':'')+'"></div></div></div>'}
+cards.push([t.id,cardKey(t),h,inboxGroup(t)])}
 // Keyed in-place reconcile (issue #173): replace only cards whose own key changed, and never one the user is editing.
 // Issue #176: one ordered list of group headers + cards; headers are non-card nodes keyed by data-grp.
-const items=[];for(const[gk,gl]of GROUPS){const g=cards.filter(c=>c[3]===gk);if(!g.length)continue;items.push({hdr:gk,text:gl+' ('+g.length+')'});for(const c of g)items.push({card:c})}
-const wantG=new Set(items.filter(i=>i.hdr).map(i=>i.hdr));
-for(const n of [...b.childNodes]){if(n.nodeType!==1)continue;if(n.dataset.grp!==undefined){if(!wantG.has(n.dataset.grp))n.remove();continue}if(!n.classList.contains('card')||!cards.some(c=>c[0]===n.dataset.id)){cardKeys.delete(n.dataset.id);n.remove()}}
-const have=new Map(),haveG=new Map();for(const n of b.children){if(n.dataset.grp!==undefined)haveG.set(n.dataset.grp,n);else have.set(n.dataset.id,n)}let pending=false,prev=null;
+const items=[];for(const[gk,gl]of GROUPS){const g=cards.filter(c=>c[3]===gk);if(!g.length)continue;items.push({hdr:gk,text:gl+' ('+g.length+')'});const vis=gk==='recent'&&!recentAll?g.slice(0,RECENT_LIMIT):g;for(const c of vis)items.push({card:c});if(gk==='recent'&&g.length>RECENT_LIMIT)items.push({more:gk,text:recentAll?'Show fewer':'Show all ('+g.length+')'})}
+const wantG=new Set(items.filter(i=>i.hdr).map(i=>i.hdr)),wantCards=new Set(items.filter(i=>i.card).map(i=>i.card[0])),wantMore=items.some(i=>i.more);
+for(const n of [...b.childNodes]){if(n.nodeType!==1)continue;if(n.dataset.grp!==undefined){if(!wantG.has(n.dataset.grp))n.remove();continue}if(n.dataset.more!==undefined){if(!wantMore)n.remove();continue}if(!n.classList.contains('card')||!wantCards.has(n.dataset.id)){cardKeys.delete(n.dataset.id);n.remove()}}
+const have=new Map(),haveG=new Map();let haveMore=null;for(const n of b.children){if(n.dataset.grp!==undefined)haveG.set(n.dataset.grp,n);else if(n.dataset.more!==undefined)haveMore=n;else have.set(n.dataset.id,n)}let pending=false,prev=null;
 for(const it of items){let el;
 if(it.hdr){el=haveG.get(it.hdr);if(!el){el=document.createElement('h3');el.className='grp';el.dataset.grp=it.hdr}if(el.textContent!==it.text)el.textContent=it.text}
+else if(it.more){el=haveMore;if(!el){el=document.createElement('button');el.type='button';el.className='gbtn rmore';el.dataset.more=it.more;el.onclick=()=>{recentAll=!recentAll;sig=null;if(LAST)render(LAST)}}if(el.textContent!==it.text)el.textContent=it.text}
 else{const[id,key,html]=it.card;el=have.get(id);const mk=()=>{const d=document.createElement('div');d.innerHTML=html;const n=d.firstElementChild;bindCard(n,id);return n};
 if(!el){el=mk();cardKeys.set(id,key)}
-else if(cardKeys.get(id)!==key){if(cardBusy(el))pending=true;else{const n=mk();el.replaceWith(n);el=n;cardKeys.set(id,key)}}
+else if(cardKeys.get(id)!==key){if(cardBusy(el)&&forceCard!==id)pending=true;else{const n=mk();el.replaceWith(n);el=n;cardKeys.set(id,key)}}
 else if(open.has(id))loadFeed(id,el.querySelector('.feed'))}
 const want=prev?prev.nextElementSibling:b.firstElementChild;if(el!==want)b.insertBefore(el,want);prev=el}
-if(pending)sig=null}
-function bindCard(c,id){const f=c.querySelector('.feed');if(open.has(id))loadFeed(id,f);
-const ct=c.querySelector('.ctitle'),det=c.querySelector('.cdet');
-if(ct&&det)ct.onclick=()=>{const on=!expanded.has(id);if(on)expanded.add(id);else expanded.delete(id);ct.setAttribute('aria-expanded',on?'true':'false');const ch=ct.querySelector('.chev');if(ch)ch.textContent=on?'▾':'▸';det.hidden=!on;sig=null;if(LAST){const cur=LAST.tasks.find(x=>x.id===id);if(cur)cardKeys.set(id,cardKey(cur))}};
-c.querySelector('.fb').onclick=()=>{if(open.has(id)){open.delete(id);f.classList.remove('open')}else{open.add(id);f.classList.add('open');loadFeed(id,f)}c.querySelector('.fb').textContent=open.has(id)?'Hide':'Events'};
+forceCard=null;if(pending)sig=null}
+function bindCard(c,id){const f=c.querySelector('.feed');if(f&&open.has(id))loadFeed(id,f);
+const ct=c.querySelector('.ctitle');
+if(ct)ct.onclick=()=>{const on=!expanded.has(id);if(on)expanded.add(id);else expanded.delete(id);forceCard=id;sig=null;if(LAST)render(LAST)};
+for(const ovf of c.querySelectorAll('.ovf')){const ovb=ovf.querySelector('.ovb'),ovm=ovf.querySelector('.ovm');if(!ovb||!ovm)continue;
+ovb.onclick=e=>{e.stopPropagation();const on=ovm.hidden;closeMenus(document,false);if(on){ovm.hidden=false;ovb.setAttribute('aria-expanded','true');ovm.style.right='';ovm.style.left='';if(ovm.getBoundingClientRect&&ovm.getBoundingClientRect().left<8){ovm.style.right='auto';ovm.style.left='0'}if(e.detail===0){const it=ovm.querySelector('[role=menuitem]');if(it)it.focus()}}};
+ovm.onkeydown=e=>{const items=Array.from(ovm.querySelectorAll('[role=menuitem]'));if(e.key==='Escape'){e.preventDefault();e.stopPropagation();closeMenus(ovf,true)}else if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();if(!items.length)return;const idx=items.indexOf(document.activeElement);const nxt=e.key==='ArrowDown'?(idx+1)%items.length:(idx-1+items.length)%items.length;items[nxt].focus()}else if(e.key==='Tab'){closeMenus(ovf,false)}}}
+for(const fb of c.querySelectorAll('.fb'))fb.onclick=()=>{closeMenus(c,false);if(!f){open.add(id);expanded.add(id);forceCard=id;sig=null;if(LAST)render(LAST);return}if(open.has(id)){open.delete(id);f.classList.remove('open')}else{open.add(id);f.classList.add('open');loadFeed(id,f)}c.querySelectorAll('.fb').forEach(b=>b.textContent=open.has(id)?'Hide':'Events')};
 const cidb=c.querySelector('.cidb');if(cidb)cidb.onclick=()=>copyCmd(cidb);
-const arb=c.querySelector('.arb');if(arb)arb.onclick=async()=>{arb.disabled=true;try{const r=await(await fetch('/api/task/'+id+'/'+arb.dataset.mode,{method:'POST'})).json();if(r.error){alert(r.error);arb.disabled=false}else{sig=null}}catch(e){alert(e);arb.disabled=false}};
+for(const arb of c.querySelectorAll('.arb'))arb.onclick=async()=>{closeMenus(c,false);arb.disabled=true;try{const r=await(await fetch('/api/task/'+id+'/'+arb.dataset.mode,{method:'POST'})).json();if(r.error){alert(r.error);arb.disabled=false}else{sig=null}}catch(e){alert(e);arb.disabled=false}};
 const aab=c.querySelector('.aab');if(aab)aab.onclick=async()=>{if(!confirm('Approve auto-merge for '+aab.dataset.repo+'?'))return;aab.disabled=true;try{const r=await(await fetch('/api/repo/'+encodeURIComponent(aab.dataset.repo)+'/approve-auto-merge',{method:'POST'})).json();if(r.error){alert(r.error);aab.disabled=false}else{sig=null}}catch(e){alert(e);aab.disabled=false}};
 const cam=c.querySelector('.cam'),cammsg=c.querySelector('.cammsg');if(cam)cam.onclick=async()=>{cam.disabled=true;if(cammsg)cammsg.textContent='cancelling…';try{const r=await(await fetch('/api/task/'+id+'/cancel-automerge',{method:'POST'})).json();if(r.error){if(cammsg)cammsg.textContent='✗ '+r.error;cam.disabled=false}else{sig=null}}catch(e){if(cammsg)cammsg.textContent='✗ '+e;cam.disabled=false}};
 const depb=c.querySelector('.depb'),depmsg=c.querySelector('.depmsg');
-if(depb)depb.onclick=async()=>{if(!confirm('Deploy '+depb.dataset.repo+' at current main to the NAS?\\n\\nThis builds images, recreates containers, and runs migrations — coxd runs the repo\\'s deploy script on the NAS.'))return;depb.disabled=true;depb.textContent='deploying…';depmsg.textContent='';try{const r=await(await fetch('/api/task/'+id+'/deploy',{method:'POST'})).json();if(r.error){depmsg.textContent='✗ '+r.error;depb.disabled=false;depb.textContent='Deploy ▸'}else{depmsg.textContent='building on the NAS — watch Events; you\\'ll get a ping when done';open.add(id);f.classList.add('open');c.querySelector('.fb').textContent='Hide';loadFeed(id,f)}}catch(e){depmsg.textContent='✗ '+e;depb.disabled=false;depb.textContent='Deploy ▸'}};
+if(depb)depb.onclick=async()=>{closeMenus(c,false);if(!confirm('Deploy '+depb.dataset.repo+' at current main to the NAS?\\n\\nThis builds images, recreates containers, and runs migrations — coxd runs the repo\\'s deploy script on the NAS.'))return;depb.disabled=true;depb.textContent='deploying…';if(depmsg)depmsg.textContent='';try{const r=await(await fetch('/api/task/'+id+'/deploy',{method:'POST'})).json();if(r.error){if(depmsg)depmsg.textContent='✗ '+r.error;depb.disabled=false;depb.textContent='Deploy ▸'}else{if(depmsg)depmsg.textContent='building on the NAS — watch Events; you\\'ll get a ping when done';open.add(id);if(f){f.classList.add('open');loadFeed(id,f)}c.querySelectorAll('.fb').forEach(b=>b.textContent='Hide')}}catch(e){if(depmsg)depmsg.textContent='✗ '+e;depb.disabled=false;depb.textContent='Deploy ▸'}};
 c.querySelectorAll('.step[data-stage]').forEach(stepEl=>{stepEl.onclick=()=>{const s=parseInt(stepEl.dataset.stage,10);
-feedFilter.set(id,feedFilter.get(id)===s?undefined:s);open.add(id);f.classList.add('open');c.querySelector('.fb').textContent='Hide';loadFeed(id,f)}});
+feedFilter.set(id,feedFilter.get(id)===s?undefined:s);open.add(id);if(f){f.classList.add('open');loadFeed(id,f)}c.querySelectorAll('.fb').forEach(b=>b.textContent='Hide')}});
 for(const ab of c.querySelectorAll('.agyc'))ab.onclick=async()=>{for(const x of c.querySelectorAll('.agyc'))x.disabled=true;try{const r=await(await fetch('/api/task/'+id+'/agy-choice',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({choice:ab.dataset.choice})})).json();if(r.error){alert(r.error);for(const x of c.querySelectorAll('.agyc'))x.disabled=false}else{sig=null}}catch(e){alert(e)}};
 const agyb=c.querySelector('.agyb');if(agyb)agyb.onclick=()=>copyCmd(agyb);
-const planb=c.querySelector('.planb');if(planb)planb.onclick=()=>{const pl=c.querySelector('.agyplan');pl.hidden=!pl.hidden;if(pl.hidden)planOpen.delete(id);else planOpen.add(id);planb.textContent=pl.hidden?'View plan':'Hide plan'};
+const planb=c.querySelector('.planb');if(planb)planb.onclick=()=>{closeMenus(c,false);const pl=c.querySelector('.agyplan');if(!pl){planOpen.add(id);expanded.add(id);forceCard=id;sig=null;if(LAST)render(LAST);return}pl.hidden=!pl.hidden;if(pl.hidden)planOpen.delete(id);else planOpen.add(id);planb.textContent=pl.hidden?'View plan':'Hide plan'};
 const spb=c.querySelector('.spb'),spconf=c.querySelector('.spconf'),spno=c.querySelector('.spno'),spyes=c.querySelector('.spyes'),spmsg=c.querySelector('.spmsg');
-if(spb&&spconf)spb.onclick=()=>{spconf.hidden=!spconf.hidden;if(spmsg)spmsg.textContent=''};
+if(spb&&spconf)spb.onclick=()=>{closeMenus(c,false);spconf.hidden=!spconf.hidden;if(spmsg)spmsg.textContent=''};
 if(spno&&spconf)spno.onclick=()=>{spconf.hidden=true};
 if(spyes)spyes.onclick=async()=>{spyes.disabled=true;spyes.textContent='stopping…';if(spmsg)spmsg.textContent='';try{const r=await(await fetch('/api/task/'+id+'/stop',{method:'POST'})).json();if(r.error){if(spmsg)spmsg.textContent='✗ '+r.error;spyes.disabled=false;spyes.textContent='Stop task'}else{spconf.hidden=true;sig=null}}catch(e){if(spmsg)spmsg.textContent='✗ '+e;spyes.disabled=false;spyes.textContent='Stop task'}};
-const rtb=c.querySelector('.rtb');if(rtb)rtb.onclick=async()=>{const warn=rtb.dataset.pr?'This task already has an open PR — Retry from scratch starts a SECOND implementation and will likely open a duplicate PR. Merge or close the existing PR first, or use Resume with a note instead. Continue anyway?':'Retry from scratch discards this session\\'s context and starts over from the original brief. Continue?';if(!confirm(warn))return;rtb.disabled=true;rtb.textContent='retrying…';try{const r=await(await fetch('/api/task/'+id+'/retry',{method:'POST'})).json();if(r.error){alert(r.error);rtb.disabled=false;rtb.textContent='Retry from scratch'}else{sig=null}}catch(e){alert(e);rtb.disabled=false;rtb.textContent='Retry from scratch'}};
+const rtb=c.querySelector('.rtb');if(rtb)rtb.onclick=async()=>{closeMenus(c,false);const warn=rtb.dataset.pr?'This task already has an open PR — Retry from scratch starts a SECOND implementation and will likely open a duplicate PR. Merge or close the existing PR first, or use Resume with a note instead. Continue anyway?':'Retry from scratch discards this session\\'s context and starts over from the original brief. Continue?';if(!confirm(warn))return;rtb.disabled=true;rtb.textContent='retrying…';try{const r=await(await fetch('/api/task/'+id+'/retry',{method:'POST'})).json();if(r.error){alert(r.error);rtb.disabled=false;rtb.textContent='Retry from scratch'}else{sig=null}}catch(e){alert(e);rtb.disabled=false;rtb.textContent='Retry from scratch'}};
 const rsb=c.querySelector('.rsb'),rsnote=c.querySelector('.rsnote'),rsgo=c.querySelector('.rsgo'),rsmsg=c.querySelector('.rsmsg');
 if(rsb)rsb.onclick=()=>{rsb.hidden=true;rsnote.hidden=false;rsgo.hidden=false;rsnote.focus()};
 if(rsgo)rsgo.onclick=async()=>{const note=rsnote.value.trim();if(!note){rsmsg.textContent='note required';return}rsgo.disabled=true;rsmsg.textContent='resuming…';
