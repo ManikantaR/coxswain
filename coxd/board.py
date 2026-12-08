@@ -434,6 +434,26 @@ def status_line(kind, data, state=None, *, fix_round: int | None = None) -> str:
     return ""
 
 
+def _deploy_commit_times(evs: list[dict]) -> list[float]:
+    """For each successful `deployed` event, the time its commit was pinned: the `ts` of the
+    preceding `deploy-start` (landed.py resolves the sha there). Deploys run for minutes, so the
+    `deployed` ts alone would wrongly cover a task merged while the deploy was in flight. Falls
+    back to the `deployed` ts when no deploy-start precedes it (older events)."""
+    out: list[float] = []
+    start: float | None = None
+    for e in evs:
+        if e.get("ts") is None:
+            continue
+        k = e.get("kind")
+        if k == "deploy-start":
+            start = float(e["ts"])
+        elif k == "deployed":
+            ts = float(e["ts"])
+            out.append(min(start, ts) if start is not None else ts)
+            start = None
+    return out
+
+
 def _last_status(evs: list[dict], state: str | None = None) -> str:
     """Most recent non-empty plain-language status across `evs`, or ''."""
     for idx in range(len(evs) - 1, -1, -1):
@@ -656,7 +676,7 @@ def _tasks_payload(show_archived: bool = False, *, fetch_queue: bool = True) -> 
     all_evs: list[list[dict]] = []
     all_lanes: list[str] = []
     evs_by_id: dict[str, list[dict]] = {}
-    last_deploy: dict[str, float] = {}  # newest `deployed` event per repo, once per poll
+    last_deploy: dict[str, float] = {}  # newest successful deploy's commit-pin time per repo, once per poll
     levels: dict[str, str] = {}  # one registry read per repo per poll
     budgets: dict[str, float] = {}  # one registry read per repo per poll
     parity: dict[str, dict | None] = {}  # gate-vs-CI check, once per repo per poll
@@ -667,12 +687,9 @@ def _tasks_payload(show_archived: bool = False, *, fetch_queue: bool = True) -> 
         all_evs.append(evs)  # month spend + scorecard count every task, archived or not
         all_lanes.append(stepspend.normalize_lane(t.get("lane")))
         evs_by_id[t["id"]] = evs
-        for e in evs:
-            if e.get("kind") == "deployed" and e.get("ts") is not None:
-                ts_val = float(e["ts"])
-                repo_name = t["repo"]
-                if repo_name not in last_deploy or ts_val > last_deploy[repo_name]:
-                    last_deploy[repo_name] = ts_val
+        for ts_val in _deploy_commit_times(evs):
+            if t["repo"] not in last_deploy or ts_val > last_deploy[t["repo"]]:
+                last_deploy[t["repo"]] = ts_val
     for t in all_tasks:
         evs = evs_by_id[t["id"]]
         arch = _is_archived(t)
@@ -719,10 +736,7 @@ def _tasks_payload(show_archived: bool = False, *, fetch_queue: bool = True) -> 
             )
             or timing.get("finished_at")
         ) if t["state"] == "landed" else None
-        deployed_at = max(
-            (float(e["ts"]) for e in evs if e.get("kind") == "deployed" and e.get("ts") is not None),
-            default=None,
-        )
+        deployed_at = max(_deploy_commit_times(evs), default=None)
         repo_last_deploy = last_deploy.get(t["repo"])
         deployable = bool(
             t["state"] == "landed"
@@ -1644,7 +1658,6 @@ if(t.plan_md)ov.push('<button type=button role=menuitem class=planb>'+planL(t)+'
 ov.push('<button type=button role=menuitem class=fb>'+(open.has(t.id)?'Hide':'Events')+'</button>');
 if(t.deployable)ov.push('<button type=button role=menuitem class=depb data-repo="'+esc(t.repo)+'" title="Build + recreate this repo\\'s containers on the NAS at current main, then run migrations. Human-gated — coxd does the work; watch Events for progress.">Deploy ▸</button>');
 if(t.archived)ov.push('<button type=button role=menuitem class=arb data-mode=unarchive title="Bring this task back into the normal board view.">Unarchive</button>');
-else if(t.archivable)ov.push('<button type=button role=menuitem class=arb data-mode=archive title="Hide this completed task from the board now — same as it aging out on its own, just immediate.">Archive</button>');
 const wallStr=t.timing&&num(t.timing.wall_s)&&t.timing.wall_s>0?'<span class=meta>'+esc(dur(t.timing.wall_s))+'</span>':'';
 h+='<div class="card one'+(changed.has(t.id)?' flash':'')+'" id="task-'+esc(t.id)+'" data-id="'+esc(t.id)+'">'+badgeHtml(t)+
 '<button type=button class=ctitle aria-expanded="false"><span>'+esc(t.title||t.id)+'</span><span class=chev aria-hidden=true>▸</span></button>'+
@@ -1702,7 +1715,7 @@ const want=prev?prev.nextElementSibling:b.firstElementChild;if(el!==want)b.inser
 forceCard=null;if(pending)sig=null}
 function bindCard(c,id){const f=c.querySelector('.feed');if(f&&open.has(id))loadFeed(id,f);
 const ct=c.querySelector('.ctitle');
-if(ct)ct.onclick=()=>{const on=!expanded.has(id);if(on)expanded.add(id);else expanded.delete(id);forceCard=id;sig=null;if(LAST)render(LAST)};
+if(ct)ct.onclick=()=>{const on=!expanded.has(id);if(on)expanded.add(id);else expanded.delete(id);forceCard=id;sig=null;if(LAST)render(LAST);const nc=document.querySelector('.card[data-id="'+CSS.escape(id)+'"] .ctitle');if(nc)nc.focus()};
 for(const ovf of c.querySelectorAll('.ovf')){const ovb=ovf.querySelector('.ovb'),ovm=ovf.querySelector('.ovm');if(!ovb||!ovm)continue;
 ovb.onclick=e=>{e.stopPropagation();const on=ovm.hidden;closeMenus(document,false);if(on){ovm.hidden=false;ovb.setAttribute('aria-expanded','true');ovm.style.right='';ovm.style.left='';if(ovm.getBoundingClientRect&&ovm.getBoundingClientRect().left<8){ovm.style.right='auto';ovm.style.left='0'}if(e.detail===0){const it=ovm.querySelector('[role=menuitem]');if(it)it.focus()}}};
 ovm.onkeydown=e=>{const items=Array.from(ovm.querySelectorAll('[role=menuitem]'));if(e.key==='Escape'){e.preventDefault();e.stopPropagation();closeMenus(ovf,true)}else if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();if(!items.length)return;const idx=items.indexOf(document.activeElement);const nxt=e.key==='ArrowDown'?(idx+1)%items.length:(idx-1+items.length)%items.length;items[nxt].focus()}else if(e.key==='Tab'){closeMenus(ovf,false)}}}

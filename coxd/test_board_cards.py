@@ -271,6 +271,33 @@ def test_deployable_and_last_deploy_at_payload() -> None:
             _restore_home(prev)
 
 
+def test_deploy_in_flight_does_not_cover_later_merge() -> None:
+    with tempfile.TemporaryDirectory(prefix="coxd-cards-inflight-") as td:
+        prev = _fresh_home(Path(td))
+        orig_has_deploy = board._repo_has_deploy
+        board._repo_has_deploy = lambda _repo: True
+        try:
+            store.create_task("task-test-a", "demo-repo-test", "A", "/tmp/wt-a")
+            store.set_state("task-test-a", "landed", "merged")
+            store.append_event("task-test-a", "deploy-start", {"sha": "a" * 40})
+            store.create_task("task-test-b", "demo-repo-test", "B", "/tmp/wt-b")
+            store.set_state("task-test-b", "landed", "merged")
+            store.append_event("task-test-a", "deployed", {"sha": "a" * 40})
+            rows = {r["id"]: r for r in board._tasks_payload()["tasks"]}
+            b_merged = float(rows["task-test-b"]["merged_at"])
+            with store._conn() as conn:  # deploy started before B merged, finished after
+                conn.execute("UPDATE events SET ts=? WHERE task_id='task-test-a' AND kind='deploy-start'",
+                             (b_merged - 30.0,))
+                conn.execute("UPDATE events SET ts=? WHERE task_id='task-test-a' AND kind='deployed'",
+                             (b_merged + 30.0,))
+            rows = {r["id"]: r for r in board._tasks_payload()["tasks"]}
+            assert rows["task-test-b"]["deployable"] is True
+            assert rows["task-test-b"]["last_deploy_at"] == b_merged - 30.0
+        finally:
+            board._repo_has_deploy = orig_has_deploy
+            _restore_home(prev)
+
+
 def test_archive_landed_task_endpoint() -> None:
     with tempfile.TemporaryDirectory(prefix="coxd-cards-arch-") as td:
         prev = _fresh_home(Path(td))
@@ -306,6 +333,7 @@ def test_recent_limit_and_show_all_markers() -> None:
             assert "RECENT_LIMIT=5" in html
             assert "Show all (" in html
             assert "Show fewer" in html
+            assert "g.slice(0,RECENT_LIMIT)" in html and "g.length>RECENT_LIMIT" in html
         finally:
             _restore_home(prev)
 
