@@ -2,7 +2,8 @@
 
 Stdlib only. Config (JSON, deployer's own file, mounted read-only) maps repo name ->
 {"cmd": [argv...], "cwd": "/abs/path"} with optional pre-steps "backup"
-({"cmd": [argv...], "dir": "/abs/backup/root"}) and "rollback" ({"cmd": [argv...]}).
+({"cmd": [argv...], "dir": "/abs/backup/root"}) and "rollback" ({"cmd": [argv...]}), plus "rollback_run" ({"cmd": [argv...]}) which
+`POST /rollback/<repo>` runs on its own.
 Request bodies are never read, so nothing a caller sends can change what runs.
 Commands run as argv (no shell).
 
@@ -20,6 +21,12 @@ Commands run as argv (no shell).
                              if git cannot read HEAD at all).
                              timeout_s (clamped to the deployer's own cap) lets the per-repo
                              deploy.timeout_s reach the job.
+  POST /rollback/<repo>[?timeout_s=N]
+                             start the repo's allowlisted "rollback_run" cmd (starts the
+                             `:rollback` image after a failed health check). No body, no sha:
+                             only that fixed argv runs, in the repo's cwd, with no pre-steps and
+                             no HEAD check. 404 if the repo has no rollback_run, 409 if a job
+                             (deploy or rollback) is already running for the repo.
   GET  /deploys/<id>/status  status              -> {"id","repo","status","exit_code","reason"}
   GET  /deploys/<id>/log     stream log (chunked until the deploy finishes)
 Auth: `Authorization: Bearer <DEPLOYER_TOKEN>` on every request.
@@ -103,6 +110,12 @@ def load_allowlist(path: str, src_root: str = DEFAULT_SRC_ROOT,
             if not isinstance(rollback, dict):
                 raise ValueError(f"{name}: rollback must be a JSON object with cmd")
             entry["rollback"] = {"cmd": _check_cmd(rollback.get("cmd"), f"{name}: rollback.cmd")}
+        rollback_run = ent.get("rollback_run")
+        if rollback_run is not None:
+            if not isinstance(rollback_run, dict):
+                raise ValueError(f"{name}: rollback_run must be a JSON object with cmd")
+            entry["rollback_run"] = {"cmd": _check_cmd(rollback_run.get("cmd"),
+                                                       f"{name}: rollback_run.cmd")}
         out[name] = entry
     return out
 
@@ -128,17 +141,19 @@ class Deployer:
             return False
         return hmac.compare_digest(header[7:].encode(), self.token.encode())
 
-    def start(self, repo: str, sha: str, timeout_s: float | None = None) -> dict | None:
-        """Job dict; {'busy': id} if one is already running; None if repo not allowlisted."""
+    def start(self, repo: str, sha: str, timeout_s: float | None = None,
+              kind: str = "deploy") -> dict | None:
+        """Job dict; {'busy': id} if one is already running; None if repo not allowlisted
+        (or, for kind="rollback", has no rollback_run)."""
         ent = self.allowlist.get(repo)
-        if ent is None:
+        if ent is None or (kind == "rollback" and "rollback_run" not in ent):
             return None
         with self.lock:
             for j in self.jobs.values():
                 if j["repo"] == repo and j["status"] == "running":
                     return {"busy": j["id"]}
             jid = uuid.uuid4().hex
-            job = {"id": jid, "repo": repo, "sha": sha, "status": "running", "exit_code": None,
+            job = {"id": jid, "repo": repo, "sha": sha, "kind": kind, "status": "running", "exit_code": None,
                    "reason": None,
                    "timeout_s": (min(timeout_s, self.job_timeout_s)
                                  if timeout_s and timeout_s > 0 else self.job_timeout_s),
@@ -196,15 +211,20 @@ class Deployer:
 
                 base_env = {**os.environ, "EXPECTED_SHA": job["sha"]}
                 steps: list[tuple[str, str | None, list[str], dict[str, str]]] = []
-                backup = ent.get("backup")
+                is_rollback = job.get("kind") == "rollback"
+                backup = None if is_rollback else ent.get("backup")
                 if backup is not None:
                     bdir = os.path.join(backup["dir"], time.strftime("%Y-%m-%d"))
                     steps.append(("backup", "backup-failed", backup["cmd"],
                                   {**base_env, "BACKUP_DIR": bdir}))
-                rollback = ent.get("rollback")
+                rollback = None if is_rollback else ent.get("rollback")
                 if rollback is not None:
                     steps.append(("rollback", "rollback-tag-failed", rollback["cmd"], base_env))
-                steps.append(("deploy", None, ent["cmd"], base_env))
+                if is_rollback:
+                    steps.append(("rollback-run", "rollback-run-failed",
+                                  ent["rollback_run"]["cmd"], base_env))
+                else:
+                    steps.append(("deploy", None, ent["cmd"], base_env))
 
                 deadline = time.monotonic() + job["timeout_s"]
                 for idx, (step_name, fail_reason, step_cmd, step_env) in enumerate(steps):
@@ -235,6 +255,8 @@ class Deployer:
                         return
 
                 code = 0
+                if is_rollback:
+                    return  # no source to verify: the previous image is what runs
                 head, err = self._head(ent["cwd"])
                 if head is None:
                     log.write(f"\ndeployer: head-unreadable: {err}\n".encode())
@@ -301,9 +323,10 @@ def make_handler(d: Deployer):
                 return
             u = urllib.parse.urlsplit(self.path)
             m = re.fullmatch(r"/deploy/([^/]+)/([^/]+)", u.path)
-            if not m:
+            rb = re.fullmatch(r"/rollback/([^/]+)", u.path)
+            if not m and not rb:
                 return self._json(404, {"error": "not found"})
-            if not SHA_RE.match(m.group(2)):
+            if m and not SHA_RE.match(m.group(2)):
                 return self._json(400, {"error": "bad sha: need 40 lowercase hex characters"})
             t = None
             try:
@@ -313,9 +336,13 @@ def make_handler(d: Deployer):
                     raise ValueError
             except ValueError:
                 return self._json(400, {"error": "bad timeout_s"})
-            job = d.start(m.group(1), m.group(2), t)
+            if rb:
+                job = d.start(rb.group(1), "", t, kind="rollback")
+            else:
+                job = d.start(m.group(1), m.group(2), t)
             if job is None:
-                return self._json(404, {"error": "unknown repo"})
+                return self._json(404, {"error": "unknown repo or no rollback_run"
+                                        if rb else "unknown repo"})
             if "busy" in job:
                 return self._json(409, {"error": "deploy already running", "id": job["busy"]})
             self._json(202, d.public(job))

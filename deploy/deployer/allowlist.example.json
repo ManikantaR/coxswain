@@ -8,6 +8,9 @@
     },
     "rollback": {
       "cmd": ["docker", "tag", "example-app:latest", "example-app:rollback"]
+    },
+    "rollback_run": {
+      "cmd": ["sh", "-c", "docker tag example-app:rollback example-app:latest && docker compose up -d --no-build"]
     }
   }
 }

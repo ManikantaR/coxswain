@@ -186,7 +186,7 @@ check("deploy_task_async w/o URL → sync error", "not configured" in r.get("err
 
 # 5/6. real client against a fake deployer (the real deployer server, harmless commands)
 import threading  # noqa: E402
-from http.server import ThreadingHTTPServer  # noqa: E402
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer  # noqa: E402
 
 _here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_here, "..", "deploy", "deployer"))
@@ -275,6 +275,132 @@ os.environ["COXD_DEPLOYER_TOKEN"] = "wrong"
 rc, out = landed._stream_deploy("t6", "okrepo", 5, HEAD)
 check("bad token → rc 127", rc == 127)
 os.environ["COXD_DEPLOYER_TOKEN"] = "tok-test"
+
+# 6b. post-deploy health check + automatic rollback (#52)
+marker = os.path.join(root, "rollback-marker")
+allow.update({
+    "healthrepo": {"cmd": ["sh", "-c", "echo up"], "cwd": root,
+                   "rollback_run": {"cmd": ["sh", "-c", f"echo rolled >> {marker}"]}},
+    "sickrepo": {"cmd": ["sh", "-c", "echo up"], "cwd": root,
+                 "rollback_run": {"cmd": ["sh", "-c", f"echo rolled >> {marker}"]}},
+    "brokenrollrepo": {"cmd": ["sh", "-c", "echo up"], "cwd": root,
+                       "rollback_run": {"cmd": ["sh", "-c", "echo nope; exit 4"]}},
+    "norollbackrepo": {"cmd": ["sh", "-c", "echo up"], "cwd": root},
+})
+
+
+class _Health(BaseHTTPRequestHandler):
+    fail_first = 0  # answer 503 this many times, then 200
+    code_always = None
+    seen = 0
+
+    def do_GET(self):
+        type(self).seen += 1
+        code = self.code_always or (503 if type(self).seen <= type(self).fail_first else 200)
+        self.send_response(code)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, *a):
+        pass
+
+
+def health_server(fail_first=0, code_always=None):
+    h = type("H", (_Health,), {"fail_first": fail_first, "code_always": code_always, "seen": 0})
+    s = ThreadingHTTPServer(("127.0.0.1", 0), h)
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    return s, h, f"http://127.0.0.1:{s.server_address[1]}/health"
+
+
+def deploy_cfg(url, **kw):
+    return {"enabled": True, "command": "x", "gate_on_ci": False, "health_url": url,
+            "health_timeout_s": 5, "health_interval_s": 0.1, **kw}
+
+
+for r in ("healthrepo", "sickrepo", "brokenrollrepo", "norollbackrepo"):
+    registry.save(r, {"deploy": deploy_cfg("http://127.0.0.1:1/h")})
+
+real_poll = landed._poll_health
+polls: list = []
+poll_result = True
+landed._poll_health = lambda url, t, i: (polls.append((url, t, i)) or poll_result)  # type: ignore
+
+# healthy → deployed (healthy), baseline recorded, no rollback
+landed._deployed_sha_file("healthrepo").unlink(missing_ok=True)
+pings.clear()
+os.path.exists(marker) and os.remove(marker)
+r_h = landed.run_deploy(mk_repo("t8", "healthrepo"), "o/healthrepo", manual=True)
+ev = [e for e in store.events("t8") if e["kind"] == "deployed"]
+check("healthy → deployed, polled the configured URL",
+      r_h.get("ok") and len(ev) == 1 and "true" in json.dumps(ev[0]).lower()
+      and "deploy-rolled-back" not in kinds("t8") and polls[-1] == ("http://127.0.0.1:1/h", 5.0, 0.1)
+      and landed._last_deployed_sha("healthrepo") == HEAD and not os.path.exists(marker))
+
+# never healthy → rollback runs, reported, ping high, baseline untouched
+landed._record_deployed("sickrepo", "1" * 40)
+poll_result = False
+pings.clear()
+r_s = landed.run_deploy(mk_repo("t8b", "sickrepo"), "o/sickrepo", manual=True)
+ev = [e for e in store.events("t8b") if e["kind"] == "deploy-rolled-back"]
+check("never healthy → rollback ran and is reported",
+      r_s.get("error") == "deploy-rolled-back" and len(ev) == 1
+      and os.path.exists(marker) and open(marker).read().strip() == "rolled"
+      and "deployed" not in kinds("t8b") and "deploy-failed" not in kinds("t8b")
+      and ("coxd: deploy ROLLED BACK", "high") in pings
+      and landed._last_deployed_sha("sickrepo") == "1" * 40)
+
+# rollback command itself fails → deploy-failed + high ping
+pings.clear()
+r_b = landed.run_deploy(mk_repo("t8c", "brokenrollrepo"), "o/brokenrollrepo", manual=True)
+ev = [e for e in store.events("t8c") if e["kind"] == "deploy-failed"]
+check("rollback fails → deploy-failed, high ping, not rolled-back",
+      "error" in r_b and len(ev) == 1 and "production may be down" in json.dumps(ev[0])
+      and "deploy-rolled-back" not in kinds("t8c") and "deployed" not in kinds("t8c")
+      and any(p[1] == "high" for p in pings))
+
+# no rollback_run allowlisted → rollback refused (404) → deploy-failed
+r_n = landed.run_deploy(mk_repo("t8d", "norollbackrepo"), "o/norollbackrepo", manual=True)
+check("no rollback_run → deploy-failed",
+      "error" in r_n and "deploy-failed" in kinds("t8d") and "deployed" not in kinds("t8d"))
+
+# no health_url → unchanged: no poll at all
+polls.clear()
+registry.save("healthrepo", {"deploy": {"enabled": True, "command": "x", "gate_on_ci": False}})
+r_u = landed.run_deploy(mk_repo("t8e", "healthrepo"), "o/healthrepo", manual=True)
+ev = [e for e in store.events("t8e") if e["kind"] == "deployed"]
+check("no health_url → no poll, plain deployed event",
+      r_u.get("ok") and not polls and len(ev) == 1 and "healthy" not in json.dumps(ev[0]))
+landed._poll_health = real_poll  # type: ignore[assignment]
+
+# real polling against a local server
+s1, h1, u1 = health_server(fail_first=3)
+check("eventually healthy (503 x3 then 200) → True", real_poll(u1, 10, 0.1) and h1.seen == 4)
+s1.shutdown()
+s2, h2, u2 = health_server(code_always=500)
+t0 = _t.monotonic()
+check("always 500 → False after ~timeout", not real_poll(u2, 1, 0.2) and h2.seen >= 2
+      and _t.monotonic() - t0 < 4)
+s2.shutdown()
+check("connection refused → False", not real_poll("http://127.0.0.1:1/h", 0.3, 0.1))
+check("non-http URL refused", not real_poll("file:///etc/hostname", 1, 0.1)
+      and not real_poll("ftp://127.0.0.1/x", 1, 0.1) and not real_poll("", 1, 0.1))
+
+# end-to-end: real poll never healthy → rollback via the real deployer
+s3, h3, u3 = health_server(code_always=500)
+registry.save("sickrepo", {"deploy": deploy_cfg(u3, health_timeout_s=1, health_interval_s=0.2)})
+os.remove(marker)
+r_e = landed.run_deploy(mk_repo("t8f", "sickrepo"), "o/sickrepo", manual=True)
+check("e2e: 500s → deploy-rolled-back + rollback executed",
+      r_e.get("error") == "deploy-rolled-back" and os.path.exists(marker)
+      and "deploy-rolled-back" in kinds("t8f"))
+s3.shutdown()
+s4, h4, u4 = health_server(fail_first=2)
+registry.save("sickrepo", {"deploy": deploy_cfg(u4, health_timeout_s=5, health_interval_s=0.1)})
+os.remove(marker)
+r_e2 = landed.run_deploy(mk_repo("t8g", "sickrepo"), "o/sickrepo", manual=True)
+check("e2e: recovers in time → deployed, no rollback",
+      r_e2.get("ok") and "deployed" in kinds("t8g") and not os.path.exists(marker))
+s4.shutdown()
 
 # 7. a crash inside the background thread still lands a terminal deploy-failed event
 def boom(*a, **k):

@@ -214,7 +214,12 @@ def scout(repo_path: Path) -> dict:
                               "gate_on_ci": True, "branch": "main",
                               # Dir names; a merge touching any path under one is never
                               # deployed unattended (#53).
-                              "migration_dirs": ["migrations", "alembic"]},
+                              "migration_dirs": ["migrations", "alembic"],
+                              # Post-deploy health check (landed.py): GET until 2xx or
+                              # health_timeout_s, else start the deployer's `:rollback`
+                              # image. None = no check.
+                              "health_url": None, "health_timeout_s": 120,
+                              "health_interval_s": 5},
                    # Paths whose change forces a RED greenlight (read every line).
                    # Secrets/migrations by default; add the repo's sacred code per-repo.
                    # Document repos: new files matching data_globs outside fixture_dir

@@ -227,6 +227,12 @@ internal `deployer-internal` network. It is behind a compose profile, so plain
      first deploy where no image is running yet, `docker tag` fails; wrap it in
      `["sh", "-c", "docker tag example-app:latest example-app:rollback || true"]` if you want
      first deploys to proceed.
+   - `rollback_run`: `{"cmd": [argv...]}`. Not a pre-step: run alone by `POST /rollback/<repo>`
+     (no body, no sha) when coxd's post-deploy health check never goes healthy (set the repo's
+     `deploy.health_url`, plus optional `health_timeout_s` / `health_interval_s`, in coxd's
+     registry). It should start the `:rollback` image. coxd then records `deploy-rolled-back`
+     and pings; if this command fails coxd records `deploy-failed` instead. A repo without it
+     gets a 404 and coxd reports `deploy-failed` ("rollback failed").
    The command must sync to `$EXPECTED_SHA` before building; the deployer only verifies HEAD
    afterwards (a stale tree fails the job). If the checkout is owned by another uid, add
    `-c safe.directory=<cwd>` to the git calls in the command as well.
