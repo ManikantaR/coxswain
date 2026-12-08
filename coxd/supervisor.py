@@ -283,6 +283,10 @@ async def _cleanup_loop(concurrency: int = 2) -> None:
                 await asyncio.to_thread(automerge.sweep)
             except Exception as e:  # noqa: BLE001 - one bad sweep must not break cleanup
                 print(f"automerge sweep failed: {e}")
+            try:
+                await asyncio.to_thread(landed.check_reverts)
+            except Exception as e:  # noqa: BLE001 - revert watch must not break cleanup
+                print(f"revert check failed: {e}")
             await asyncio.to_thread(agy_handoff.scan)  # new head on a coxd-agy/<id> branch?
             await asyncio.to_thread(agy_handoff.notify_queue)
             await asyncio.to_thread(rebase.process_pending, lambda: len(_running), concurrency)

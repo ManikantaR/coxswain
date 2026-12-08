@@ -100,6 +100,18 @@ def demote_auto_merge(repo_name: str) -> bool:
         return True
 
 
+def demote_to_manual(repo_name: str) -> bool:
+    """proposed|auto → manual (a coxd PR was reverted: trust lost). True only on the
+    transition; unknown repos and repos already at `manual` return False."""
+    with _level_lock:
+        entry = load(repo_name)
+        if entry is None or merge_level(repo_name) not in ("proposed", "auto"):
+            return False
+        entry["merge_level"] = "manual"
+        save(repo_name, entry)
+        return True
+
+
 def daily_cost_cap(repo_name: str) -> float | None:
     """Optional per-repo USD/day cap from the registry; None (default) = no cap."""
     entry = load(repo_name) or {}

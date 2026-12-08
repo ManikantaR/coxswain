@@ -585,6 +585,65 @@ def _deploy_bg(t: dict, slug: str, *, manual: bool, sha: str | None = None) -> b
     return True
 
 
+# GitHub's revert button titles the commit `Revert "<original subject> (#N)"` (+ ` (#M)`
+# for the revert PR itself); N is the reverted PR.
+_REVERT_RE = re.compile(r'^Revert ".*\(#(\d+)\)"')
+
+
+def _recent_reverts(slug: str) -> dict[str, str]:
+    """{reverted PR number: revert commit sha} from the latest commits on the repo's
+    default branch. Fails closed to {} on any gh/parse error."""
+    try:
+        r = _run(["gh", "api", f"repos/{slug}/commits?per_page=50", "--jq",
+                  ".[] | {sha: .sha, msg: .commit.message}"])
+        if r.returncode != 0:
+            return {}
+        out: dict[str, str] = {}
+        for line in r.stdout.splitlines():
+            if not line.strip():
+                continue
+            c = json.loads(line)
+            subject = str(c.get("msg") or "").split("\n", 1)[0]
+            m = _REVERT_RE.match(subject)
+            if m:
+                out.setdefault(m.group(1), str(c.get("sha") or ""))
+        return out
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def check_reverts() -> None:
+    """One pass: if a PR coxd landed was later reverted on the default branch, trust is
+    gone — drop the repo to `manual`, zero its streak and ping. Only tasks in the store
+    count, so reverts of human PRs are ignored. Idempotent via a `revert-detected` event."""
+    reverts_by_slug: dict[str, dict[str, str]] = {}
+    for t in store.list_tasks():
+        if t["state"] != "landed" or not t["pr_url"] or not t["repo_path"]:
+            continue
+        try:
+            slug = ci_triage.repo_slug(t["repo_path"])
+            if not slug:
+                continue
+            if slug not in reverts_by_slug:
+                reverts_by_slug[slug] = _recent_reverts(slug)
+            pr_number = t["pr_url"].rstrip("/").rsplit("/", 1)[-1]
+            sha = reverts_by_slug[slug].get(pr_number)
+            if sha is None:
+                continue
+            if any(e["kind"] == "revert-detected" for e in store.events(t["id"])):
+                continue
+            registry.demote_to_manual(t["repo"])
+            store.reset_streak(t["repo"])
+            store.append_event(t["id"], "revert-detected",
+                               {"pr_url": t["pr_url"], "revert_sha": sha})
+            notify.notify_async(
+                "coxd: revert detected — auto-merge off",
+                f"{t['repo']}: PR #{pr_number} was reverted; merge level reset to manual.",
+                "high")
+        except Exception as e:  # noqa: BLE001 - one bad task must not block the rest
+            print(f"revert check failed for {t.get('id')}: {e}")
+
+
 def check_and_cleanup_merged() -> None:
     """One pass: for every pr_ready (or needs_human-with-a-PR) task, check if its PR
     merged; if so, clean up. A needs_human task whose PR the human merged by hand
