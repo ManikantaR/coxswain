@@ -35,6 +35,27 @@ def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
 
 
+async def _salvage_and_continue(task_id: str, t: dict, remote: str,
+                                main_sha: str, emit) -> str | None:
+    """Merge agy's pushed commits with `main_sha` and hand off to `_agy_continue`."""
+    res = await asyncio.to_thread(agy_handoff.salvage_remote_branch, t, main_sha)
+    if res == "conflict":
+        return _terminal(task_id, "needs_human", "agy-salvage-conflict")
+    if res == "error":
+        return _terminal(task_id, "needs_human", "agy-salvage-error")
+    if res == "none":
+        return None
+    # Note: after a salvage `base_sha`/`plan_md` keep their pre-replan values and no `plan`
+    # event is written; `agy-salvaged` clears `replan_pending` instead. That is safe because
+    # the remote head now differs from `base_sha`, so `refresh_unblocked` leaves the branch alone.
+    emit("agy-salvaged", {
+        "remote": remote,
+        "main": main_sha,
+        "branch": f"{AGY_BRANCH_PREFIX}{task_id}",
+    })
+    return await _agy_continue(task_id, t, emit)
+
+
 async def _plan_and_hand_off(task_id: str, t: dict, emit) -> str:
     """agy-handoff lane: a read-only Claude plan, then a `coxd-agy/<id>` branch on the
     remote cut from the base SHA, then park at waiting_agy for the human. coxd never
@@ -46,12 +67,18 @@ async def _plan_and_hand_off(task_id: str, t: dict, emit) -> str:
     emit("config", cfg)
     replan = bool(t.get("plan_md")) and agy_handoff.replan_pending(task_id)
     old_base = t.get("base_sha")
+    main_sha: str | None = None
     if replan:  # planned files changed on main: re-plan against current main
         if repo_path is None or not old_base:
             return _terminal(task_id, "needs_human", "agy-base-error")
         main_sha = await asyncio.to_thread(agy_handoff.default_branch_sha, str(repo_path))
         if not main_sha:
             return _terminal(task_id, "needs_human", "agy-base-error")
+        remote = await asyncio.to_thread(agy_handoff.remote_head, str(repo_path), task_id)
+        if remote and remote != old_base:
+            salvaged = await _salvage_and_continue(task_id, t, remote, main_sha, emit)
+            if salvaged is not None:
+                return salvaged
         rs = await asyncio.to_thread(sandbox.run_in_worktree,
                                      ["git", "reset", "--hard", main_sha], wt)
         if rs.returncode != 0:
@@ -70,10 +97,20 @@ async def _plan_and_hand_off(task_id: str, t: dict, emit) -> str:
     branch = f"{AGY_BRANCH_PREFIX}{task_id}"
     if repo_path is None:
         return _terminal(task_id, "needs_human", "agy-push-error")
+    lease_base = old_base
+    if replan and main_sha:
+        remote = await asyncio.to_thread(agy_handoff.remote_head, str(repo_path), task_id)
+        if remote and remote != old_base:
+            salvaged = await _salvage_and_continue(task_id, t, remote, main_sha, emit)
+            if salvaged is not None:
+                return salvaged
+            # "none": the remote head is already contained in our HEAD, so nothing to
+            # preserve; lease against what is actually there instead of the stale base.
+            lease_base = remote
     # From the main checkout (as ship.py does), a bare SHA -> new remote branch.
     push_args = ["push", "origin", f"{sha}:refs/heads/{branch}"]
     if replan:  # the branch exists at the old base: move it, guarded by a lease
-        push_args.insert(1, f"--force-with-lease=refs/heads/{branch}:{old_base}")
+        push_args.insert(1, f"--force-with-lease=refs/heads/{branch}:{lease_base}")
     push = await asyncio.to_thread(_git, repo_path, *push_args)
     if push.returncode != 0:
         emit("agy-error", {"stage": "push", "err": push.stderr[-300:]})
@@ -453,6 +490,8 @@ async def _ship_tail(task_id: str, wt: Path, emit) -> str:
                 rb_outcome = await asyncio.to_thread(rebase.rebase_ci_watching, task_id)
                 emit("ci-rebase", {"outcome": rb_outcome})
                 if rb_outcome == "rebased":
+                    # Post-rebase triage must not re-enter the rebase (one attempt only);
+                    # a second "conflict" falls through to needs_human below.
                     ci_outcome, detail = await asyncio.to_thread(
                         ci_triage.watch_and_triage, url, slug, wt, False)
                     emit("ci-triage", {"outcome": ci_outcome, "detail": detail})

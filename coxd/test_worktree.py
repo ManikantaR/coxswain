@@ -91,6 +91,57 @@ def main() -> int:
     fails += not (outside and (wt3 / "f.txt").exists())
     print("COXD_WORKTREES set → worktree outside home:", outside)
 
+    demo = _repo(root, "demo-repo")
+    events: list[tuple[str, Path]] = []
+    orig_harden = worktree.gitperms.harden
+    orig_run = worktree.subprocess.run
+
+    def _recording_harden(repo_path: Path, *args, **kwargs):
+        events.append(("harden", Path(repo_path)))
+        return orig_harden(repo_path, *args, **kwargs)
+
+    def _recording_run(cmd, *args, **kwargs):
+        if isinstance(cmd, list) and cmd[:3] == ["git", "worktree", "add"]:
+            events.append(("worktree_add", Path(kwargs["cwd"])))
+        return orig_run(cmd, *args, **kwargs)
+
+    worktree.gitperms.harden = _recording_harden
+    worktree.subprocess.run = _recording_run
+    try:
+        wt_demo = worktree.create(demo, "task-test-1")
+    finally:
+        worktree.gitperms.harden = orig_harden
+        worktree.subprocess.run = orig_run
+
+    harden_calls = [p for kind, p in events if kind == "harden"]
+    wt_indices = [i for i, (kind, _) in enumerate(events) if kind == "worktree_add"]
+    harden_indices = [i for i, (kind, _) in enumerate(events) if kind == "harden"]
+    order_ok = (
+        (wt_demo / "f.txt").exists()
+        and harden_calls == [demo]
+        and len(wt_indices) == 1
+        and harden_indices[0] < wt_indices[0]
+    )
+    fails += not order_ok
+    print("harden called once before git worktree add:", order_ok)
+
+    if os.geteuid() != 0:
+        runner_calls: list = []
+        saved_worker = os.environ.get("COXD_WORKER_USER")
+        os.environ["COXD_WORKER_USER"] = "workerx"
+        try:
+            ran = worktree.gitperms.harden(
+                demo, runner=lambda *a, **kw: runner_calls.append(a)
+            )
+        finally:
+            if saved_worker is None:
+                os.environ.pop("COXD_WORKER_USER", None)
+            else:
+                os.environ["COXD_WORKER_USER"] = saved_worker
+        non_root_ok = (ran is False) and (runner_calls == [])
+        fails += not non_root_ok
+        print("non-root → runner not invoked:", non_root_ok)
+
     print("OK" if not fails else f"{fails} FAILED")
     return 1 if fails else 0
 

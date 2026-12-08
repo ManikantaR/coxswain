@@ -96,19 +96,6 @@ quota.RESUME_BUFFER_S = 0
 quota.random.uniform = lambda a, b: 0
 
 
-async def run_for(seconds: float) -> None:
-    t = asyncio.create_task(supervisor._runner(1, "w", "r", "medium"))
-    await asyncio.sleep(seconds)
-    t.cancel()
-    try:
-        await t
-    except asyncio.CancelledError:
-        pass
-
-
-asyncio.run(run_for(1.5))
-check("q1 parked", store.get_task("q1")["state"] == "waiting_quota")
-check("q2 NOT started while blocked", ("run", "q2") not in calls)
 async def run_until(pred, timeout: float) -> None:
     t = asyncio.create_task(supervisor._runner(1, "w", "r", "medium"))
     end = time.monotonic() + timeout
@@ -121,6 +108,9 @@ async def run_until(pred, timeout: float) -> None:
         pass
 
 
+asyncio.run(run_until(lambda: store.get_task("q1")["state"] == "waiting_quota", 30))
+check("q1 parked", store.get_task("q1")["state"] == "waiting_quota")
+check("q2 NOT started while blocked", ("run", "q2") not in calls)
 asyncio.run(run_until(lambda: ("run", "q2") in calls, 30))
 check("q1 resumed its session after reset", ("resume", "q1", True) in calls)
 check("q2 ran after the block lifted", ("run", "q2") in calls)

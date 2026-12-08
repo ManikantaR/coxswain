@@ -63,7 +63,9 @@ services:
       COXD_OWNER_USER: ${COXD_OWNER_USER:-}
       COXD_PROXY_SECRET: ${COXD_PROXY_SECRET:-}
     tmpfs:
-      - /tmp/coxd:size=2g,mode=1777
+      # exec: docker mounts tmpfs noexec by default, but tests write and run stub scripts in
+      # TMPDIR. Not a new power: workers can already run files from /work.
+      - /tmp/coxd:size=2g,mode=1777,exec
     volumes:
       - coxd-data:/data/coxswain     # sqlite store + per-repo registry (persistent)
       - claude-creds:/home/coxw/.claude   # `claude login` (as coxw) writes the Pro-subscription creds here

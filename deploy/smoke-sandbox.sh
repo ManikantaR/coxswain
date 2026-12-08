@@ -48,6 +48,9 @@ denied ls /root
 [ -d /volume1/docker ] && bad "/volume1/docker is mounted" || ok "no /volume1/docker"
 allowed sh -c 'touch /work/.probe && rm /work/.probe'
 allowed test -r "/home/$u/.claude"
+[ "$(stat -c '%U:%G' /work)" = "$u:$u" ] && ok "/work owned by $u:$u" || bad "/work not owned by $u:$u"
+badwork=$(find /work -maxdepth 2 \( ! -user "$u" -o ! -group "$u" \) 2>/dev/null | head -n 1)
+[ -z "$badwork" ] && ok "/work entries owned by $u:$u" || bad "/work entry wrong owner: $badwork"
 # Disk-write cut (#206): shared caches must be writable by the worker and on the same
 # filesystem as /work (hard-links), and the worker TMPDIR must be a tmpfs (no disk fsyncs).
 cache="${COXD_CACHE_DIR:-/work/.cache}"
@@ -56,6 +59,8 @@ allowed sh -c "touch $cache/pnpm-store/.probe && rm $cache/pnpm-store/.probe"
 allowed sh -c "touch $cache/pip/.probe && rm $cache/pip/.probe"
 allowed sh -c "touch $cache/uv/.probe && rm $cache/uv/.probe"
 allowed sh -c "touch $tmp/.probe && rm $tmp/.probe"
+# Tests write and run stub scripts in TMPDIR; a noexec tmpfs turns every gate red.
+allowed sh -c "printf '#!/bin/sh\\nexit 0\\n' > $tmp/.probe.sh && chmod +x $tmp/.probe.sh && $tmp/.probe.sh; rc=\$?; rm -f $tmp/.probe.sh; exit \$rc"
 [ "$(stat -c %d "$cache")" = "$(stat -c %d /work)" ] && ok "cache dir on the same device as /work" || bad "cache dir is NOT on the /work device (hard-links would copy)"
 [ "$(stat -f -c %T "$tmp")" = "tmpfs" ] && ok "worker TMPDIR is tmpfs" || bad "worker TMPDIR $tmp is not tmpfs"
 [ "$(as id -u)" = "$(id -u "$u")" ] && ok "worker uid is $(id -u "$u")" || bad "uid switch failed"
