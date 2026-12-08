@@ -87,6 +87,7 @@ def test_empty_queue_and_claude_lane_unchanged() -> None:
         EXISTING_ROW_KEYS.issubset(set(crow.keys()))
         and set(crow.keys()) - EXISTING_ROW_KEYS <= {
             "agy_wait", "ci_parity", "title", "status_text", "issue_num", "automerge_at",
+            "archived_at", "archive_kind",
         },
     )
     check(
