@@ -2,8 +2,8 @@
 
 Stdlib only. Config (JSON, deployer's own file, mounted read-only) maps repo name ->
 {"cmd": [argv...], "cwd": "/abs/path"} with optional pre-steps "backup"
-({"cmd": [argv...], "dir": "/abs/backup/root"}) and "rollback" ({"cmd": [argv...]}), plus "rollback_run" ({"cmd": [argv...]}) which
-`POST /rollback/<repo>` runs on its own.
+({"cmd": [argv...], "dir": "/abs/backup/root"}) and "rollback" ({"cmd": [argv...]}), plus
+"rollback_run" ({"cmd": [argv...]}) which `POST /rollback/<repo>` runs on its own.
 Request bodies are never read, so nothing a caller sends can change what runs.
 Commands run as argv (no shell).
 
@@ -153,8 +153,8 @@ class Deployer:
                 if j["repo"] == repo and j["status"] == "running":
                     return {"busy": j["id"]}
             jid = uuid.uuid4().hex
-            job = {"id": jid, "repo": repo, "sha": sha, "kind": kind, "status": "running", "exit_code": None,
-                   "reason": None,
+            job = {"id": jid, "repo": repo, "sha": sha, "kind": kind, "status": "running",
+                   "exit_code": None, "reason": None,
                    "timeout_s": (min(timeout_s, self.job_timeout_s)
                                  if timeout_s and timeout_s > 0 else self.job_timeout_s),
                    "log": os.path.join(self.log_dir, jid + ".log")}

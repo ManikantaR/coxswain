@@ -333,7 +333,8 @@ r_h = landed.run_deploy(mk_repo("t8", "healthrepo"), "o/healthrepo", manual=True
 ev = [e for e in store.events("t8") if e["kind"] == "deployed"]
 check("healthy → deployed, polled the configured URL",
       r_h.get("ok") and len(ev) == 1 and "true" in json.dumps(ev[0]).lower()
-      and "deploy-rolled-back" not in kinds("t8") and polls[-1] == ("http://127.0.0.1:1/h", 5.0, 0.1)
+      and "deploy-rolled-back" not in kinds("t8")
+      and polls[-1] == ("http://127.0.0.1:1/h", 5.0, 0.1)
       and landed._last_deployed_sha("healthrepo") == HEAD and not os.path.exists(marker))
 
 # never healthy → rollback runs, reported, ping high, baseline untouched
