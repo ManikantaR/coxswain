@@ -27,7 +27,10 @@ COMMIT_NOTE = (
 )
 
 
-def _run_case(tid: str, *, counts: list[int | None], dirty: bool, worker_commits: bool = False):
+def _run_case(
+    tid: str, *, counts: list[int | None], dirty: bool, worker_commits: bool = False,
+    empty_diff: bool = False,
+):
     """Run `_gate_review_ship` with stubbed git/gate/worker/review/ship."""
     saved = [
         (o, a, getattr(o, a))
@@ -65,6 +68,8 @@ def _run_case(tid: str, *, counts: list[int | None], dirty: bool, worker_commits
         if cmd[:2] == ["git", "status"]:
             out = " M widget.py\n" if state["dirty"] else ""
             return SimpleNamespace(returncode=0, stdout=out, stderr="")
+        if cmd[:3] == ["git", "diff", "--quiet"]:
+            return SimpleNamespace(returncode=0 if empty_diff else 1, stdout="", stderr="")
         return SimpleNamespace(returncode=1, stdout="", stderr="")
 
     def fake_gate(wt, entry):
@@ -199,6 +204,16 @@ def test_triage_no_changes_entry():
         "The worker made no changes. Check the issue is still needed, "
         "then Resume with a note or Archive."
     )
+
+
+def test_empty_diff_stops_before_review():
+    res, t, _, gates, workers, reviews, shipped = _run_case(
+        "nc-empty", counts=[1], dirty=False, empty_diff=True
+    )
+    assert len(gates) == 1
+    assert workers == []
+    assert res == "needs_human" and t["reason"] == "empty-diff"
+    assert reviews == [] and shipped == []
 
 
 if __name__ == "__main__":

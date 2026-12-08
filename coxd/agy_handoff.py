@@ -892,10 +892,7 @@ def replan_skipped_pending(task_id: str) -> bool:
     return pending
 
 
-def default_branch_sha(repo_path: str) -> str | None:
-    """Fetch origin in the main checkout and return the SHA of its default branch
-    (origin/HEAD, falling back to origin/main), or None on any failure."""
-    cwd = Path(repo_path)
+def _fetch_default_sha(cwd: Path) -> str | None:
     try:
         if _git(cwd, "fetch", "origin").returncode != 0:
             return None
@@ -906,6 +903,50 @@ def default_branch_sha(repo_path: str) -> str | None:
         return None
     sha = r.stdout.strip()
     return sha if r.returncode == 0 and _SHA.match(sha) else None
+
+
+def default_branch_sha(repo_path: str) -> str | None:
+    """Fetch origin in the main checkout and return the SHA of its default branch
+    (origin/HEAD, falling back to origin/main), or None on any failure."""
+    return _fetch_default_sha(Path(repo_path))
+
+
+def _check_agy_work(repo_path: str, remote_sha: str,
+                    main_ref_or_sha: str | None = None) -> bool | None:
+    """Check whether `remote_sha` has commits not reachable from `main_ref_or_sha`
+    (or origin's default branch). Returns False if ancestor ("no work yet"),
+    True if not ancestor ("agy has work"), or None on any git/fetch error."""
+    if not repo_path or not remote_sha:
+        return None
+    cwd = Path(repo_path)
+    if main_ref_or_sha:
+        try:
+            if _git(cwd, "fetch", "origin").returncode != 0:
+                return None
+        except (OSError, subprocess.SubprocessError):
+            return None
+        target = main_ref_or_sha
+    else:
+        target = _fetch_default_sha(cwd)
+        if not target:
+            return None
+    try:
+        anc = _git(cwd, "merge-base", "--is-ancestor", remote_sha, target)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if anc.returncode == 0:
+        return False
+    if anc.returncode == 1:
+        return True
+    return None
+
+
+def has_agy_work(repo_path: str, remote_sha: str,
+                 main_ref_or_sha: str | None = None) -> bool:
+    """True when `remote_sha` has commits not reachable from `main_ref_or_sha`
+    (or origin's default branch). Fails safe (returns True) on error."""
+    res = _check_agy_work(repo_path, remote_sha, main_ref_or_sha)
+    return True if res is None else res
 
 
 def refresh_unblocked(task: dict, now: float | None = None) -> str:
@@ -997,6 +1038,11 @@ def salvage_remote_branch(task: dict, main_sha: str) -> str:
         return "error"
     if fetch.returncode != 0:
         return "error"
+    work = _check_agy_work(repo_path, remote, main_sha)
+    if work is False:
+        return "none"
+    if work is None:
+        return "error"
     try:
         anc = sandbox.run_in_worktree(
             ["git", "merge-base", "--is-ancestor", remote, "HEAD"], wt)
@@ -1069,6 +1115,8 @@ def scan() -> list[str]:
         sha = remote_head(t["repo_path"], t["id"])
         if not sha or sha == last_seen(t):
             continue
+        if not has_agy_work(t["repo_path"], sha):
+            continue
         if store.cas_state(t["id"], "waiting_agy", "queued", AGY_PICKUP):
             store.append_event(t["id"], "agy-head", {"sha": sha})
             queued.append(t["id"])
@@ -1077,14 +1125,19 @@ def scan() -> list[str]:
 
 def fetch_into_worktree(task: dict) -> str | None:
     """Fetch the agy branch head (from the main checkout, which holds the creds) and
-    point the task worktree at it. Records a newer head if the branch moved."""
-    sha = remote_head(task["repo_path"], task["id"])
+    point the task worktree at it. Refuses heads that are ancestors of main."""
+    repo_path = task.get("repo_path")
+    if not repo_path:
+        return None
+    sha = remote_head(repo_path, task["id"])
     if not sha:
         return None
     ref = f"refs/remotes/origin/{BRANCH_PREFIX}{task['id']}"
-    f = _git(Path(task["repo_path"]), "fetch", "origin",
+    f = _git(Path(repo_path), "fetch", "origin",
              f"+refs/heads/{BRANCH_PREFIX}{task['id']}:{ref}")
     if f.returncode != 0:
+        return None
+    if not has_agy_work(repo_path, sha):
         return None
     if sha != last_seen(task):
         store.append_event(task["id"], "agy-head", {"sha": sha})
