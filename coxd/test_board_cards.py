@@ -5,10 +5,15 @@
 """
 from __future__ import annotations
 
+import json
 import os
+import re
+import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -220,7 +225,7 @@ def test_landed_compact_card_and_badge_markers() -> None:
     assert "PR merged into main" in html
     badge_line = html.split("const BADGE=")[1].split("\n")[0]
     assert "✓ merged" not in badge_line
-    assert "data-mode=archive" in html and "gbtn arb" in html
+    assert "data-mode=archive" in html and "gbtn arb" not in html
     ck_line = html.split("function cardKey")[1].split("\n")[0]
     assert "t.merged_at" in ck_line and "t.deployed_at" in ck_line and "t.pr_url" in ck_line
     sig_seg = html.split("const k=JSON.stringify")[1].split("\n")[0]
@@ -349,6 +354,136 @@ def test_overflow_menu_and_css_markers() -> None:
     assert ".card.one{" in html
     assert ".gbtn{" in html
     assert ".ovf{" in html and ".ovm{" in html
+
+
+def test_archive_api_rules() -> None:
+    with tempfile.TemporaryDirectory(prefix="coxd-cards-arch-api-") as td:
+        prev = _fresh_home(Path(td))
+        try:
+            store.create_task("task-test-pr", "demo-repo-test", "PR ready", "/tmp/wt-pr")
+            store.set_state("task-test-pr", "pr_ready")
+            store.create_task("task-test-nh", "demo-repo-test", "Needs human", "/tmp/wt-nh")
+            store.set_state("task-test-nh", "needs_human", "gate-red")
+            store.create_task("task-test-land", "demo-repo-test", "Landed", "/tmp/wt-land")
+            store.set_state("task-test-land", "landed", "merged")
+
+            client = TestClient(board.app, base_url="http://localhost:8791")
+
+            r_pr = client.post("/api/task/task-test-pr/archive")
+            assert r_pr.status_code == 400
+            assert "close the PR instead" in r_pr.json()["error"]
+            pr_row = store.get_task("task-test-pr")
+            assert pr_row is not None and not pr_row.get("archived_at")
+
+            r_nh = client.post("/api/task/task-test-nh/archive")
+            assert r_nh.status_code == 200 and r_nh.json() == {"ok": True}
+            nh_row = store.get_task("task-test-nh")
+            assert nh_row is not None and nh_row.get("archived_at") is not None
+
+            r_land = client.post("/api/task/task-test-land/archive")
+            assert r_land.status_code == 200 and r_land.json() == {"ok": True}
+
+            r_404 = client.post("/api/task/task-test-missing/archive")
+            assert r_404.status_code == 404
+        finally:
+            _restore_home(prev)
+
+
+def test_archive_payload_metadata_and_tab_visibility() -> None:
+    with tempfile.TemporaryDirectory(prefix="coxd-cards-arch-meta-") as td:
+        prev = _fresh_home(Path(td))
+        try:
+            store.create_task("task-test-manual", "demo-repo-test", "Manual", "/tmp/wt-m")
+            store.set_state("task-test-manual", "needs_human", "review-findings")
+            store.archive_task("task-test-manual")
+
+            store.create_task("task-test-auto", "demo-repo-test", "Auto", "/tmp/wt-a")
+            store.set_state("task-test-auto", "landed", "merged")
+            old_ts = time.time() - (store.ARCHIVE_DAYS + 3) * 86400
+            with store._conn() as conn:
+                conn.execute("UPDATE tasks SET updated=? WHERE id=?", (old_ts, "task-test-auto"))
+
+            store.create_task("task-test-pr-open", "demo-repo-test", "Open PR", "/tmp/wt-p")
+            store.set_state("task-test-pr-open", "pr_ready")
+
+            store.create_task("task-test-nh-open", "demo-repo-test", "Needs you", "/tmp/wt-n")
+            store.set_state("task-test-nh-open", "needs_human", "gate-red")
+
+            default_p = board._tasks_payload()
+            default_ids = {r["id"] for r in default_p["tasks"]}
+            assert "task-test-manual" not in default_ids
+            assert "task-test-auto" not in default_ids
+            assert "task-test-pr-open" in default_ids
+            assert "task-test-nh-open" in default_ids
+            assert default_p["archived"] == 2
+
+            all_p = board._tasks_payload(show_archived=True)
+            by_id = {r["id"]: r for r in all_p["tasks"]}
+
+            r_man = by_id["task-test-manual"]
+            assert r_man["archived"] is True
+            assert r_man["archive_kind"] == "manual"
+            assert r_man["archived_at"] is not None
+
+            r_auto = by_id["task-test-auto"]
+            assert r_auto["archived"] is True
+            assert r_auto["archive_kind"] == "auto"
+            assert r_auto["archived_at"] is None
+            assert abs(r_auto["archive_at_est"] - (old_ts + store.ARCHIVE_DAYS * 86400)) < 1e-6
+
+            r_pr = by_id["task-test-pr-open"]
+            assert r_pr["archived"] is False
+            assert r_pr["archive_kind"] is None
+            assert r_pr["archived_at"] is None
+            assert r_pr["archivable"] is False
+
+            r_nh = by_id["task-test-nh-open"]
+            assert r_nh["archived"] is False
+            assert r_nh["archive_kind"] is None
+            assert r_nh["archivable"] is True
+        finally:
+            _restore_home(prev)
+
+
+def test_safer_archive_html_and_archived_tab_js() -> None:
+    html = board._HTML
+    assert (
+        "Archiving stops coxd resuming and reminding you about this task. Archive?" in html
+    )
+    assert "==='needs_human'" in html
+    assert "showToast('Archived.','Undo'" in html
+    assert "8000" in html
+    assert "/unarchive" in html
+    assert "v-archived" in html
+    assert "data-view=archived" in html
+    assert "tb-archived" in html
+    assert "gbtn arb" not in html
+
+    ck_line = html.split("function cardKey")[1].split("\n")[0]
+    assert "t.archived_at" in ck_line and "t.archive_kind" in ck_line
+
+    m = re.search(r"^function archivedRows\(.*$", html, re.M)
+    assert m is not None
+    assert "t.archived" in m.group(0)
+
+    node = shutil.which("node")
+    if node:
+        js = (
+            m.group(0)
+            + "\nconst rows=archivedRows(["
+            + "{id:'task-test-open',archived:false,archived_at:999},"
+            + "{id:'task-test-old',archived:true,archive_kind:'auto',archive_at_est:100},"
+            + "{id:'task-test-new',archived:true,archive_kind:'manual',archived_at:300},"
+            + "{id:'task-test-mid',archived:true,archive_kind:'auto',archive_at_est:200}"
+            + "]);console.log(JSON.stringify(rows.map(r=>r.id)));"
+        )
+        res = subprocess.run([node, "-e", js], capture_output=True, text=True, timeout=30)
+        assert res.returncode == 0, res.stderr
+        assert json.loads(res.stdout) == [
+            "task-test-new",
+            "task-test-mid",
+            "task-test-old",
+        ]
 
 
 if __name__ == "__main__":
