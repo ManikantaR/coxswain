@@ -286,10 +286,9 @@ def test_deploy_in_flight_does_not_cover_later_merge() -> None:
             rows = {r["id"]: r for r in board._tasks_payload()["tasks"]}
             b_merged = float(rows["task-test-b"]["merged_at"])
             with store._conn() as conn:  # deploy started before B merged, finished after
-                conn.execute("UPDATE events SET ts=? WHERE task_id='task-test-a' AND kind='deploy-start'",
-                             (b_merged - 30.0,))
-                conn.execute("UPDATE events SET ts=? WHERE task_id='task-test-a' AND kind='deployed'",
-                             (b_merged + 30.0,))
+                upd = "UPDATE events SET ts=? WHERE task_id='task-test-a' AND kind=?"
+                conn.execute(upd, (b_merged - 30.0, "deploy-start"))
+                conn.execute(upd, (b_merged + 30.0, "deployed"))
             rows = {r["id"]: r for r in board._tasks_payload()["tasks"]}
             assert rows["task-test-b"]["deployable"] is True
             assert rows["task-test-b"]["last_deploy_at"] == b_merged - 30.0
