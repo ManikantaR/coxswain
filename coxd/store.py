@@ -358,6 +358,15 @@ def approve_auto_merge(repo: str) -> bool:
     return registry.approve_auto_merge(repo)
 
 
+def reset_streak(repo: str) -> None:
+    """Zero the repo's current clean streak; best_streak is history and is kept."""
+    with _conn() as c:
+        c.execute(
+            "INSERT INTO repo_streaks(repo,clean_streak,best_streak,updated) VALUES(?,0,0,?) "
+            "ON CONFLICT(repo) DO UPDATE SET clean_streak=0, updated=excluded.updated",
+            (repo, time.time()))
+
+
 def record_merge(repo: str, clean: bool, task_id: str | None = None) -> int:
     """A clean merge bumps the repo's streak; any non-clean merge resets it to 0.
     With task_id it is idempotent: the dedupe check, the counter update and the
