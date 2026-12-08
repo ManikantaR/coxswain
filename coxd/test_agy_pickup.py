@@ -389,5 +389,77 @@ store.create_task("ready-1", "widgets", "b", "/wt", repo_path=str(repo))
 store.set_state("ready-1", "waiting_agy")
 check("non-agy lane ignored by scan", "ready-1" not in agy_handoff.scan())
 
+# ---- ancestor-of-main remote head is ignored by scan and pickup -------------------------
+t10 = new_agy_task()
+base10 = store.get_task(t10)["base_sha"]
+git(human, "fetch", "origin")
+git(human, "checkout", "-B", "m-adv", "origin/main")
+(human / "m1.py").write_text("m = 1\n")
+git(human, "add", ".")
+git(human, "commit", "-m", "main step 1")
+mid10 = git(human, "rev-parse", "HEAD").strip()
+git(human, "push", "origin", "m-adv:refs/heads/main")
+git(human, "push", "origin", f"{mid10}:refs/heads/coxd-agy/{t10}")
+(human / "m2.py").write_text("m = 2\n")
+git(human, "add", ".")
+git(human, "commit", "-m", "main step 2")
+git(human, "push", "origin", "m-adv:refs/heads/main")
+check("ancestor head ignored by scan", agy_handoff.scan() == [])
+check("last_seen not advanced for ancestor head",
+      agy_handoff.last_seen(store.get_task(t10)) == base10)
+check("fetch_into_worktree refuses ancestor head",
+      agy_handoff.fetch_into_worktree(store.get_task(t10)) is None)
+gate_calls.clear()
+gh_calls.clear()
+orig_ship_fn = ship.ship
+ship_spy_calls: list[str] = []
+
+
+def spy_ship(task_id):
+    ship_spy_calls.append(task_id)
+    return orig_ship_fn(task_id)
+
+
+ship.ship = spy_ship
+store.set_state(t10, "working")
+res10 = asyncio.run(loop.run_task(t10))
+check("pickup on ancestor head returns to waiting_agy",
+      res10 == "waiting_agy" and store.get_task(t10)["state"] == "waiting_agy")
+check("pickup on ancestor head does not gate or ship",
+      gate_calls == [] and ship_spy_calls == [] and gh_calls == [])
+
+# ---- empty diff at review stops with needs_human/empty-diff before review/ship ----------
+t11 = new_agy_task()
+git(human, "fetch", "origin")
+git(human, "checkout", "-B", "w", f"origin/coxd-agy/{t11}")
+git(human, "commit", "--allow-empty", "-m", "empty agy commit")
+git(human, "push", "origin", f"w:refs/heads/coxd-agy/{t11}")
+check("non-ancestor empty commit queued by scan", agy_handoff.scan() == [t11])
+gate_result[0] = GREEN
+verdict[0] = lane.ReviewOutcome("reviewed", "approve", [], 0.02)
+review_spy_calls: list[str] = []
+orig_review_fn = lane.review
+
+
+async def spy_review(diff, model, emit, effort="medium", *, worktree):
+    review_spy_calls.append(diff)
+    return await orig_review_fn(diff, model, emit, effort=effort, worktree=worktree)
+
+
+lane.review = spy_review
+ship_spy_calls.clear()
+gh_calls.clear()
+ship.subprocess.run = fake_run
+store.set_state(t11, "working")
+res11 = asyncio.run(loop.run_task(t11))
+ship.subprocess.run = real_run
+ship.ship = orig_ship_fn
+lane.review = orig_review_fn
+tk11 = store.get_task(t11)
+check("empty diff -> needs_human empty-diff",
+      res11 == "needs_human" and tk11["state"] == "needs_human" and tk11["reason"] == "empty-diff")
+check("empty diff: review and ship never called",
+      review_spy_calls == [] and ship_spy_calls == [] and gh_calls == [])
+
 print("FAILED" if fails else "all passed")
 sys.exit(1 if fails else 0)

@@ -384,6 +384,98 @@ check("merge aborted cleanly on conflict",
       subprocess.run(["git", "rev-parse", "-q", "--verify", "MERGE_HEAD"],
                      cwd=tk10["worktree"], capture_output=True).returncode != 0)
 
+# ---- remote head = old base (ancestor of main), replan pending: planner runs ----------
+import ship  # noqa: E402
+
+spy_gate_calls: list = []
+spy_review_calls: list = []
+spy_ship_calls: list = []
+orig_gate_fn = gate.run_gate
+orig_review_fn = lane.review
+orig_ship_fn = ship.ship
+
+
+def spy_gate(wt, entry, path="full"):
+    spy_gate_calls.append(wt)
+    return orig_gate_fn(wt, entry, path)
+
+
+async def spy_review(diff, model, emit, effort="medium", *, worktree):
+    spy_review_calls.append(worktree)
+    return await orig_review_fn(diff, model, emit, effort=effort, worktree=worktree)
+
+
+def spy_ship(task_id):
+    spy_ship_calls.append(task_id)
+    return orig_ship_fn(task_id)
+
+
+gate.run_gate = spy_gate
+lane.review = spy_review
+ship.ship = spy_ship
+
+t11 = new_task()
+old_base11 = store.get_task(t11)["base_sha"]
+main_11 = main_commit("a.py", "x = 50\n")
+check("old-base replan queued",
+      agy_handoff.refresh_unblocked(store.get_task(t11)) == "replan")
+old_base_plan_calls: list = []
+
+
+async def fake_plan_replan(brief, model, emit, effort="medium", *, worktree):
+    old_base_plan_calls.append(Path(worktree))
+    return lane.PlanOutcome("planned", "## Files\n- a.py\n", 0.01, files=["a.py"])
+
+
+lane.plan = fake_plan_replan
+spy_gate_calls.clear()
+spy_review_calls.clear()
+spy_ship_calls.clear()
+store.set_state(t11, "working")
+res11 = asyncio.run(loop.run_task(t11))
+tk11 = store.get_task(t11)
+check("old-base replan -> waiting_agy",
+      res11 == "waiting_agy" and tk11["state"] == "waiting_agy")
+check("old-base replan ran planner", len(old_base_plan_calls) == 1)
+check("old-base replan re-pointed branch at main", remote_branch(t11) == main_11)
+check("old-base replan updated base_sha", tk11["base_sha"] == main_11 != old_base11)
+check("old-base replan: no gate/review/ship",
+      spy_gate_calls == [] and spy_review_calls == [] and spy_ship_calls == [])
+
+# ---- real failure shape: remote head is ancestor of main, base_sha differs ------------
+t12 = new_task()
+old_base12 = store.get_task(t12)["base_sha"]
+mid_main12 = main_commit("b.py", "y = 12\n")
+git(human, "fetch", "-q", "origin")
+git(human, "push", "-q", "origin", f"{mid_main12}:refs/heads/coxd-agy/{t12}")
+main_12 = main_commit("a.py", "x = 60\n")  # mid_main12 is now a strict ancestor of main_12
+store.cas_state(t12, "waiting_agy", "queued", agy_handoff.AGY_REPLAN)
+store.append_event(
+    t12, agy_handoff.AGY_REPLAN, {"from": old_base12, "to": main_12, "files": ["a.py"]},
+)
+
+old_base_plan_calls.clear()
+spy_gate_calls.clear()
+spy_review_calls.clear()
+spy_ship_calls.clear()
+store.set_state(t12, "working")
+res12 = asyncio.run(loop.run_task(t12))
+tk12 = store.get_task(t12)
+check("ancestor remote with stale base_sha -> waiting_agy",
+      res12 == "waiting_agy" and tk12["state"] == "waiting_agy")
+check("ancestor remote with stale base_sha: planner ran", len(old_base_plan_calls) == 1)
+check("ancestor remote with stale base_sha: branch re-pointed at main",
+      remote_branch(t12) == main_12)
+check("ancestor remote with stale base_sha: base_sha updated", tk12["base_sha"] == main_12)
+check("ancestor remote with stale base_sha: no agy-salvaged",
+      "agy-salvaged" not in kinds(t12))
+check("ancestor remote with stale base_sha: no gate/review/ship",
+      spy_gate_calls == [] and spy_review_calls == [] and spy_ship_calls == [])
+
+gate.run_gate = orig_gate_fn
+lane.review = orig_review_fn
+ship.ship = orig_ship_fn
+
 check("agy never invoked", agy_calls == [])
 print("FAILED" if fails else "all passed")
 sys.exit(1 if fails else 0)

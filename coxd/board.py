@@ -74,7 +74,7 @@ _ARCHIVE_DAYS = store.ARCHIVE_DAYS
 _REASON_STAGE = {
     "worker-error": 0, "coxd-error": 0, "no-changes": 0,
     "gate-red": 1, "worker-stalled": 1,
-    "review-error": 2, "review-findings": 2, "review-cap": 2,
+    "review-error": 2, "review-findings": 2, "review-cap": 2, "empty-diff": 2,
     "push-rejected": 3, "pr-error": 3,
     "pii-block": 3, "pii-scan-error": 3,
 }
@@ -256,6 +256,10 @@ REASON_SENTENCES: dict[str, str] = {
     "agy-push-error": "Pushing the handoff branch failed. Check remote access and retry.",
     "agy-fetch-error": (
         "Fetching the handoff branch failed. Check that the branch was pushed and retry."
+    ),
+    "empty-diff": (
+        "The branch has no changes relative to the base branch. "
+        "Check the branch and resume or archive."
     ),
     "human-resume": "Queued to resume with your note.",
     "agy-pickup": "Queued to check your pushed handoff branch.",

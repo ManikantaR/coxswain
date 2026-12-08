@@ -75,7 +75,8 @@ async def _plan_and_hand_off(task_id: str, t: dict, emit) -> str:
         if not main_sha:
             return _terminal(task_id, "needs_human", "agy-base-error")
         remote = await asyncio.to_thread(agy_handoff.remote_head, str(repo_path), task_id)
-        if remote and remote != old_base:
+        if remote and await asyncio.to_thread(
+                agy_handoff.has_agy_work, str(repo_path), remote, main_sha):
             salvaged = await _salvage_and_continue(task_id, t, remote, main_sha, emit)
             if salvaged is not None:
                 return salvaged
@@ -100,12 +101,15 @@ async def _plan_and_hand_off(task_id: str, t: dict, emit) -> str:
     lease_base = old_base
     if replan and main_sha:
         remote = await asyncio.to_thread(agy_handoff.remote_head, str(repo_path), task_id)
-        if remote and remote != old_base:
+        if remote and await asyncio.to_thread(
+                agy_handoff.has_agy_work, str(repo_path), remote, main_sha):
             salvaged = await _salvage_and_continue(task_id, t, remote, main_sha, emit)
             if salvaged is not None:
                 return salvaged
             # "none": the remote head is already contained in our HEAD, so nothing to
             # preserve; lease against what is actually there instead of the stale base.
+            lease_base = remote
+        elif remote:
             lease_base = remote
     # From the main checkout (as ship.py does), a bare SHA -> new remote branch.
     push_args = ["push", "origin", f"{sha}:refs/heads/{branch}"]
@@ -389,6 +393,8 @@ async def _gate_review_ship(task_id: str, wt: Path, repo: str, entry: dict,
     # --- one review pass ---------------------------------------------------
     if _review_capped(task_id):  # e.g. a human-resumed task that already used its rounds
         return _review_cap_stop(task_id, emit)
+    if not await asyncio.to_thread(gate.has_changes, wt, entry):
+        return _terminal(task_id, "needs_human", "empty-diff")
     store.set_state(task_id, "reviewing")
     # A review after an earlier `fix` review (agy/human-resumed round) is a re-review.
     prev = _last_review(task_id)
@@ -511,6 +517,14 @@ async def _ship_tail(task_id: str, wt: Path, emit) -> str:
     return _terminal(task_id, "pr_ready", None)
 
 
+async def _agy_no_work(task_id: str, t: dict, emit) -> str:
+    """Handle an agy pickup whose remote head has no commits ahead of main."""
+    if agy_handoff.replan_pending(task_id):
+        return await _plan_and_hand_off(task_id, t, emit)
+    store.set_state(task_id, "waiting_agy", f"run agy-next {task_id}")
+    return "waiting_agy"
+
+
 async def _agy_continue(task_id: str, t: dict, emit) -> str:
     """agy-handoff pickup. Either a human pushed to coxd-agy/<id> (fetch it, gate, review,
     then ship from that branch or ask the human what to do with the findings), or the
@@ -523,7 +537,15 @@ async def _agy_continue(task_id: str, t: dict, emit) -> str:
     store.set_state(task_id, "gating")
     sha = await asyncio.to_thread(agy_handoff.fetch_into_worktree, t)
     if not sha:
+        repo_path = t.get("repo_path")
+        remote = (await asyncio.to_thread(agy_handoff.remote_head, repo_path, task_id)
+                  if repo_path else None)
+        if remote and not await asyncio.to_thread(agy_handoff.has_agy_work, repo_path, remote):
+            return await _agy_no_work(task_id, t, emit)
         return _terminal(task_id, "needs_human", "agy-fetch-error")
+    if t.get("repo_path") and not await asyncio.to_thread(
+            agy_handoff.has_agy_work, t["repo_path"], sha):
+        return await _agy_no_work(task_id, t, emit)
     pickup_data: dict[str, object] = {"sha": sha}
     agy_tokens = await asyncio.to_thread(agy_handoff.agy_tokens_trailer, wt, sha)
     if agy_tokens is not None:
@@ -548,6 +570,8 @@ async def _agy_continue(task_id: str, t: dict, emit) -> str:
     store.set_gate_steps(task_id, g.get("steps"), g.get("test_output"))
     if _review_capped(task_id):
         return _review_cap_stop(task_id, emit)
+    if not await asyncio.to_thread(gate.has_changes, wt, entry):
+        return _terminal(task_id, "needs_human", "empty-diff")
     store.set_state(task_id, "reviewing")
     prev = _last_review(task_id)
     head = await asyncio.to_thread(gate.head_sha, wt)

@@ -344,6 +344,28 @@ def diff(worktree: Path, base: str | None = None) -> str:
     return r.stdout
 
 
+def has_changes(worktree: Path, entry: dict | None = None) -> bool:
+    """True when HEAD has a non-empty diff against the base ref; fails open on error."""
+    try:
+        tb = (entry or {}).get("target_branch")
+        base = None
+        if isinstance(tb, str) and tb.strip():
+            tb = tb.strip()
+            for ref in (f"origin/{tb}", tb):
+                r = sandbox.run_in_worktree(["git", "rev-parse", "--verify", "-q", ref], worktree)
+                if r.returncode == 0:
+                    base = ref
+                    break
+        if base is None:
+            base = _base_ref(worktree)
+        r = sandbox.run_in_worktree(["git", "diff", "--quiet", f"{base}...HEAD"], worktree)
+    except Exception:
+        return True
+    if r.returncode == 0:
+        return False
+    return True
+
+
 # --- review diff: leave vendored/generated files out, cap the size ----------------------
 # A task that vendored minified libs sent a ~1.3M-token `git diff` to the reviewer and
 # died with "Prompt is too long". The reviewer gets source changes in full, and only a
