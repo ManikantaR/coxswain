@@ -504,7 +504,59 @@ def list_tasks() -> list[dict]:
 def queued_tasks() -> list[dict]:
     with _conn() as c:
         return [dict(r) for r in
-                c.execute("SELECT * FROM tasks WHERE state='queued' ORDER BY created")]
+                c.execute("SELECT * FROM tasks WHERE state='queued' "
+                          "AND archived_at IS NULL ORDER BY created")]
+
+
+def issue_ref(brief: str | None) -> tuple[str, int] | None:
+    """(owner/repo, issue number) from the `GitHub issue: <url>` line, if any."""
+    m = _ISSUE_URL_RE.search(brief or "")
+    return (m.group(1), int(m.group(2))) if m else None
+
+
+def newer_live_task(task: dict) -> dict | None:
+    """The newest task for the same repo + issue that was created after `task`, is not
+    archived and has not failed (so it is active or landed). None if there is none."""
+    ref = issue_ref(task.get("brief"))
+    if ref is None or not task.get("repo"):
+        return None
+    best = None
+    with _conn() as c:
+        rows = c.execute(
+            "SELECT * FROM tasks WHERE repo=? AND id<>? AND archived_at IS NULL "
+            "AND state<>'failed' AND brief LIKE ?",
+            (task["repo"], task["id"], f"%/issues/{ref[1]}%")).fetchall()
+    for r in rows:
+        r = dict(r)
+        if issue_ref(r.get("brief")) != ref:
+            continue
+        key = (r.get("created") or 0, r["id"])
+        if key <= (task.get("created") or 0, task["id"]):
+            continue
+        if best is None or key > (best.get("created") or 0, best["id"]):
+            best = r
+    return best
+
+
+def supersede_task(task_id: str, reason: str, by: str | None = None) -> bool:
+    """Take a queued/waiting_agy task out of play because its work is done or covered
+    by a newer task: state failed/`superseded`, an event naming why, then archived."""
+    ok = (cas_state(task_id, "queued", "failed", "superseded")
+          or cas_state(task_id, "waiting_agy", "failed", "superseded"))
+    if not ok:
+        return False
+    append_event(task_id, "superseded", {"reason": reason, "by": by})
+    archive_task(task_id)
+    return True
+
+
+def dequeue_task(task_id: str, reason: str) -> bool:
+    """Remove a still-queued task from the queue (it never started): state
+    failed/`reason`, archived. Returns False if it is no longer queued."""
+    if not cas_state(task_id, "queued", "failed", reason):
+        return False
+    archive_task(task_id)
+    return True
 
 
 def cost_today(repo: str, now: float | None = None) -> float:

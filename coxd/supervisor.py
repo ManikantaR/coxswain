@@ -242,6 +242,18 @@ async def _runner(concurrency: int, worker_model: str, review_model: str,
                     break
                 if t["id"] in _running or t.get("repo") in busy:
                     continue
+                if t.get("reason") in (None, "", agy_handoff.AGY_REPLAN):
+                    # Fresh / re-plan card whose issue closed or got a newer task:
+                    # retire it instead of planning it again. (Resume reasons are
+                    # deliberate and never superseded.)
+                    try:
+                        sup = await asyncio.to_thread(agy_handoff.superseded_reason, t)
+                    except Exception as e:  # noqa: BLE001 - fail open
+                        print(f"supersede check failed for {t['id']}: {type(e).__name__}")
+                        sup = None
+                    if sup is not None:
+                        store.supersede_task(t["id"], sup[0], sup[1])
+                        continue
                 if t.get("repo") not in capped:
                     capped[t.get("repo")] = _over_cap(t.get("repo"))
                 if capped[t.get("repo")]:

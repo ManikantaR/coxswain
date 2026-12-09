@@ -64,7 +64,9 @@ _ARCHIVABLE = store.ARCHIVABLE
 # human has already decided the task is dead (e.g. superseded, or its
 # underlying issue closed via another path), so hiding it is a deliberate
 # choice, not silent cleanup. pr_ready is excluded: close the PR instead.
-_MANUAL_ARCHIVABLE = _ARCHIVABLE | {"needs_human"}
+# A queued task may be archived too: it never started, so archiving just takes it
+# out of the queue (a duplicate card otherwise couldn't be removed until it ran).
+_MANUAL_ARCHIVABLE = _ARCHIVABLE | {"needs_human", "queued"}
 _ARCHIVE_DAYS = store.ARCHIVE_DAYS
 
 
@@ -265,6 +267,9 @@ REASON_SENTENCES: dict[str, str] = {
     "agy-pickup": "Queued to check your pushed handoff branch.",
     "agy-replan": "Queued to update the plan after main moved.",
     "agy-claude-fix": "Queued for Claude to apply review fixes.",
+    "superseded": "Not planned again: its issue is closed or a newer task covers it.",
+    "archived-while-queued": "Removed from the queue by you before it started.",
+    "stopped-while-queued": "Removed from the queue by you before it started.",
     "auto-rebase": "Rebasing onto the latest main branch.",
 }
 
@@ -986,6 +991,10 @@ async def api_task_stop(req: Request) -> JSONResponse:
     t = store.get_task(tid)
     if not t:
         return JSONResponse({"error": "unknown task"}, status_code=404)
+    if t["state"] == "queued":  # not started: just leave the queue, nothing to cancel
+        if not store.dequeue_task(tid, "stopped-while-queued"):
+            return JSONResponse({"error": "task already started"}, status_code=409)
+        return JSONResponse({"ok": True})
     if t["state"] not in _ACTIVE:
         return JSONResponse({"error": f"cannot stop from state '{t['state']}'"}, status_code=400)
     import supervisor
@@ -1062,6 +1071,10 @@ async def api_task_archive(req: Request) -> JSONResponse:
             else f"cannot archive from state '{t['state']}'"
         )
         return JSONResponse({"error": msg}, status_code=400)
+    if t["state"] == "queued":  # leave the queue for good so it can never start
+        if not store.dequeue_task(tid, "archived-while-queued"):
+            return JSONResponse({"error": "task already started"}, status_code=409)
+        return JSONResponse({"ok": True})
     store.archive_task(tid)
     return JSONResponse({"ok": True})
 
