@@ -143,7 +143,8 @@ def queued_agy(issue, push=True):
     tid = f"task-sup-{n[0]}"
     if push:
         git(repo, "fetch", "-q", "origin")
-        git(repo, "push", "-q", "origin", f"{git(repo, 'rev-parse', 'origin/main')}:refs/heads/coxd-agy/{tid}")
+        head = git(repo, "rev-parse", "origin/main")
+        git(repo, "push", "-q", "origin", f"{head}:refs/heads/coxd-agy/{tid}")
     store.create_task(tid, "widgets", brief(issue), "/wt/" + tid, repo_path=str(repo),
                       intent="Add thing", lane="agy-handoff")
     return tid
@@ -157,15 +158,16 @@ check("branch exists before", has_branch(t1))
 check("superseded", agy_handoff.refresh_unblocked(store.get_task(t1)) == "superseded")
 check("branch deleted on supersede", not has_branch(t1))
 check("event recorded", result(t1) == "deleted")
-check("event carries no identity", set(next(
-    e for e in store.events(t1) if e["kind"] == "agy-branch-deleted")["data"]) == {"branch", "result"})
+_ev = next(e for e in store.events(t1) if e["kind"] == "agy-branch-deleted")
+check("event carries no identity", set(_ev["data"]) == {"branch", "result"})
 
 # --- open PR keeps the branch
 t2 = new_waiting(602)
 STATES[("acme/widgets", 602)] = "CLOSED"
 bump()
 GH.update(rc=0, out='[{"number":1}]')
-check("open-pr: still superseded", agy_handoff.refresh_unblocked(store.get_task(t2)) == "superseded")
+check("open-pr: still superseded",
+      agy_handoff.refresh_unblocked(store.get_task(t2)) == "superseded")
 check("open-pr: branch kept", has_branch(t2) and result(t2) == "kept-open-pr")
 check("open-pr: queried by head branch",
       any(c[:2] == ["pr", "list"] and f"coxd-agy/{t2}" in c for c in GH_CALLS))
