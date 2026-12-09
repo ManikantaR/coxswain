@@ -912,6 +912,53 @@ def remote_head(repo_path: str, task_id: str) -> str | None:
     return sha if _SHA.match(sha) else None
 
 
+def delete_handoff_branch(task: dict) -> str:
+    """Best-effort delete of origin's coxd-agy/<id> for a superseded / dequeued card.
+
+    Returns "deleted", "kept-open-pr" (an open PR uses the branch), "kept-agy-work" (the
+    branch has commits not on main, or that can't be checked), "skipped" (not an
+    agy card, no repo/slug, or the branch is already gone) or "error". Never raises; fails
+    safe (keeps the branch) when the open-PR check cannot be made."""
+    tid = task.get("id")
+    repo_path = task.get("repo_path")
+    if not tid or task.get("lane") != "agy-handoff" or not repo_path:
+        return "skipped"
+    branch = f"{BRANCH_PREFIX}{tid}"
+    result = "error"
+    try:
+        remote = remote_head(repo_path, tid)
+        if remote is None:
+            result = "skipped"  # never pushed / already deleted (or origin unreachable)
+        elif _check_agy_work(repo_path, remote) is not False:
+            result = "kept-agy-work"  # unmerged commits (or check failed): never lose them
+        else:
+            import ci_triage  # lazy: matches the queue code above
+
+            slug = ci_triage.repo_slug(repo_path)
+            if not slug:
+                result = "skipped"  # can't check for an open PR safely
+            else:
+                rc, out = _gh(["pr", "list", "-R", slug, "--head", branch,
+                               "--state", "open", "--json", "number"])
+                prs = json.loads(out) if rc == 0 else None
+                if not isinstance(prs, list):
+                    result = "error"  # check failed: keep the branch
+                elif prs:
+                    result = "kept-open-pr"
+                else:
+                    r = _git(Path(repo_path), "push", "origin", "--delete", branch)
+                    result = "deleted" if r.returncode == 0 else "error"
+    except Exception as e:  # noqa: BLE001 - best effort, never fail the caller
+        print(f"agy_handoff: delete {branch} failed: {type(e).__name__}")
+        result = "error"
+    print(f"agy_handoff: handoff branch {branch}: {result}")
+    try:
+        store.append_event(tid, "agy-branch-cleanup", {"branch": branch, "result": result})
+    except Exception as e:  # noqa: BLE001
+        print(f"agy_handoff: event for {branch} failed: {type(e).__name__}")
+    return result
+
+
 def replan_pending(task_id: str) -> bool:
     """True while an `agy-replan` event is newer than the latest `plan` or `agy-salvaged`
     event. The supervisor clears the queued reason on claim, so run_task reads this marker."""
@@ -1031,7 +1078,10 @@ def refresh_unblocked(task: dict, now: float | None = None) -> str:
         return "skipped"
     sup = superseded_reason(task)
     if sup is not None:  # work already done / covered (and agy idle): retire, never re-plan
-        return "superseded" if store.supersede_task(tid, sup[0], sup[1]) else "skipped"
+        if not store.supersede_task(tid, sup[0], sup[1]):
+            return "skipped"
+        delete_handoff_branch(task)
+        return "superseded"
     cwd = Path(repo_path)
     try:
         diff = _git(cwd, "diff", "--name-only", base, main_sha)

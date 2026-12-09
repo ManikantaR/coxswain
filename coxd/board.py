@@ -994,6 +994,7 @@ async def api_task_stop(req: Request) -> JSONResponse:
     if t["state"] == "queued":  # not started: just leave the queue, nothing to cancel
         if not store.dequeue_task(tid, "stopped-while-queued"):
             return JSONResponse({"error": "task already started"}, status_code=409)
+        await _cleanup_handoff_branch(t)
         return JSONResponse({"ok": True})
     if t["state"] not in _ACTIVE:
         return JSONResponse({"error": f"cannot stop from state '{t['state']}'"}, status_code=400)
@@ -1059,6 +1060,14 @@ async def api_task_cancel_automerge(req: Request) -> JSONResponse:
     return JSONResponse({"ok": True})
 
 
+async def _cleanup_handoff_branch(t: dict) -> None:
+    """After a queued card is dequeued: drop its remote coxd-agy/<id> branch (best effort)."""
+    try:
+        await asyncio.to_thread(agy_handoff.delete_handoff_branch, t)
+    except Exception as e:  # noqa: BLE001 - never fail the dequeue
+        print(f"handoff branch cleanup failed for {t.get('id')}: {type(e).__name__}")
+
+
 async def api_task_archive(req: Request) -> JSONResponse:
     tid = req.path_params["tid"]
     t = store.get_task(tid)
@@ -1074,6 +1083,7 @@ async def api_task_archive(req: Request) -> JSONResponse:
     if t["state"] == "queued":  # leave the queue for good so it can never start
         if not store.dequeue_task(tid, "archived-while-queued"):
             return JSONResponse({"error": "task already started"}, status_code=409)
+        await _cleanup_handoff_branch(t)
         return JSONResponse({"ok": True})
     store.archive_task(tid)
     return JSONResponse({"ok": True})

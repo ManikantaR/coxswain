@@ -253,7 +253,12 @@ async def _runner(concurrency: int, worker_model: str, review_model: str,
                         print(f"supersede check failed for {t['id']}: {type(e).__name__}")
                         sup = None
                     if sup is not None:
-                        store.supersede_task(t["id"], sup[0], sup[1])
+                        if store.supersede_task(t["id"], sup[0], sup[1]):
+                            try:
+                                await asyncio.to_thread(agy_handoff.delete_handoff_branch, t)
+                            except Exception as e:  # noqa: BLE001 - best effort
+                                print(f"handoff branch cleanup failed for {t['id']}: "
+                                      f"{type(e).__name__}")
                         continue
                 if t.get("repo") not in capped:
                     capped[t.get("repo")] = _over_cap(t.get("repo"))
