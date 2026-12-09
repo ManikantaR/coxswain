@@ -104,20 +104,34 @@ def _stream_deploy(tid: str, repo: str, timeout_s: float, sha: str,
         return 127, f"could not start deploy: bad commit sha {sha!r}"
     path = (f"/deploy/{urllib.parse.quote(repo, safe='')}/{sha}"
             f"?timeout_s={int(timeout_s)}")  # same timeout on both sides: they can't disagree
+    return _run_job(tid, path, timeout_s, "deploy", on_start)
+
+
+def _stream_rollback(tid: str, repo: str, timeout_s: float) -> tuple[int, str]:
+    """Ask the deployer to run the repo's allowlisted `rollback_run` (start the `:rollback`
+    image) and relay its log. Same return contract as `_stream_deploy`. No sha and no body:
+    the deployer only ever runs its own fixed argv."""
+    path = f"/rollback/{urllib.parse.quote(repo, safe='')}?timeout_s={int(timeout_s)}"
+    return _run_job(tid, path, timeout_s, "rollback")
+
+
+def _run_job(tid: str, path: str, timeout_s: float, what: str,
+             on_start=None) -> tuple[int, str]:
+    """POST `path` to the deployer to start a job, then relay its log and wait for it."""
     try:
         with _deployer_req("POST", path) as r:
             try:
                 jid = json.loads(r.read())["id"]
             except (OSError, http.client.HTTPException) as e:
                 # Accepted (202 headers arrived) but the body was lost: the job may be running.
-                return 127, ("deploy may have started: could not read the deployer's response "
+                return 127, (f"{what} may have started: could not read the deployer's response "
                              f"({e}) - check the deployer before retrying")
     except DeployerError as e:
-        if e.code == 409:  # a deploy is already in flight — not a failure of this one
+        if e.code == 409:  # a job is already in flight — not a failure of this one
             return 409, f"{e}"
-        return 127, f"could not start deploy: {e}"
+        return 127, f"could not start {what}: {e}"
     except (ValueError, KeyError) as e:
-        return 127, f"could not start deploy: bad deployer response ({e})"
+        return 127, f"could not start {what}: bad deployer response ({e})"
     if on_start:
         on_start()
     deadline = time.monotonic() + timeout_s
@@ -133,7 +147,7 @@ def _stream_deploy(tid: str, repo: str, timeout_s: float, sha: str,
                         return
                     line = raw.decode("utf-8", "replace").rstrip("\r\n")
                     tail.append(line)
-                    print(f"[deploy {tid}] {line}", flush=True)
+                    print(f"[{what} {tid}] {line}", flush=True)
                     if time.monotonic() - last_emit >= _PROGRESS_EVERY_S:
                         store.append_event(tid, "deploy-progress", {"line": line[-200:]})
                         last_emit = time.monotonic()
@@ -429,6 +443,112 @@ def _migration_hold(slug: str, repo_name: str, sha: str,
     return None
 
 
+DEFAULT_ROLLBACK_TIMEOUT_S = 300
+_HEALTH_REQ_TIMEOUT_S = 5.0
+
+
+class _HttpOnlyRedirects(urllib.request.HTTPRedirectHandler):
+    """Follow redirects (http->https is common) but never to a non-http(s) scheme."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urllib.parse.urlsplit(newurl).scheme not in ("http", "https"):
+            raise urllib.error.HTTPError(req.full_url, code, "redirect to non-http(s) URL",
+                                         headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _poll_health(url: str, timeout_s: float, interval_s: float) -> bool:
+    """GET `url` every `interval_s` until it answers 2xx (True) or `timeout_s` passes (False).
+    Connection errors and non-2xx are 'not yet'. Only http(s) URLs are ever requested; always
+    makes at least one attempt."""
+    if urllib.parse.urlsplit(url or "").scheme not in ("http", "https"):
+        return False
+    interval_s = max(0.05, interval_s)
+    opener = urllib.request.build_opener(_HttpOnlyRedirects)
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    while True:
+        try:
+            req = urllib.request.Request(url, method="GET")
+            with opener.open(req, timeout=_HEALTH_REQ_TIMEOUT_S) as r:
+                if 200 <= r.status < 300:
+                    return True
+        except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException):
+            pass
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(interval_s, remaining))
+
+
+def _num(v, default: float) -> float:
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return default
+    return f if 0 <= f < float("inf") else default
+
+
+def _health_gate(t: dict, slug: str, dep: dict, sha: str) -> dict | None:
+    """After a successful deploy: poll `deploy.health_url`; on failure start the `:rollback`
+    image, then poll again to see whether the old version recovered. Returns None when
+    healthy, else the run_deploy result for the failure. Never rolls back (hold + high ping,
+    production left as is) when the range since the last good deploy touched migrations or
+    that cannot be determined: the old image may not run against the migrated schema."""
+    url = dep["health_url"]
+    to_s = _num(dep.get("health_timeout_s"), 120.0)
+    every_s = _num(dep.get("health_interval_s"), 5.0)
+    if _poll_health(url, to_s, every_s):
+        return None
+    why = _migration_hold(slug, t["repo"], sha,
+                          dep.get("migration_dirs") or _DEFAULT_MIGRATION_DIRS)
+    if why is not None:
+        store.append_event(t["id"], "deploy-failed",
+                           {"rc": 0, "err": f"unhealthy after deploy; automatic rollback held "
+                                            f"({why}) - production may be down",
+                            "sha": sha, "health_url": url, "rollback_held": why})
+        notify.notify_async("coxd: deploy UNHEALTHY, rollback HELD",
+                            f"{slug}: {sha[:7]} never became healthy; not rolling back "
+                            f"automatically ({why}) — production may be down, fix by hand",
+                            "high")
+        return {"error": f"deploy unhealthy; automatic rollback held ({why})"}
+    try:
+        rrc, rout = _stream_rollback(t["id"], t["repo"], DEFAULT_ROLLBACK_TIMEOUT_S)
+    except Exception as e:
+        rrc, rout = 127, f"could not start rollback: {e}"
+    if rrc != 0:
+        err = rout[-400:]
+        store.append_event(t["id"], "deploy-failed",
+                           {"rc": rrc, "err": f"unhealthy after deploy and rollback failed, "
+                                              f"production may be down: {err}",
+                            "sha": sha, "health_url": url})
+        notify.notify_async("coxd: deploy FAILED, rollback FAILED",
+                            f"{slug}: {sha[:7]} never became healthy and the rollback failed "
+                            "(rc=%s) — production may be down" % rrc, "high")
+        return {"error": f"deploy unhealthy and rollback failed (rc={rrc})", "detail": err}
+    recovered = _poll_health(url, to_s, every_s)
+    store.append_event(t["id"], "deploy-rolled-back",
+                       {"sha": sha, "health_url": url, "rollback_rc": rrc,
+                        "recovered": recovered})
+    notify.notify_async("coxd: deploy ROLLED BACK",
+                        f"{slug}: {sha[:7]} never became healthy — the previous image was "
+                        "restarted and " + ("is healthy again" if recovered else
+                                            "is STILL UNHEALTHY — production may be down"),
+                        "high")
+    return {"error": "deploy-rolled-back", "recovered": recovered}
+
+
+def _bad_health_url(dep: dict) -> str | None:
+    """Why `deploy.health_url` is unusable, or None (unset, or an http(s) URL string)."""
+    url = dep.get("health_url")
+    if url is None:
+        return None
+    try:
+        ok = isinstance(url, str) and urllib.parse.urlsplit(url).scheme in ("http", "https")
+    except ValueError:
+        ok = False
+    return None if ok else f"deploy.health_url must be an http(s) URL string or null, got {url!r}"
+
+
 def run_deploy(t: dict, slug: str, *, manual: bool = False, sha: str | None = None) -> dict:
     """Run the repo's configured deploy command (the ./deploy-to-nas.sh that used to
     follow every merge by hand). Callers:
@@ -448,6 +568,11 @@ def run_deploy(t: dict, slug: str, *, manual: bool = False, sha: str | None = No
     if not manual:
         if not dep.get("enabled"):
             return {"skipped": "auto-deploy disabled for this repo"}
+    bad = _bad_health_url(dep)  # before anything ships: a typo must not strand a live deploy
+    if bad:
+        store.append_event(t["id"], "deploy-skipped", {"reason": bad})
+        notify.notify_async("coxd: deploy skipped", f"{slug}: {bad}", "high")
+        return {"error": bad}
     branch = dep.get("branch", "main")
     sha = (sha or _branch_head(slug, branch) or "").lower()
     if not _SHA_RE.match(sha):
@@ -486,10 +611,19 @@ def run_deploy(t: dict, slug: str, *, manual: bool = False, sha: str | None = No
                             "check it (a hung job blocks later deploys)", "high")
         return {"error": "a deploy for this repo is already running on the deployer"}
     if rc == 0:
+        checked = dep.get("health_url") is not None
+        if checked:
+            failed = _health_gate(t, slug, dep, sha)
+            if failed is not None:  # baseline stays at the last good commit
+                return failed
         _record_deployed(t["repo"], sha)  # baseline for the migration hold range check
-        store.append_event(t["id"], "deployed", {"command": dep["command"], "sha": sha})
+        payload = {"command": dep["command"], "sha": sha}
+        if checked:
+            payload["healthy"] = True
+        store.append_event(t["id"], "deployed", payload)
         notify.notify_async("coxd: deployed",
-                            f"{slug}: deployed {sha[:7]} (source verified)", "default")
+                            f"{slug}: deployed {sha[:7]} (source verified"
+                            f"{', healthy' if checked else ''})", "default")
         return {"ok": True}
     err = out[-400:]
     store.append_event(t["id"], "deploy-failed", {"rc": rc, "err": err})

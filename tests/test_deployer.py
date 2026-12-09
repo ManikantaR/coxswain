@@ -397,6 +397,12 @@ def test_load_allowlist_rejects_bad_backup(tmp_path):
         {"rollback": "not-an-object"},
         {"rollback": {"cmd": "docker tag a b"}},
         {"rollback": {"cmd": []}},
+        {"rollback_run": "not-an-object"},
+        {"rollback_run": {"cmd": "docker compose up -d"}},
+        {"rollback_run": {"cmd": []}},
+        {"rollback_run": {}},
+        # rollback_run without the tag step that creates `:rollback`
+        {"rollback_run": {"cmd": ["docker", "compose", "up", "-d"]}},
     ]
     for bad in bad_configs:
         with pytest.raises(ValueError):
@@ -410,3 +416,83 @@ def test_load_allowlist_rejects_bad_backup(tmp_path):
         backup_root=str(broot),
     )
     assert ok["app"]["backup"]["dir"] == str(broot / "app")
+
+
+def _rollback_server(tmp_path, entry):
+    d = srv.Deployer({"widgets": entry}, TOKEN, str(tmp_path / "logs"))
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.make_handler(d))
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return httpd, f"http://127.0.0.1:{httpd.server_port}"
+
+
+def test_rollback_runs_only_rollback_run(tmp_path):
+    work = _init_work(tmp_path)
+    marker = tmp_path / "rb.txt"
+    entry = {"cmd": _append_cmd(marker, "deploy"), "cwd": str(work),
+             "backup": {"cmd": _append_cmd(marker, "backup"), "dir": str(tmp_path / "bk")},
+             "rollback": {"cmd": _append_cmd(marker, "tag")},
+             "rollback_run": {"cmd": _append_cmd(marker, "rollback-run")}}
+    httpd, base = _rollback_server(tmp_path, entry)
+    try:
+        code, b = call(f"{base}/rollback/widgets", "POST", body=b'{"cmd": ["touch", "/x"]}')
+        assert code == 202
+        st = wait_done(base, json.loads(b)["id"])
+    finally:
+        httpd.shutdown()
+    # No sha/HEAD check (HEAD is never compared), no backup/tag/deploy steps.
+    assert st["status"] == "succeeded" and st["exit_code"] == 0 and st["reason"] is None
+    assert marker.read_text().splitlines() == ["rollback-run"]
+
+
+def test_rollback_failure_reported(tmp_path):
+    work = _init_work(tmp_path)
+    entry = {"cmd": ["true"], "cwd": str(work), "rollback": {"cmd": ["true"]},
+             "rollback_run": {"cmd": [sys.executable, "-c", "import sys; sys.exit(4)"]}}
+    httpd, base = _rollback_server(tmp_path, entry)
+    try:
+        code, b = call(f"{base}/rollback/widgets", "POST")
+        st = wait_done(base, json.loads(b)["id"])
+    finally:
+        httpd.shutdown()
+    assert code == 202 and st["status"] == "failed" and st["exit_code"] == 4
+    assert st["reason"] == "rollback-run-failed"
+
+
+def test_rollback_404_401_409(tmp_path):
+    work = _init_work(tmp_path)
+    plain = {"cmd": ["true"], "cwd": str(work)}
+    httpd, base = _rollback_server(tmp_path, plain)
+    try:
+        assert call(f"{base}/rollback/widgets", "POST")[0] == 404  # no rollback_run
+        assert call(f"{base}/rollback/nope", "POST")[0] == 404
+        assert call(f"{base}/rollback/widgets", "POST", token=None)[0] == 401
+        assert call(f"{base}/rollback/widgets", "POST", token="wrong")[0] == 401
+        assert call(f"{base}/rollback/widgets", "GET")[0] == 404
+    finally:
+        httpd.shutdown()
+    slow = {"cmd": [sys.executable, "-c", "import time; time.sleep(5)"], "cwd": str(work),
+            "rollback": {"cmd": ["true"]}, "rollback_run": {"cmd": ["true"]}}
+    httpd, base = _rollback_server(tmp_path, slow)
+    try:
+        code, b = call(f"{base}/deploy/widgets/{head(work)}", "POST")
+        assert code == 202
+        assert call(f"{base}/rollback/widgets", "POST")[0] == 409  # deploy still running
+    finally:
+        httpd.shutdown()
+
+
+def test_load_allowlist_rollback_run_requires_tag_step(tmp_path):
+    root = tmp_path / "src"
+    root.mkdir()
+
+    def load(extra):
+        f = tmp_path / "allow.json"
+        f.write_text(json.dumps({"app": {"cmd": ["true"], "cwd": str(root / "app"), **extra}}))
+        return srv.load_allowlist(str(f), str(root))
+
+    run = {"cmd": ["docker", "compose", "up", "-d"]}
+    with pytest.raises(ValueError, match="rollback_run requires the rollback tag step"):
+        load({"rollback_run": run})
+    ok = load({"rollback": {"cmd": ["docker", "tag", "a:latest", "a:rollback"]},
+               "rollback_run": run})
+    assert ok["app"]["rollback_run"] == run
