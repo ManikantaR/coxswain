@@ -33,6 +33,10 @@ else
   COMPOSE_FILES="-f docker-compose.coxd.yml"
   MODE="plain (no owner login)"
 fi
+if ssh "${NAS_HOST}" "grep -Eq '^COXD_DISK_DEVICE=[^[:space:]]' ${REMOTE_DIR}/deploy/.env"; then
+  COMPOSE_FILES="${COMPOSE_FILES} -f docker-compose.disk-limit.yml"
+  MODE="${MODE}, disk limit"
+fi
 echo "[coxd-deploy] mode: ${MODE}"
 ssh "${NAS_HOST}" "cd ${REMOTE_DIR}/deploy && docker compose ${COMPOSE_FILES} --env-file .env up -d --build"
 

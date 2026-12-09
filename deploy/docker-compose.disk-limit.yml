@@ -1,0 +1,12 @@
+# Opt-in override: cap coxd's disk use so other apps on the host stay responsive.
+# deploy-coxd.sh adds it when deploy/.env on the NAS has a non-empty COXD_DISK_DEVICE
+# (the block device holding Docker's data, e.g. /dev/mapper/<name>).
+services:
+  coxd:
+    blkio_config:
+      device_write_iops:
+        - { path: '${COXD_DISK_DEVICE:?set COXD_DISK_DEVICE}', rate: 40 }
+      device_read_iops:
+        - { path: '${COXD_DISK_DEVICE:?set COXD_DISK_DEVICE}', rate: 80 }
+      device_write_bps:
+        - { path: '${COXD_DISK_DEVICE:?set COXD_DISK_DEVICE}', rate: '20mb' }
