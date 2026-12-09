@@ -490,12 +490,27 @@ def _num(v, default: float) -> float:
 
 def _health_gate(t: dict, slug: str, dep: dict, sha: str) -> dict | None:
     """After a successful deploy: poll `deploy.health_url`; on failure start the `:rollback`
-    image. Returns None when healthy, else the run_deploy result for the failure."""
+    image, then poll again to see whether the old version recovered. Returns None when
+    healthy, else the run_deploy result for the failure. Never rolls back (hold + high ping,
+    production left as is) when the range since the last good deploy touched migrations or
+    that cannot be determined: the old image may not run against the migrated schema."""
     url = dep["health_url"]
-    ok = _poll_health(url, _num(dep.get("health_timeout_s"), 120.0),
-                      _num(dep.get("health_interval_s"), 5.0))
-    if ok:
+    to_s = _num(dep.get("health_timeout_s"), 120.0)
+    every_s = _num(dep.get("health_interval_s"), 5.0)
+    if _poll_health(url, to_s, every_s):
         return None
+    why = _migration_hold(slug, t["repo"], sha,
+                          dep.get("migration_dirs") or _DEFAULT_MIGRATION_DIRS)
+    if why is not None:
+        store.append_event(t["id"], "deploy-failed",
+                           {"rc": 0, "err": f"unhealthy after deploy; automatic rollback held "
+                                            f"({why}) - production may be down",
+                            "sha": sha, "health_url": url, "rollback_held": why})
+        notify.notify_async("coxd: deploy UNHEALTHY, rollback HELD",
+                            f"{slug}: {sha[:7]} never became healthy; not rolling back "
+                            f"automatically ({why}) — production may be down, fix by hand",
+                            "high")
+        return {"error": f"deploy unhealthy; automatic rollback held ({why})"}
     try:
         rrc, rout = _stream_rollback(t["id"], t["repo"], DEFAULT_ROLLBACK_TIMEOUT_S)
     except Exception as e:
@@ -510,12 +525,28 @@ def _health_gate(t: dict, slug: str, dep: dict, sha: str) -> dict | None:
                             f"{slug}: {sha[:7]} never became healthy and the rollback failed "
                             "(rc=%s) — production may be down" % rrc, "high")
         return {"error": f"deploy unhealthy and rollback failed (rc={rrc})", "detail": err}
+    recovered = _poll_health(url, to_s, every_s)
     store.append_event(t["id"], "deploy-rolled-back",
-                       {"sha": sha, "health_url": url, "rollback_rc": rrc})
+                       {"sha": sha, "health_url": url, "rollback_rc": rrc,
+                        "recovered": recovered})
     notify.notify_async("coxd: deploy ROLLED BACK",
-                        f"{slug}: {sha[:7]} never became healthy — the previous image "
-                        "was restarted", "high")
-    return {"error": "deploy-rolled-back"}
+                        f"{slug}: {sha[:7]} never became healthy — the previous image was "
+                        "restarted and " + ("is healthy again" if recovered else
+                                            "is STILL UNHEALTHY — production may be down"),
+                        "high")
+    return {"error": "deploy-rolled-back", "recovered": recovered}
+
+
+def _bad_health_url(dep: dict) -> str | None:
+    """Why `deploy.health_url` is unusable, or None (unset, or an http(s) URL string)."""
+    url = dep.get("health_url")
+    if url is None:
+        return None
+    try:
+        ok = isinstance(url, str) and urllib.parse.urlsplit(url).scheme in ("http", "https")
+    except ValueError:
+        ok = False
+    return None if ok else f"deploy.health_url must be an http(s) URL string or null, got {url!r}"
 
 
 def run_deploy(t: dict, slug: str, *, manual: bool = False, sha: str | None = None) -> dict:
@@ -537,6 +568,11 @@ def run_deploy(t: dict, slug: str, *, manual: bool = False, sha: str | None = No
     if not manual:
         if not dep.get("enabled"):
             return {"skipped": "auto-deploy disabled for this repo"}
+    bad = _bad_health_url(dep)  # before anything ships: a typo must not strand a live deploy
+    if bad:
+        store.append_event(t["id"], "deploy-skipped", {"reason": bad})
+        notify.notify_async("coxd: deploy skipped", f"{slug}: {bad}", "high")
+        return {"error": bad}
     branch = dep.get("branch", "main")
     sha = (sha or _branch_head(slug, branch) or "").lower()
     if not _SHA_RE.match(sha):
@@ -575,7 +611,7 @@ def run_deploy(t: dict, slug: str, *, manual: bool = False, sha: str | None = No
                             "check it (a hung job blocks later deploys)", "high")
         return {"error": "a deploy for this repo is already running on the deployer"}
     if rc == 0:
-        checked = bool(dep.get("health_url"))
+        checked = dep.get("health_url") is not None
         if checked:
             failed = _health_gate(t, slug, dep, sha)
             if failed is not None:  # baseline stays at the last good commit

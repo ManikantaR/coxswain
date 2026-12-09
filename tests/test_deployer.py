@@ -401,6 +401,8 @@ def test_load_allowlist_rejects_bad_backup(tmp_path):
         {"rollback_run": {"cmd": "docker compose up -d"}},
         {"rollback_run": {"cmd": []}},
         {"rollback_run": {}},
+        # rollback_run without the tag step that creates `:rollback`
+        {"rollback_run": {"cmd": ["docker", "compose", "up", "-d"]}},
     ]
     for bad in bad_configs:
         with pytest.raises(ValueError):
@@ -444,7 +446,7 @@ def test_rollback_runs_only_rollback_run(tmp_path):
 
 def test_rollback_failure_reported(tmp_path):
     work = _init_work(tmp_path)
-    entry = {"cmd": ["true"], "cwd": str(work),
+    entry = {"cmd": ["true"], "cwd": str(work), "rollback": {"cmd": ["true"]},
              "rollback_run": {"cmd": [sys.executable, "-c", "import sys; sys.exit(4)"]}}
     httpd, base = _rollback_server(tmp_path, entry)
     try:
@@ -469,7 +471,7 @@ def test_rollback_404_401_409(tmp_path):
     finally:
         httpd.shutdown()
     slow = {"cmd": [sys.executable, "-c", "import time; time.sleep(5)"], "cwd": str(work),
-            "rollback_run": {"cmd": ["true"]}}
+            "rollback": {"cmd": ["true"]}, "rollback_run": {"cmd": ["true"]}}
     httpd, base = _rollback_server(tmp_path, slow)
     try:
         code, b = call(f"{base}/deploy/widgets/{head(work)}", "POST")
@@ -477,3 +479,20 @@ def test_rollback_404_401_409(tmp_path):
         assert call(f"{base}/rollback/widgets", "POST")[0] == 409  # deploy still running
     finally:
         httpd.shutdown()
+
+
+def test_load_allowlist_rollback_run_requires_tag_step(tmp_path):
+    root = tmp_path / "src"
+    root.mkdir()
+
+    def load(extra):
+        f = tmp_path / "allow.json"
+        f.write_text(json.dumps({"app": {"cmd": ["true"], "cwd": str(root / "app"), **extra}}))
+        return srv.load_allowlist(str(f), str(root))
+
+    run = {"cmd": ["docker", "compose", "up", "-d"]}
+    with pytest.raises(ValueError, match="rollback_run requires the rollback tag step"):
+        load({"rollback_run": run})
+    ok = load({"rollback": {"cmd": ["docker", "tag", "a:latest", "a:rollback"]},
+               "rollback_run": run})
+    assert ok["app"]["rollback_run"] == run

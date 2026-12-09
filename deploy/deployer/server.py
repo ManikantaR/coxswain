@@ -112,6 +112,9 @@ def load_allowlist(path: str, src_root: str = DEFAULT_SRC_ROOT,
             entry["rollback"] = {"cmd": _check_cmd(rollback.get("cmd"), f"{name}: rollback.cmd")}
         rollback_run = ent.get("rollback_run")
         if rollback_run is not None:
+            if rollback is None:  # `:rollback` is only ever produced by that tag step
+                raise ValueError(f"{name}: rollback_run requires the rollback tag step "
+                                 "(nothing else creates the :rollback image)")
             if not isinstance(rollback_run, dict):
                 raise ValueError(f"{name}: rollback_run must be a JSON object with cmd")
             entry["rollback_run"] = {"cmd": _check_cmd(rollback_run.get("cmd"),

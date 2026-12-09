@@ -233,6 +233,13 @@ internal `deployer-internal` network. It is behind a compose profile, so plain
      registry). It should start the `:rollback` image. coxd then records `deploy-rolled-back`
      and pings; if this command fails coxd records `deploy-failed` instead. A repo without it
      gets a 404 and coxd reports `deploy-failed` ("rollback failed").
+     `rollback_run` is only accepted alongside `rollback` (the tag step is what creates
+     `:rollback`; the deployer refuses to load the allowlist otherwise). coxd never rolls back
+     automatically when the commits since the last good deploy touch `deploy.migration_dirs`
+     or that range cannot be determined: it records `deploy-failed` (`rollback_held`) and
+     sends a high-priority ping. After a rollback coxd polls the health URL again; the
+     `deploy-rolled-back` event carries `recovered` and the ping says if it is still down.
+     A non-http(s) `health_url` is rejected (`deploy-skipped`) before anything deploys.
    The command must sync to `$EXPECTED_SHA` before building; the deployer only verifies HEAD
    afterwards (a stale tree fails the job). If the checkout is owned by another uid, add
    `-c safe.directory=<cwd>` to the git calls in the command as well.
