@@ -134,7 +134,7 @@ def has_branch(tid):
 
 
 def result(tid):
-    ev = [e for e in store.events(tid) if e["kind"] == "agy-branch-deleted"]
+    ev = [e for e in store.events(tid) if e["kind"] == "agy-branch-cleanup"]
     return ev[-1]["data"]["result"] if ev else None
 
 
@@ -158,7 +158,7 @@ check("branch exists before", has_branch(t1))
 check("superseded", agy_handoff.refresh_unblocked(store.get_task(t1)) == "superseded")
 check("branch deleted on supersede", not has_branch(t1))
 check("event recorded", result(t1) == "deleted")
-_ev = next(e for e in store.events(t1) if e["kind"] == "agy-branch-deleted")
+_ev = next(e for e in store.events(t1) if e["kind"] == "agy-branch-cleanup")
 check("event carries no identity", set(_ev["data"]) == {"branch", "result"})
 
 # --- open PR keeps the branch
@@ -202,6 +202,17 @@ check("push failure -> error, no raise",
 STATES[("acme/widgets", 605)] = "CLOSED"
 bump()
 agy_handoff._git = real_git
+
+# --- branch with unmerged agy commits is kept
+t5 = new_waiting(607)
+git(repo, "checkout", "-q", "-B", "agywork", "origin/main")
+(repo / "agy.py").write_text("y = 1\n")
+git(repo, "add", ".")
+git(repo, "commit", "-m", "agy work")
+git(repo, "push", "-q", "-f", "origin", f"agywork:refs/heads/coxd-agy/{t5}")
+git(repo, "checkout", "-q", "main")
+check("agy work: kept", agy_handoff.delete_handoff_branch(store.get_task(t5)) == "kept-agy-work"
+      and has_branch(t5))
 
 # --- non-agy lane never pushes
 pushes: list = []

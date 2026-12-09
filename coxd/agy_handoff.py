@@ -915,7 +915,8 @@ def remote_head(repo_path: str, task_id: str) -> str | None:
 def delete_handoff_branch(task: dict) -> str:
     """Best-effort delete of origin's coxd-agy/<id> for a superseded / dequeued card.
 
-    Returns "deleted", "kept-open-pr" (an open PR uses the branch), "skipped" (not an
+    Returns "deleted", "kept-open-pr" (an open PR uses the branch), "kept-agy-work" (the
+    branch has commits not on main, or that can't be checked), "skipped" (not an
     agy card, no repo/slug, or the branch is already gone) or "error". Never raises; fails
     safe (keeps the branch) when the open-PR check cannot be made."""
     tid = task.get("id")
@@ -925,8 +926,11 @@ def delete_handoff_branch(task: dict) -> str:
     branch = f"{BRANCH_PREFIX}{tid}"
     result = "error"
     try:
-        if remote_head(repo_path, tid) is None:
+        remote = remote_head(repo_path, tid)
+        if remote is None:
             result = "skipped"  # never pushed / already deleted (or origin unreachable)
+        elif _check_agy_work(repo_path, remote) is not False:
+            result = "kept-agy-work"  # unmerged commits (or check failed): never lose them
         else:
             import ci_triage  # lazy: matches the queue code above
 
@@ -949,7 +953,7 @@ def delete_handoff_branch(task: dict) -> str:
         result = "error"
     print(f"agy_handoff: handoff branch {branch}: {result}")
     try:
-        store.append_event(tid, "agy-branch-deleted", {"branch": branch, "result": result})
+        store.append_event(tid, "agy-branch-cleanup", {"branch": branch, "result": result})
     except Exception as e:  # noqa: BLE001
         print(f"agy_handoff: event for {branch} failed: {type(e).__name__}")
     return result
