@@ -117,7 +117,8 @@ def bump():
 t1 = new_waiting(501)
 STATES[("acme/widgets", 501)] = "CLOSED"
 bump()
-check("closed issue -> superseded", agy_handoff.refresh_unblocked(store.get_task(t1)) == "superseded")
+check("closed issue -> superseded",
+      agy_handoff.refresh_unblocked(store.get_task(t1)) == "superseded")
 t = store.get_task(t1)
 ev = [e for e in store.events(t1) if e["kind"] == "superseded"]
 check("closed: failed/superseded + archived",
