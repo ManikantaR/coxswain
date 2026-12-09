@@ -1018,9 +1018,6 @@ def refresh_unblocked(task: dict, now: float | None = None) -> str:
     main_sha = default_branch_sha(repo_path)
     if not main_sha or main_sha == base:
         return "skipped"
-    sup = superseded_reason(task)
-    if sup is not None:  # work already done / covered: retire the card, never re-plan it
-        return "superseded" if store.supersede_task(tid, sup[0], sup[1]) else "skipped"
     if agy_active(evs, now=now):
         already = any(
             e.get("kind") == "agy-replan-skipped"
@@ -1032,6 +1029,9 @@ def refresh_unblocked(task: dict, now: float | None = None) -> str:
             store.append_event(tid, "agy-replan-skipped",
                                {"reason": "agy-active", "to": main_sha})
         return "skipped"
+    sup = superseded_reason(task)
+    if sup is not None:  # work already done / covered (and agy idle): retire, never re-plan
+        return "superseded" if store.supersede_task(tid, sup[0], sup[1]) else "skipped"
     cwd = Path(repo_path)
     try:
         diff = _git(cwd, "diff", "--name-only", base, main_sha)
