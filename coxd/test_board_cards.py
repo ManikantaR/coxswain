@@ -225,7 +225,7 @@ def test_landed_compact_card_and_badge_markers() -> None:
     assert "PR merged into main" in html
     badge_line = html.split("const BADGE=")[1].split("\n")[0]
     assert "✓ merged" not in badge_line
-    assert "data-mode=archive" in html and "gbtn arb" not in html
+    assert "data-mode=archive" in html
     ck_line = html.split("function cardKey")[1].split("\n")[0]
     assert "t.merged_at" in ck_line and "t.deployed_at" in ck_line and "t.pr_url" in ck_line
     sig_seg = html.split("const k=JSON.stringify")[1].split("\n")[0]
@@ -457,7 +457,6 @@ def test_safer_archive_html_and_archived_tab_js() -> None:
     assert "v-archived" in html
     assert "data-view=archived" in html
     assert "tb-archived" in html
-    assert "gbtn arb" not in html
 
     ck_line = html.split("function cardKey")[1].split("\n")[0]
     assert "t.archived_at" in ck_line and "t.archive_kind" in ck_line
@@ -484,6 +483,77 @@ def test_safer_archive_html_and_archived_tab_js() -> None:
             "task-test-mid",
             "task-test-old",
         ]
+
+
+def _action_row_html(task: dict) -> str | None:
+    node = shutil.which("node")
+    if not node:
+        return None
+    html = board._HTML
+    fns = []
+    for name in ("visArch", "archBtn", "ovHtml", "primHtml", "actionRow"):
+        m = re.search(rf"^function {name}\(.*$", html, re.M)
+        assert m is not None, name
+        fns.append(m.group(0))
+    js = (
+        "const esc=s=>String(s);const prNumOf=()=>null;const open=new Set();"
+        "const planL=()=>'Plan';const amFmt=()=>'';const num=x=>typeof x==='number';\n"
+        + "\n".join(fns)
+        + "\nconsole.log(JSON.stringify(actionRow("
+        + json.dumps(task)
+        + ")));"
+    )
+    res = subprocess.run([node, "-e", js], capture_output=True, text=True, timeout=30)
+    assert res.returncode == 0, res.stderr
+    return json.loads(res.stdout)
+
+
+def _split_menu(row: str) -> tuple[str, str]:
+    i = row.find("<div class=ovf>")
+    return (row, "") if i < 0 else (row[:i], row[i:])
+
+
+def test_visible_archive_on_landed_and_failed_action_row() -> None:
+    for state in ("landed", "failed"):
+        row = _action_row_html(
+            {"id": "task-test-x", "state": state, "archivable": True, "archived": False}
+        )
+        if row is None:
+            return
+        outside, menu = _split_menu(row)
+        assert 'class="gbtn arb" data-mode=archive' in outside
+        assert f'data-state="{state}"' in outside
+        assert "data-mode=archive" not in menu
+
+
+def test_needs_human_archive_stays_in_menu_and_pr_ready_has_none() -> None:
+    row = _action_row_html(
+        {"id": "task-test-nh", "state": "needs_human", "archivable": True, "archived": False}
+    )
+    if row is None:
+        return
+    outside, menu = _split_menu(row)
+    assert "data-mode=archive" not in outside
+    assert 'role=menuitem class=arb data-mode=archive data-state="needs_human"' in menu
+    assert "Archiving stops coxd resuming" in board._HTML
+    row = _action_row_html(
+        {"id": "task-test-pr", "state": "pr_ready", "archivable": False, "archived": False}
+    )
+    assert row is not None and "data-mode=archive" not in row
+    row = _action_row_html(
+        {"id": "task-test-arc", "state": "landed", "archivable": False, "archived": True}
+    )
+    assert row is not None
+    assert "data-mode=unarchive" in row and "data-mode=archive " not in row
+    assert "gbtn arb" not in row
+
+
+def test_visible_archive_in_collapsed_cards_source() -> None:
+    html = board._HTML
+    mini = html.split("if(!isExp&&(t.state==='landed'||t.archived)){")[1].split("}else{")[0]
+    assert "(visArch(t)?archBtn(t):'')+ovHtml(ov)" in mini
+    assert "else if(t.archivable&&!visArch(t))ov.push(archBtn(t,true))" in mini
+    assert "primHtml(t,prNum)||visArch(t)" in html
 
 
 if __name__ == "__main__":
