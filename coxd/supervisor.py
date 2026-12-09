@@ -242,10 +242,31 @@ async def _runner(concurrency: int, worker_model: str, review_model: str,
                     break
                 if t["id"] in _running or t.get("repo") in busy:
                     continue
+                if t.get("reason") in (None, "", agy_handoff.AGY_REPLAN):
+                    # Fresh / re-plan card whose issue closed or got a newer task:
+                    # retire it instead of planning it again. (Resume reasons are
+                    # deliberate and never superseded; a board /retry requeues with no
+                    # reason and is superseded like a fresh card.)
+                    try:
+                        sup = await asyncio.to_thread(agy_handoff.superseded_reason, t)
+                    except Exception as e:  # noqa: BLE001 - fail open
+                        print(f"supersede check failed for {t['id']}: {type(e).__name__}")
+                        sup = None
+                    if sup is not None:
+                        store.supersede_task(t["id"], sup[0], sup[1])
+                        continue
                 if t.get("repo") not in capped:
                     capped[t.get("repo")] = _over_cap(t.get("repo"))
                 if capped[t.get("repo")]:
                     continue  # over its daily cost cap: waits for tomorrow, others run
+                _claim = "fixing" if (
+                    (t.get("reason") == board.HUMAN_RESUME and t.get("session_id"))
+                    or (t.get("reason") in (_AUTO_RESUME, quota.QUOTA_RESUME)
+                        and t.get("session_id"))) else "working"
+                # Claim atomically: the supersede lookup above awaited, so the card may
+                # have been archived/stopped from the board meanwhile.
+                if not store.cas_state(t["id"], "queued", _claim):
+                    continue
                 busy.add(t.get("repo"))
                 _last_started_repo = t.get("repo")
                 # An orphan reclaimed for auto-resume (session preserved) continues
@@ -253,18 +274,15 @@ async def _runner(concurrency: int, worker_model: str, review_model: str,
                 # which clears the reason — starts from the brief.
                 if t.get("reason") == board.HUMAN_RESUME and t.get("session_id"):
                     note = _latest_resume_note(t["id"])
-                    store.set_state(t["id"], "fixing")  # claim before the next scan
                     _running[t["id"]] = asyncio.create_task(
                         _run_one_resume(t["id"], worker_model, review_model, effort,
                                         note=note, human_note=True))
                 elif t.get("reason") in (_AUTO_RESUME, quota.QUOTA_RESUME) and t.get("session_id"):
-                    store.set_state(t["id"], "fixing")  # claim before the next scan
                     after_quota = t.get("reason") == quota.QUOTA_RESUME  # read before the claim
                     _running[t["id"]] = asyncio.create_task(
                         _run_one_resume(t["id"], worker_model, review_model, effort,
                                         after_quota=after_quota))
                 else:
-                    store.set_state(t["id"], "working")  # claim before the next scan
                     _running[t["id"]] = asyncio.create_task(
                         _run_one(t["id"], worker_model, review_model, effort))
         _auto_retry_scan(worker_model, review_model, effort, concurrency=concurrency)

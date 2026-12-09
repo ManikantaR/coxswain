@@ -86,6 +86,7 @@ _PR_FILES_CACHE: dict[tuple[str, int, str], set[str]] = {}
 _PR_FILES_CACHE_MAX = 256
 _ISSUE_LABEL_CACHE: dict[tuple[str, int], tuple[float, set[str]]] = {}
 _ISSUE_LABEL_TTL_S = 60.0
+_ISSUE_STATE_CACHE: dict[tuple[str, int], tuple[float, str]] = {}
 _ISSUE_LABEL_CACHE_MAX = 512
 
 
@@ -267,6 +268,51 @@ def _pr_files(slug: str, number: int, head_oid: str) -> set[str]:
     if head_oid:
         _cache_put(_PR_FILES_CACHE, key, files, _PR_FILES_CACHE_MAX)
     return set(files)
+
+
+def issue_state(slug: str, issue: int) -> str | None:
+    """`OPEN` / `CLOSED` for a GitHub issue, or None when the lookup fails (callers
+    treat None as "not closed": a flaky `gh` must never retire a live card)."""
+    now = time.time()
+    key = (slug, issue)
+    hit = _ISSUE_STATE_CACHE.get(key)
+    if hit is not None and now - hit[0] < _ISSUE_LABEL_TTL_S:
+        return hit[1]
+    try:
+        rc, out = _gh(["issue", "view", str(issue), "-R", slug, "--json", "state"])
+    except Exception as e:  # noqa: BLE001
+        print(f"agy_handoff: gh issue view failed: {type(e).__name__}")
+        return None
+    if rc != 0:
+        return None
+    try:
+        data = json.loads(out or "{}")
+    except ValueError:
+        return None
+    st = data.get("state") if isinstance(data, dict) else None
+    if not isinstance(st, str):
+        return None
+    st = st.upper()
+    _cache_put(_ISSUE_STATE_CACHE, key, (now, st), _ISSUE_LABEL_CACHE_MAX)
+    return st
+
+
+def superseded_reason(task: dict) -> tuple[str, str | None] | None:
+    """Why a waiting/queued card should not be planned or started: ("issue-closed", None)
+    when its GitHub issue is closed, ("newer-task", id) when a newer non-failed,
+    non-archived task covers the same repo + issue. None otherwise (also on lookup error)."""
+    ref = store.issue_ref(task.get("brief"))
+    if ref is None:
+        return None
+    newer = store.newer_live_task(task)
+    if newer is not None:
+        return "newer-task", newer["id"]
+    try:
+        if issue_state(*ref) == "CLOSED":
+            return "issue-closed", None
+    except Exception as e:  # noqa: BLE001 - fail open
+        print(f"agy_handoff: issue state check failed: {type(e).__name__}")
+    return None
 
 
 def _issue_labels(slug: str, issue: int) -> set[str]:
@@ -629,7 +675,7 @@ def notify_queue(now: float | None = None) -> list[str]:
         if t is None or not (state["blocked"].get(r["id"]) or replan_skipped_pending(r["id"])):
             continue
         try:
-            changed = refresh_unblocked(t) in ("refreshed", "replan") or changed
+            changed = refresh_unblocked(t) in ("refreshed", "replan", "superseded") or changed
         except Exception as e:  # noqa: BLE001 - never break the queue pass
             print(f"agy_handoff: refresh failed for {r['id']}: {type(e).__name__}")
     if changed:
@@ -954,6 +1000,7 @@ def refresh_unblocked(task: dict, now: float | None = None) -> str:
 
     Returns "refreshed" (untouched branch re-pointed at main, base_sha updated, plan
     kept), "replan" (a planned file changed on main, so queue a new plan round),
+    "superseded" (its issue is closed or a newer task covers it: archived, not re-planned),
     "skipped" (nothing to do, agy is active, or the branch carries human commits),
     or "error". Plain git only; agy is never run.
     """
@@ -982,6 +1029,9 @@ def refresh_unblocked(task: dict, now: float | None = None) -> str:
             store.append_event(tid, "agy-replan-skipped",
                                {"reason": "agy-active", "to": main_sha})
         return "skipped"
+    sup = superseded_reason(task)
+    if sup is not None:  # work already done / covered (and agy idle): retire, never re-plan
+        return "superseded" if store.supersede_task(tid, sup[0], sup[1]) else "skipped"
     cwd = Path(repo_path)
     try:
         diff = _git(cwd, "diff", "--name-only", base, main_sha)
