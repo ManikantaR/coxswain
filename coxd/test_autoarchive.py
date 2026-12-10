@@ -91,3 +91,36 @@ def test_already_archived_not_rearchived() -> None:
 def test_recent_updated_bump_does_not_defer() -> None:
     _mk("task-test-9", "landed", 30, bump_updated=True)
     assert autoarchive.sweep() == ["task-test-9"]
+
+
+def test_unarchived_landed_card_stays_visible() -> None:
+    _mk("task-test-10", "landed", 100)
+    store.archive_task("task-test-10")
+    store.unarchive_task("task-test-10")
+    assert autoarchive.sweep() == []
+    assert not _archived("task-test-10")
+    # ...until another full window passes after the unarchive
+    assert autoarchive.sweep(now=time.time() + 25 * H) == ["task-test-10"]
+
+
+def test_fallback_to_updated_without_state_events() -> None:
+    _mk("task-test-11", "landed", 30)
+    _mk("task-test-12", "landed", 1)
+    with sqlite3.connect(store.db_path()) as c:
+        c.execute("DELETE FROM events WHERE kind='state'")
+        c.execute("UPDATE tasks SET updated=? WHERE id='task-test-11'", (time.time() - 30 * H,))
+    assert autoarchive.sweep() == ["task-test-11"]
+
+
+def test_relanded_uses_latest_landed_event() -> None:
+    _mk("task-test-13", "landed", 100)
+    store.set_state("task-test-13", "working", "reopen")
+    store.set_state("task-test-13", "landed", "again")  # fresh event, now
+    assert autoarchive.sweep() == []
+    assert not _archived("task-test-13")
+
+
+def test_archive_only_state_guard() -> None:
+    _mk("task-test-14", "pr_ready", 1)
+    assert store.archive_task("task-test-14", only_state="landed") is False
+    assert not _archived("task-test-14")

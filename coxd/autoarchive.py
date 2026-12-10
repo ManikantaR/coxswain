@@ -29,12 +29,16 @@ def configured_hours() -> float:
 
 
 def _landed_ts(t: dict) -> float | None:
-    """When the task landed: latest `state=landed` event, else updated/created."""
+    """When the clock starts: latest `state=landed` or `unarchived` event (a manual
+    unarchive restarts it), else updated/created."""
     ts: float | None = None
     for e in store.events(t["id"]):
         d = e.get("data")
-        if (e.get("kind") == "state" and isinstance(d, dict)
-                and d.get("state") == "landed" and e.get("ts") is not None):
+        if e.get("ts") is None:
+            continue
+        if e.get("kind") == "unarchived" or (
+                e.get("kind") == "state" and isinstance(d, dict)
+                and d.get("state") == "landed"):
             ts = float(e["ts"])
     if ts is not None:
         return ts
@@ -62,7 +66,8 @@ def sweep(now: float | None = None, hours: float | None = None) -> list[str]:
             cur = store.get_task(tid)  # re-check: state may have moved since listing
             if not cur or cur["state"] != "landed" or cur.get("archived_at"):
                 continue
-            store.archive_task(tid)
+            if not store.archive_task(tid, only_state="landed"):
+                continue
             archived.append(tid)
             print(f"[auto-archive] archived {tid} (landed {(now - landed) / 3600:.1f}h ago)")
         except Exception as e:  # noqa: BLE001 - one bad card must not stop the sweep
