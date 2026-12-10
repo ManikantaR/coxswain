@@ -14,6 +14,7 @@ import os
 import time
 
 import agy_handoff
+import autoarchive
 import automerge
 import board
 import factory
@@ -32,6 +33,7 @@ import watchdog
 
 _CLEANUP_INTERVAL_S = 60
 _PRUNE_INTERVAL_S = 86400
+_AUTO_ARCHIVE_INTERVAL_S = 900
 
 # Populated by `_runner`, read by `cancel()` — lets the board stop an in-flight
 # task (kill its asyncio.Task, which propagates a CancelledError into whatever
@@ -329,6 +331,16 @@ async def _prune_loop() -> None:
         await asyncio.sleep(_PRUNE_INTERVAL_S)
 
 
+async def _auto_archive_loop() -> None:
+    """Archive landed cards older than COXD_AUTO_ARCHIVE_LANDED_HOURS (0 = off)."""
+    while True:
+        try:
+            await asyncio.to_thread(autoarchive.sweep)
+        except Exception as e:  # noqa: BLE001 - log and keep polling, never die
+            print(f"auto-archive pass failed: {type(e).__name__}")
+        await asyncio.sleep(_AUTO_ARCHIVE_INTERVAL_S)
+
+
 async def serve(host: str | None = None, port: int = 8791, concurrency: int = 2,
                 worker_model: str | None = None,
                 review_model: str | None = None,
@@ -361,5 +373,6 @@ async def serve(host: str | None = None, port: int = 8791, concurrency: int = 2,
                          _runner(concurrency, worker_model, review_model, effort),
                          _cleanup_loop(concurrency),
                          _prune_loop(),
+                         _auto_archive_loop(),
                          watchdog.run(),
                          intake.run())
