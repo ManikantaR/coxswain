@@ -459,21 +459,30 @@ def findings_of(task: dict) -> list[dict]:
     return [f for f in v if isinstance(f, dict)] if isinstance(v, list) else []
 
 
-def archive_task(task_id: str) -> None:
+def archive_task(task_id: str, only_state: str | None = None) -> bool:
     """Manually archive a task now, regardless of age — the board's per-tile Archive
     button. Distinct from the age-based auto-archive in board.py's `_is_archived`,
-    which this timestamp also satisfies once set (both checks share the same field)."""
+    which this timestamp also satisfies once set (both checks share the same field).
+    With `only_state`, archives only if the task is still in that state and not yet
+    archived (atomic); returns whether it applied."""
+    sql = "UPDATE tasks SET archived_at=?, updated=? WHERE id=?"
+    args: list = [time.time(), time.time(), task_id]
+    if only_state is not None:
+        sql += " AND state=? AND archived_at IS NULL"
+        args.append(only_state)
     with _conn() as c:
-        c.execute("UPDATE tasks SET archived_at=?, updated=? WHERE id=?",
-                  (time.time(), time.time(), task_id))
-    import status  # lazy: status imports store
-    status.refresh_for_task(task_id)
+        ok = c.execute(sql, args).rowcount == 1
+    if ok:
+        import status  # lazy: status imports store
+        status.refresh_for_task(task_id)
+    return ok
 
 
 def unarchive_task(task_id: str) -> None:
     with _conn() as c:
         c.execute("UPDATE tasks SET archived_at=NULL, updated=? WHERE id=?",
                   (time.time(), task_id))
+    append_event(task_id, "unarchived", {})  # lets auto-archive restart its clock
     import status  # lazy: status imports store
     status.refresh_for_task(task_id)
 
