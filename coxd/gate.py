@@ -389,6 +389,48 @@ def _review_patterns(entry: dict | None) -> list[str]:
     return [p.strip() for p in pats if p.strip()]
 
 
+# --- PII numeric-skip classes (independent of review_exclude) -----------------------------
+# The `card`/`ssn` rules false-positive on minified/vendored assets and generated migration
+# metadata. These classes skip ONLY the numeric rules (denylist/secret/path rules still run).
+# They are deliberately NOT tied to `review_exclude` (which answers "what does the reviewer
+# read?" and which a repo replaces wholesale). A repo may ADD globs via `pii_numeric_skip`
+# but can never remove a built-in.
+DEFAULT_PII_NUMERIC_SKIP = [
+    "**/vendor/**", "vendor/**", "*.min.js", "*.min.css", "*.map",
+    "**/meta/_journal.json", "**/meta/*_snapshot.json",
+    # lockfiles (integrity hashes/versions): skipped by the numeric rules before too, via
+    # DEFAULT_REVIEW_EXCLUDE
+    "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "poetry.lock", "uv.lock",
+    "Cargo.lock",
+]
+# Extras that would switch the numeric rules off for ordinary source are refused. Judged by
+# the real matcher (not a string blacklist) so equivalent forms (`*/`, `**/`, `./**`-ish,
+# `/**`, backslashes, `src/**`, `*.py`) can't widen the skip to real source files.
+_PII_SKIP_PROBES = (
+    "src/app.py", "lib/b.py", "src/a.ts", "app.py", "index.js", "main.go", "a/b/c.txt",
+    "README.md", "Makefile", "pkg/mod/handler.java",
+)
+
+
+def _pii_skip_too_broad(pat: str) -> bool:
+    import pii  # lazy: keep gate import-light
+    return any(pii.matches_any(probe, [pat]) for probe in _PII_SKIP_PROBES)
+
+
+def _pii_skip_patterns(entry: dict | None) -> list[str]:
+    out = list(DEFAULT_PII_NUMERIC_SKIP)
+    extra = (entry or {}).get("pii_numeric_skip")
+    if not isinstance(extra, list):
+        return out  # absent/malformed: built-ins only (never open)
+    for p in extra:
+        if not isinstance(p, str):
+            continue
+        p = p.strip().replace("\\", "/")
+        if p and p not in out and not _pii_skip_too_broad(p):
+            out.append(p)
+    return out
+
+
 def _pathspec(pat: str) -> str:
     # git's :(glob) anchors at the repo root; a slash-less pattern ("*.min.js",
     # "package-lock.json") should match at any depth, as in .gitignore.

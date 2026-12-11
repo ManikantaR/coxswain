@@ -207,6 +207,9 @@ def scout(repo_path: Path) -> dict:
                    # globs left out of the review diff; None = gate.DEFAULT_REVIEW_EXCLUDE,
                    # a list replaces it
                    "review_exclude": None,
+                   # extra globs where ONLY the numeric PII rules (card/ssn) are skipped;
+                   # additive to gate.DEFAULT_PII_NUMERIC_SKIP, never removes a built-in
+                   "pii_numeric_skip": [],
                    # Opt-in auto-deploy after a merge lands (landed.py). Disabled by
                    # default — set enabled+command per repo. cwd defaults to the repo;
                    # gate_on_ci skips the deploy if the target branch's CI is red.

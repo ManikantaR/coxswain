@@ -294,7 +294,8 @@ def _pii_items(repo_path: Path, base: str, ref: str, title: str, body: str,
     names are NOT scanned. Changed paths are scanned too; a path that itself hits is
     reported only as `path:<i>` / `diff:path:<i>`, never by name.
     If `skip_out` is given, it receives {diff location: path} for every diff whose path
-    matches the `exclude` globs (vendored/minified: numeric rules don't apply there). The
+    matches the `exclude` globs (gate._pii_skip_patterns: vendored/minified assets and generated
+    migration metadata, where numeric rules don't apply). The
     value is None for a path that itself hits a rule — it must not be named."""
     _git_text(repo_path, "rev-parse", "--verify", "--quiet", f"{base}^{{commit}}")
     _git_text(repo_path, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
@@ -372,7 +373,7 @@ def _pii_gate(task_id: str, t: dict, repo_path: Path, branch: str, wt: Path,
             return _pii_block(task_id, "pii-scan-error", {"error": why})
         if missing:
             store.append_event(task_id, "pii-denylist-missing", {})
-        excl = gate._review_patterns(entry)
+        excl = gate._pii_skip_patterns(entry)
         skipped: dict[str, str | None] = {}
         hits = pii.scan(_pii_items(repo_path, base, sha, title, body, deny, excl, skipped),
                         deny, set(skipped))
