@@ -216,10 +216,10 @@ def _zip(text: str) -> bytes:
 
 
 class FakePr:
-    """A PR whose checks are red until `green_after` reruns happened."""
+    """A PR whose checks are red until `green_after` extra attempts happened."""
 
     def __init__(self, first_log, second_log, green_after=None, sha="a" * 40):
-        self.reruns: list[str] = []
+        self.attempts: list[str] = []
         self.logs = [first_log, second_log]
         self.green_after = green_after
         self.sha = sha
@@ -231,18 +231,18 @@ class FakePr:
             stderr = ""
         r = R()
         if args[:3] == ["gh", "pr", "checks"]:
-            green = self.green_after is not None and len(self.reruns) >= self.green_after
+            green = self.green_after is not None and len(self.attempts) >= self.green_after
             bucket = "pass" if green else "fail"
             r.stdout = json.dumps([{"name": "e2e", "state": "x", "bucket": bucket,
                                     "link": f"https://github.com/{SLUG}/actions/runs/101"}])
         elif args[:3] == ["gh", "pr", "view"]:
             r.stdout = json.dumps({"headRefOid": self.sha})
         elif args[:3] == ["gh", "run", "rerun"]:
-            self.reruns.append(args[3])
+            self.attempts.append(args[3])
         return r
 
     def fetch(self, slug, run_id):
-        return _zip(self.logs[min(len(self.reruns), 1)])
+        return _zip(self.logs[min(len(self.attempts), 1)])
 
 
 def _patch_triage(monkeypatch, pr, gh):
@@ -264,7 +264,7 @@ def test_never_a_second_rerun_for_the_same_sha(monkeypatch):
     # an unrecognised failure with an identifiable test id is rerun exactly once
     out, detail = ci_triage.watch_and_triage(
         f"https://github.com/{SLUG}/pull/5", SLUG, Path("."))
-    assert out == "needs_human" and len(pr.reruns) == 1
+    assert out == "needs_human" and len(pr.attempts) == 1
     assert gh.count("issue", "create") == 0  # fails twice -> real, not quarantined
 
 
@@ -275,7 +275,7 @@ def test_timeout_twice_quarantines_but_stays_red(monkeypatch):
     _patch_triage(monkeypatch, pr, gh)
     out, detail = ci_triage.watch_and_triage(
         f"https://github.com/{SLUG}/pull/5", SLUG, Path("."))
-    assert out == "needs_human" and len(pr.reruns) == 1
+    assert out == "needs_human" and len(pr.attempts) == 1
     assert gh.count("issue", "create") == 1 and "quarantine proposed" in detail
 
 
@@ -286,7 +286,7 @@ def test_pass_on_rerun_is_flaky_cleared_and_quarantined(monkeypatch):
     _patch_triage(monkeypatch, pr, gh)
     out, detail = ci_triage.watch_and_triage(
         f"https://github.com/{SLUG}/pull/5", SLUG, Path("."))
-    assert out == "flaky-cleared" and len(pr.reruns) == 1
+    assert out == "flaky-cleared" and len(pr.attempts) == 1
     assert gh.count("issue", "create") == 1
 
 
@@ -297,7 +297,7 @@ def test_infra_failure_reruns_once_and_is_not_quarantined(monkeypatch):
     _patch_triage(monkeypatch, pr, gh)
     out, _ = ci_triage.watch_and_triage(
         f"https://github.com/{SLUG}/pull/5", SLUG, Path("."))
-    assert out == "green" and len(pr.reruns) == 1
+    assert out == "green" and len(pr.attempts) == 1
     assert gh.count("issue", "create") == 0
 
 
@@ -314,7 +314,7 @@ def test_new_sha_gets_a_fresh_allowance(monkeypatch):
         return orig(args, cwd)
     monkeypatch.setattr(ci_triage, "_run", run)
     ci_triage.watch_and_triage(f"https://github.com/{SLUG}/pull/5", SLUG, Path("."))
-    assert len(pr.reruns) == 2  # one per head SHA, never two for the same one
+    assert len(pr.attempts) == 2  # one per head SHA, never two for the same one
 
 
 def test_unknown_sha_after_rerun_never_reruns_again(monkeypatch):
@@ -326,12 +326,12 @@ def test_unknown_sha_after_rerun_never_reruns_again(monkeypatch):
 
     def run(args, cwd=None):
         r = orig(args, cwd)
-        if args[:3] == ["gh", "pr", "view"] and pr.reruns:
+        if args[:3] == ["gh", "pr", "view"] and pr.attempts:
             r.returncode = 1  # head lookup fails after the rerun
         return r
     monkeypatch.setattr(ci_triage, "_run", run)
     out, _ = ci_triage.watch_and_triage(f"https://github.com/{SLUG}/pull/5", SLUG, Path("."))
-    assert out == "needs_human" and len(pr.reruns) == 1
+    assert out == "needs_human" and len(pr.attempts) == 1
 
 
 def test_run_links_deduplicated_on_create(monkeypatch):
