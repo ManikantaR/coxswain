@@ -60,9 +60,10 @@ def test_blocked() -> None:
 
 
 def test_manual() -> None:
-    assert grade.grade(_task("landed"), [_ev("streak", clean=False, foreign_commits=True)]) == "manual"
-    assert grade.grade(_task("landed"), [_ev("streak", clean=True, foreign_commits=False)]) == "success"
-    assert grade.grade(_task("landed"), [_ev("streak", clean=True)]) == "success"
+    landed = _task("landed")
+    assert grade.grade(landed, [_ev("streak", clean=False, foreign_commits=True)]) == "manual"
+    assert grade.grade(landed, [_ev("streak", clean=True, foreign_commits=False)]) == "success"
+    assert grade.grade(landed, [_ev("streak", clean=True)]) == "success"
     t = _task("needs_human", archived_at=5.0, pr_url="https://example.invalid/pr/1")
     assert grade.grade(t, []) == "manual"
     assert grade.grade(t, [_ev("superseded")]) == "blocked"
