@@ -13,8 +13,10 @@ because its base defaulted to `HEAD~1` — correct only when the branch has exac
 Any internal fix-round (a second commit) broke it, and it had already done this silently on
 two *already-merged* PRs' reviews before anyone noticed.
 
-Run `scripts/diagnose.py` from this skill's directory (needs the coxd venv active or
-reachable — the script inserts `coxd/`'s path itself, four levels up from the script).
+Run `scripts/diagnose.py` from this skill's directory, with the coxd venv active, wherever
+coxd's source and store are (inside the coxd container on the NAS host, or a dev checkout).
+The script finds `coxd/` itself: `$COXSWAIN_DIR/coxd` if set, else the coxswain repo the
+plugin sits in, else `~/repo/coxswain/coxd`.
 
 ## When to reach for this
 
