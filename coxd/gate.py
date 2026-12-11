@@ -398,9 +398,23 @@ def _review_patterns(entry: dict | None) -> list[str]:
 DEFAULT_PII_NUMERIC_SKIP = [
     "**/vendor/**", "vendor/**", "*.min.js", "*.min.css", "*.map",
     "**/meta/_journal.json", "**/meta/*_snapshot.json",
+    # lockfiles (integrity hashes/versions): skipped by the numeric rules before too, via
+    # DEFAULT_REVIEW_EXCLUDE
+    "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "poetry.lock", "uv.lock",
+    "Cargo.lock",
 ]
-# Extras that would switch the numeric rules off wholesale are refused.
-_PII_SKIP_TOO_BROAD = {"*", "**", "**/*", "**/**", "/", "/**", "*/**", "**/", "."}
+# Extras that would switch the numeric rules off for ordinary source are refused. Judged by
+# the real matcher (not a string blacklist) so equivalent forms (`*/`, `**/`, `./**`-ish,
+# `/**`, backslashes, `src/**`, `*.py`) can't widen the skip to real source files.
+_PII_SKIP_PROBES = (
+    "src/app.py", "lib/b.py", "src/a.ts", "app.py", "index.js", "main.go", "a/b/c.txt",
+    "README.md", "Makefile", "pkg/mod/handler.java",
+)
+
+
+def _pii_skip_too_broad(pat: str) -> bool:
+    import pii  # lazy: keep gate import-light
+    return any(pii.matches_any(probe, [pat]) for probe in _PII_SKIP_PROBES)
 
 
 def _pii_skip_patterns(entry: dict | None) -> list[str]:
@@ -411,8 +425,8 @@ def _pii_skip_patterns(entry: dict | None) -> list[str]:
     for p in extra:
         if not isinstance(p, str):
             continue
-        p = p.strip()
-        if p and p not in _PII_SKIP_TOO_BROAD and p not in out:
+        p = p.strip().replace("\\", "/")
+        if p and p not in out and not _pii_skip_too_broad(p):
             out.append(p)
     return out
 

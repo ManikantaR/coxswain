@@ -66,6 +66,9 @@ branch("named", {f"vendor/{TERM}.min.js": f"var n={DIGITS};"})
 
 branch("meta", {"drizzle/meta/_journal.json": f'{{"id": {DIGITS}}}',
                 "db/migrations/meta/0001_snapshot.json": f'{{"id": {DIGITS}}}'})
+branch("lock", {"package-lock.json": f'{{"integrity": {DIGITS}}}',
+                "web/pnpm-lock.yaml": f"v: {DIGITS}", "Cargo.lock": f"x = {DIGITS}",
+                "yarn.lock": f"v {DIGITS}", "poetry.lock": f"h {DIGITS}", "uv.lock": f"h {DIGITS}"})
 branch("srcts", {"src/a.ts": f"const n = {DIGITS};"})
 branch("srcpy", {"lib/b.py": f"n = {DIGITS}"})
 branch("snapname", {"snapshot.json": f'{{"id": {DIGITS}}}'})
@@ -119,6 +122,17 @@ check("denylist in vendor still blocks with override", out == "pii-block"
 for bad in ([], ["other/**"], "x", [1, None], ["**"], ["*"], ["**/*"]):
     out, _ = gate("vend", pii_numeric_skip=bad)
     check(f"built-in vendor skip survives pii_numeric_skip={bad!r}", out is None)
+out, evs = gate("lock")
+sc = scan_ev(evs)
+check("lockfiles with long digit runs not flagged for card", out is None and sc
+      and sc[0]["numeric_skipped_total"] == 6)
+BROAD = ["*/", "**/", "/**", "./**", "*/**", "**/**/", "\\**", "/*", "?*", "**/*.py", "*.py",
+         "src/**", "src/*", "{src,lib}/**", " ** ", "**/*.*", "*.*", "**/?*", "*/*", "*/*/**"]
+for pat in BROAD:
+    for br in ("src", "srcpy"):
+        out, evs = gate(br, pii_numeric_skip=[pat])
+        check(f"broad extra {pat!r} cannot skip real source ({br})", out == "pii-block"
+              and '"card"' in json.dumps(evs))
 for br in ("src", "srcts", "srcpy"):
     for reg in ({}, {"review_exclude": OVR}, {"pii_numeric_skip": ["**"]}):
         out, evs = gate(br, **reg)
