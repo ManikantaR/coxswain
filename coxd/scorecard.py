@@ -6,6 +6,8 @@ import statistics
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
+import grade as _grade
+
 NEEDS_YOU = frozenset({"pr_ready", "needs_human", "waiting_agy", "needs_choice"})
 _LANE_ORDER = {"claude": 0, "agy": 1}
 
@@ -202,3 +204,82 @@ def over_budget(cost: float | None, threshold: float | None) -> bool:
     if not (math.isfinite(cost) and math.isfinite(threshold)) or threshold <= 0:
         return False
     return float(cost) > float(threshold)
+
+
+def _month_bounds(now: float, tz: str) -> tuple[float, float, float]:
+    """(previous month start, current month start, next month start) as epoch seconds."""
+    try:
+        z = ZoneInfo(tz)
+    except Exception:
+        z = ZoneInfo("UTC")
+    d = datetime.fromtimestamp(now, z).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    prev = (d - timedelta(days=1)).replace(day=1)
+    nxt = (d + timedelta(days=32)).replace(day=1)
+    return prev.timestamp(), d.timestamp(), nxt.timestamp()
+
+
+def _finite_ts(v: object) -> float | None:
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+        return None
+    return float(v)
+
+
+def _empty_repo(repo: str) -> dict:
+    return {"repo": repo, "total": 0, "landed": 0, "landed_known": 0,
+            "landed_cost": None, "cost_per_merged": None,
+            "classes": {c: {"count": 0, "total_cost": None, "cost_unknown": 0}
+                        for c in _grade.CLASSES}}
+
+
+def outcomes_by_month(tasks: list[dict],
+                      events: dict[str, list[dict]] | list[list[dict]],
+                      now: float, tz: str = "UTC") -> dict:
+    """Per repo and outcome class: count, total cost and cost per merged PR, for the
+    current and previous calendar month (in `tz`).
+
+    A task is bucketed by when it landed (its `landed` state event), else by its last
+    update. Only graded tasks (see grade.grade) are counted. Cost is the Claude-lane USD
+    cost; a task without cost data is *unknown*, never zero: it is tallied in
+    `cost_unknown` and left out of both the totals and the cost-per-merged-PR division.
+    `cost_per_merged` = spend on landed tasks with known cost / number of those tasks,
+    or None when there are none (rendered as "-")."""
+    prev_s, cur_s, nxt_s = _month_bounds(now, tz)
+    buckets: dict[str, dict[str, dict]] = {"current": {}, "previous": {}}
+    for t, evs in zip(tasks, _events_for(tasks, events), strict=True):
+        cls = _grade.grade(t, evs)
+        if cls is None:
+            continue
+        landed = t.get("state") == "landed"
+        ts = (_landed_ts(evs) if landed else None)
+        if ts is None:
+            ts = _finite_ts(t.get("updated")) or _finite_ts(t.get("created"))
+        if ts is None:
+            continue
+        if cur_s <= ts < nxt_s:
+            month = "current"
+        elif prev_s <= ts < cur_s:
+            month = "previous"
+        else:
+            continue
+        repo = str(t.get("repo") or "")
+        r = buckets[month].setdefault(repo, _empty_repo(repo))
+        cell = r["classes"][cls]
+        r["total"] += 1
+        cell["count"] += 1
+        c = _num_cost(t.get("cost")) if _lane_of(t) == "claude" else None
+        if c is None:
+            cell["cost_unknown"] += 1
+        else:
+            cell["total_cost"] = round((cell["total_cost"] or 0.0) + c, 4)
+        if landed:
+            r["landed"] += 1
+            if c is not None:
+                r["landed_known"] += 1
+                r["landed_cost"] = round((r["landed_cost"] or 0.0) + c, 4)
+    out: dict = {"months": {"current": cur_s, "previous": prev_s}}
+    for month, repos in buckets.items():
+        for r in repos.values():
+            if r["landed_known"]:
+                r["cost_per_merged"] = round(r["landed_cost"] / r["landed_known"], 4)
+        out[month] = [repos[k] for k in sorted(repos)]
+    return out

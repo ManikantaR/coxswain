@@ -218,6 +218,95 @@ def test_over_budget() -> None:
     assert scorecard.over_budget(True, 0.5) is False
 
 
+def _landed(tid: str, repo: str, cost, ts: float, lane=None, **kw) -> tuple[dict, list[dict]]:
+    t = {"id": tid, "repo": repo, "state": "landed", "lane": lane, "cost": cost,
+         "created": ts - 10, "updated": ts, **kw}
+    return t, [_ev("state", ts=ts, state="landed")]
+
+
+def _outcomes(pairs, now: float, tz: str = "UTC") -> dict:
+    tasks = [p[0] for p in pairs]
+    return scorecard.outcomes_by_month(tasks, {p[0]["id"]: p[1] for p in pairs}, now, tz)
+
+
+def _dt(y: int, m: int, d: int, tz: str = "UTC") -> float:
+    return datetime(y, m, d, 12, 0, tzinfo=ZoneInfo(tz)).timestamp()
+
+
+def test_cost_per_merged_pr() -> None:
+    now = _dt(2026, 12, 11)
+    out = _outcomes([_landed("task-test-1", "repo-test-a", 2.0, _dt(2026, 12, 3)),
+                     _landed("task-test-2", "repo-test-a", 4.0, _dt(2026, 12, 5))], now)
+    (r,) = out["current"]
+    assert r["repo"] == "repo-test-a" and r["landed"] == 2
+    assert r["cost_per_merged"] == 3.0
+    assert r["classes"]["success"] == {"count": 2, "total_cost": 6.0, "cost_unknown": 0}
+    assert out["previous"] == []
+
+
+def test_cost_per_merged_zero_merged_is_none() -> None:
+    now = _dt(2026, 12, 11)
+    blocked = {"id": "task-test-3", "repo": "repo-test-b", "state": "needs_human",
+               "lane": None, "cost": 1.5, "created": _dt(2026, 12, 2), "updated": _dt(2026, 12, 2)}
+    out = _outcomes([(blocked, [])], now)
+    (r,) = out["current"]
+    assert r["landed"] == 0 and r["cost_per_merged"] is None
+    assert r["classes"]["blocked"]["count"] == 1
+    assert r["classes"]["blocked"]["total_cost"] == 1.5
+
+
+def test_unknown_cost_is_not_zero() -> None:
+    now = _dt(2026, 12, 11)
+    out = _outcomes([_landed("task-test-1", "repo-test-a", 3.0, _dt(2026, 12, 3)),
+                     _landed("task-test-2", "repo-test-a", None, _dt(2026, 12, 4)),
+                     _landed("task-test-3", "repo-test-a", 0, _dt(2026, 12, 5))], now)
+    (r,) = out["current"]
+    assert r["landed"] == 3 and r["landed_known"] == 1
+    assert r["cost_per_merged"] == 3.0  # unknowns are out of the divisor
+    cell = r["classes"]["success"]
+    assert cell["count"] == 3 and cell["cost_unknown"] == 2 and cell["total_cost"] == 3.0
+    only = _outcomes([_landed("task-test-4", "repo-test-c", None, _dt(2026, 12, 3))], now)
+    assert only["current"][0]["cost_per_merged"] is None
+    assert only["current"][0]["classes"]["success"]["total_cost"] is None
+
+
+def test_agy_lane_has_no_usd_cost() -> None:
+    now = _dt(2026, 12, 11)
+    out = _outcomes([_landed("task-test-1", "repo-test-a", 2.0, _dt(2026, 12, 3),
+                             lane="agy-handoff")], now)
+    r = out["current"][0]
+    assert r["cost_per_merged"] is None and r["classes"]["success"]["cost_unknown"] == 1
+
+
+def test_outcome_month_bucketing() -> None:
+    now = _dt(2026, 12, 11)
+    out = _outcomes([
+        _landed("task-test-1", "repo-test-a", 1.0, _dt(2026, 12, 1)),
+        _landed("task-test-2", "repo-test-a", 2.0, _dt(2026, 11, 30)),
+        _landed("task-test-3", "repo-test-a", 3.0, _dt(2026, 11, 1)),
+        _landed("task-test-4", "repo-test-a", 9.0, _dt(2026, 10, 31)),
+    ], now)
+    assert out["current"][0]["landed"] == 1 and out["current"][0]["cost_per_merged"] == 1.0
+    assert out["previous"][0]["landed"] == 2 and out["previous"][0]["cost_per_merged"] == 2.5
+
+
+def test_outcome_month_rollover_january() -> None:
+    now = _dt(2027, 1, 10)
+    out = _outcomes([_landed("task-test-1", "repo-test-a", 1.0, _dt(2026, 12, 20)),
+                     _landed("task-test-2", "repo-test-a", 4.0, _dt(2027, 1, 2)),
+                     _landed("task-test-3", "repo-test-a", 8.0, _dt(2026, 11, 20))], now)
+    assert out["previous"][0]["cost_per_merged"] == 1.0
+    assert out["current"][0]["cost_per_merged"] == 4.0
+
+
+def test_outcome_in_flight_not_counted() -> None:
+    now = _dt(2026, 12, 11)
+    t = {"id": "task-test-1", "repo": "repo-test-a", "state": "working", "cost": 1.0,
+         "updated": _dt(2026, 12, 3)}
+    out = _outcomes([(t, [])], now)
+    assert out["current"] == [] and out["previous"] == []
+
+
 if __name__ == "__main__":
     test_counts_per_repo_lane_and_all()
     test_first_review_and_first_gate_pass_pct()
@@ -225,4 +314,11 @@ if __name__ == "__main__":
     test_streaks_from_store_record_merge()
     test_weekly_cost_per_landed()
     test_over_budget()
+    test_cost_per_merged_pr()
+    test_cost_per_merged_zero_merged_is_none()
+    test_unknown_cost_is_not_zero()
+    test_agy_lane_has_no_usd_cost()
+    test_outcome_month_bucketing()
+    test_outcome_month_rollover_january()
+    test_outcome_in_flight_not_counted()
     print("ok test_scorecard")
