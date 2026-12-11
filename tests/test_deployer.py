@@ -496,3 +496,185 @@ def test_load_allowlist_rollback_run_requires_tag_step(tmp_path):
     ok = load({"rollback": {"cmd": ["docker", "tag", "a:latest", "a:rollback"]},
                "rollback_run": run})
     assert ok["app"]["rollback_run"] == run
+
+
+# ---- deploy lock (shared with the lead's release script) ----
+
+EXT = "ext-holder-test-1"
+REC_CMD = ("import sys,time;f=open(sys.argv[1],'a');f.write(f'start {time.time()}\\n');f.flush();"
+           "time.sleep(float(sys.argv[2]));f.write(f'end {time.time()}\\n');f.close();"
+           "sys.exit(int(sys.argv[3]))")
+
+
+def _lock_deployer(tmp_path, repos=("widgets",), sleep=0.0, rc=0, **kw):
+    allow, works = {}, {}
+    rec = tmp_path / "rec.txt"
+    for r in repos:
+        work = tmp_path / r
+        work.mkdir()
+        _git(work, "init", "-q")
+        _git(work, "commit", "-q", "--allow-empty", "-m", "init")
+        allow[r] = {"cmd": [sys.executable, "-c", REC_CMD, str(rec), str(sleep), str(rc)],
+                    "cwd": str(work)}
+        works[r] = work
+    lock = tmp_path / "locks" / "deploy.lock"
+    lock.parent.mkdir()
+    kw.setdefault("lock_poll_s", 0.02)
+    d = srv.Deployer(allow, TOKEN, str(tmp_path / "logs"), deploy_lock_path=str(lock), **kw)
+    return d, works, lock, rec
+
+
+def _run_job(d, repo, work, timeout_s=None):
+    job = d.start(repo, head(work), timeout_s)
+    assert "busy" not in job
+    return job
+
+
+def _join(job, secs=10):
+    end = time.time() + secs
+    while job["status"] == "running" and time.time() < end:
+        time.sleep(0.02)
+    assert job["status"] != "running"
+
+
+def _events(job):
+    return [e["event"] for e in job["events"]]
+
+
+def _intervals(rec):
+    starts, ends = [], []
+    for ln in rec.read_text().splitlines():
+        k, t = ln.split()
+        (starts if k == "start" else ends).append(float(t))
+    return sorted(zip(starts, ends, strict=True))
+
+
+def test_fresh_foreign_lock_blocks_until_released(tmp_path):
+    d, works, lock, rec = _lock_deployer(tmp_path, lock_wait_s=10)
+    lock.write_text(f"{EXT} {int(time.time())}\n")
+    job = _run_job(d, "widgets", works["widgets"])
+    time.sleep(0.4)
+    assert job["status"] == "running" and not rec.exists()
+    assert "deploy-waiting-lock" in _events(job)
+    lock.unlink()
+    _join(job)
+    assert job["status"] == "succeeded" and rec.exists()
+    assert not lock.exists()  # our own lock released on success
+
+
+def test_stale_foreign_lock_replaced_with_event(tmp_path):
+    d, works, lock, rec = _lock_deployer(tmp_path, lock_stale_s=60, lock_wait_s=5)
+    lock.write_text(f"{EXT} {int(time.time()) - 3600}\n")
+    job = _run_job(d, "widgets", works["widgets"])
+    _join(job)
+    assert job["status"] == "succeeded" and rec.exists()
+    assert "deploy-lock-replaced-stale" in _events(job)
+    assert not lock.exists()
+
+
+def test_lock_held_past_wait_parks_without_running(tmp_path):
+    d, works, lock, rec = _lock_deployer(tmp_path, lock_wait_s=0.3)
+    content = f"{EXT} {int(time.time())}\n"
+    lock.write_text(content)
+    job = _run_job(d, "widgets", works["widgets"])
+    _join(job)
+    assert job["status"] == "failed" and job["reason"] == "lock-held"
+    assert "deploy-held" in _events(job)
+    assert not rec.exists()
+    assert lock.read_text() == content  # foreign lock untouched
+
+
+def test_failure_and_timeout_release_own_lock(tmp_path):
+    d, works, lock, rec = _lock_deployer(tmp_path, rc=3)
+    job = _run_job(d, "widgets", works["widgets"])
+    _join(job)
+    assert job["status"] == "failed" and job["exit_code"] == 3
+    assert not lock.exists()
+    tmp2 = tmp_path / "t2"
+    tmp2.mkdir()
+    d, works, lock, rec = _lock_deployer(tmp2, sleep=30)
+    job = _run_job(d, "widgets", works["widgets"], timeout_s=0.5)
+    _join(job)
+    assert job["status"] == "failed" and job["exit_code"] == 124
+    assert not lock.exists()
+
+
+def test_release_never_removes_foreign_lock(tmp_path):
+    lock = tmp_path / "x.lock"
+    dl = srv.DeployLock(str(lock))
+    lock.write_text(f"{EXT} 123\n")
+    dl.release("coxd-deployer-other")
+    assert lock.read_text() == f"{EXT} 123\n"
+    dl.release(EXT)
+    assert not lock.exists()
+    dl.release(EXT)  # missing file is fine
+
+
+def test_lock_path_never_in_log_or_events(tmp_path):
+    d, works, lock, rec = _lock_deployer(tmp_path, lock_stale_s=60, lock_wait_s=0.2)
+    lock.write_text(f"{EXT} {int(time.time())}\n")
+    job = _run_job(d, "widgets", works["widgets"])
+    _join(job)
+    lock.write_text(f"{EXT} {int(time.time()) - 3600}\n")
+    job2 = _run_job(d, "widgets", works["widgets"])
+    _join(job2)
+    for j in (job, job2):
+        blob = Path(j["log"]).read_text() + json.dumps(j["events"])
+        assert str(lock) not in blob and "deploy.lock" not in blob
+
+
+def test_unusable_lock_path_fails_closed(tmp_path):
+    d, works, lock, rec = _lock_deployer(tmp_path)
+    lock.parent.rmdir()  # create fails with ENOENT
+    job = _run_job(d, "widgets", works["widgets"])
+    _join(job)
+    assert job["status"] == "failed" and job["reason"] == "lock-error"
+    assert not rec.exists()
+
+
+def test_two_jobs_and_external_holder_never_overlap(tmp_path):
+    d, works, lock, rec = _lock_deployer(tmp_path, repos=("widgets", "gadgets"),
+                                         sleep=0.2, lock_wait_s=20)
+    ext = srv.DeployLock(str(lock), poll_s=0.02, wait_s=20)
+
+    def external():
+        ext.acquire(EXT, lambda e: None)
+        try:
+            with open(rec, "a") as f:
+                f.write(f"start {time.time()}\n")
+            time.sleep(0.4)
+            with open(rec, "a") as f:
+                f.write(f"end {time.time()}\n")
+        finally:
+            ext.release(EXT)
+
+    t = threading.Thread(target=external)
+    t.start()
+    time.sleep(0.05)
+    jobs = [_run_job(d, r, works[r]) for r in ("widgets", "gadgets")]
+    t.join()
+    for j in jobs:
+        _join(j)
+        assert j["status"] == "succeeded"
+    iv = _intervals(rec)
+    assert len(iv) == 3
+    for (_, e1), (s2, _) in zip(iv, iv[1:], strict=False):
+        assert e1 <= s2
+    assert not lock.exists()
+
+
+@pytest.mark.parametrize("path", [None, ""])
+def test_lock_disabled_creates_nothing(tmp_path, path):
+    work = tmp_path / "widgets"
+    work.mkdir()
+    _git(work, "init", "-q")
+    _git(work, "commit", "-q", "--allow-empty", "-m", "init")
+    rec = tmp_path / "rec.txt"
+    allow = {"widgets": {"cmd": [sys.executable, "-c", REC_CMD, str(rec), "0", "0"],
+                         "cwd": str(work)}}
+    d = srv.Deployer(allow, TOKEN, str(tmp_path / "logs"), deploy_lock_path=path)
+    assert d.deploy_lock is None
+    job = _run_job(d, "widgets", work)
+    _join(job)
+    assert job["status"] == "succeeded" and job["events"] == []
+    assert not [p for p in tmp_path.rglob("*") if "lock" in p.name]

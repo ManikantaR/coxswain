@@ -109,6 +109,12 @@ services:
     environment:
       DEPLOYER_CONFIG: /etc/deployer/allowlist.json
       DEPLOYER_SRC_ROOT: ${DEPLOYER_SRC_ROOT:-/volume1/docker}
+      # Deploy lock shared with the lead's release script; empty = disabled (see "Deploy lock
+      # contract" in deploy/README.md). The file must sit in a directory that is bind-mounted
+      # at the same path as on the host (for example under DEPLOYER_SRC_ROOT, mounted below).
+      COXD_DEPLOY_LOCK: ${COXD_DEPLOY_LOCK:-}
+      COXD_DEPLOY_LOCK_STALE_S: ${COXD_DEPLOY_LOCK_STALE_S:-21600}
+      COXD_DEPLOY_LOCK_WAIT_S: ${COXD_DEPLOY_LOCK_WAIT_S:-900}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       # Same path inside as on the host, so relative binds in target compose files
