@@ -8,12 +8,13 @@
   "plugins": [
     {
       "name": "coxd",
-      "description": "Drive the coxd autonomous-coding orchestrator as the lead/firstmate — start the daemon, dispatch a GitHub issue to the crew, watch the loop, review the PR, merge on your word, deploy. Install once, use from any repo on any machine.",
+      "description": "Drive the coxd autonomous-coding orchestrator as the lead/firstmate - read the NAS factory's status, dispatch a GitHub issue to the crew, watch the loop, review the PR, merge on your word, deploy one app at a time. Install once, use from any repo on any machine.",
       "source": "./plugins/coxd",
       "author": {
         "name": "Manikanta Radhakrishna"
       },
-      "category": "workflow"
+      "category": "workflow",
+      "version": "0.2.0"
     }
   ]
 }
