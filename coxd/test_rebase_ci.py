@@ -309,6 +309,8 @@ wt_mid_cas = make_task("task-ci-11", "feat11.txt", "mid cas check\n", 211)
 wt_pii = make_task("task-ci-12", "feat12.txt", "pii check\n", 212)
 wt_noid = make_task("task-ci-13", "feat13.txt", "no id check\n", 213)
 wt_post_rb_conf = make_task("task-ci-14", "feat14.txt", "post rebase conflict\n", 214)
+wt_mc = make_task("task-ci-15", "shared.txt", "merge conflict loop\n", 215)
+wt_unavail = make_task("task-ci-16", "shared.txt", "checks unavailable conflict\n", 216)
 
 # Advance origin/main so every branch above is behind (and shared.txt conflicts).
 commit(repo, "shared.txt", "upstream change\n")
@@ -387,7 +389,7 @@ events_before = len(store.events("task-ci-1"))
 pushes.clear()
 res_1_again = rebase.rebase_ci_watching("task-ci-1")
 check("once per target sha: second call does not re-attempt",
-      res_1_again is None and len(store.events("task-ci-1")) == events_before and not pushes)
+      res_1_again == rebase.ALREADY_TRIED and len(store.events("task-ci-1")) == events_before and not pushes)
 
 # ---------------------------------------------------------------------------
 # 5. rebase_ci_watching: real file conflict
@@ -489,6 +491,7 @@ def run_ship_tail(tid: str, wt: Path, pr_num: int):
 pushes.clear()
 watch_n = {"c": 0}
 real_watch = ci_triage.watch_and_triage
+real_pr_conflicting = ci_triage.pr_conflicting
 
 
 def watch_conflict_then_green(pr_url, slug, wt, detect_conflict=True):
@@ -657,12 +660,58 @@ finally:
     ci_triage._MAX_WAIT_S = real_max_wait
     ci_triage._POLL_INTERVAL_S = real_poll_interval
 t14 = store.get_task("task-ci-14")
-check("_ship_tail post-rebase conflict: needs_human/pr-conflicting-after-rebase, 1 rebase",
+check("_ship_tail post-rebase conflict: needs_human/merge-conflict, 1 rebase",
       st_14 == "needs_human" and t14["state"] == "needs_human"
-      and t14["reason"] == "ci-red: pr-conflicting-after-rebase"
+      and t14["reason"] == "merge-conflict"
       and rb_after_n["c"] == 1
       and watch_after_args == [True, False]
       and len(pushes) == 1)
+
+# 9. Conflict while CI-watching: one resume carrying the note (lockfile advice), then a
+# second conflict on the same target commit stops as merge-conflict (no second resume).
+pushes.clear()
+ci_triage.watch_and_triage = lambda u, s, w, d=True: ("conflict", "pr-conflicting")
+try:
+    st_15a = run_ship_tail("task-ci-15", wt_mc, 215)
+    resumes_15a = [e for e in store.events("task-ci-15") if e["kind"] == "resume-request"]
+    # the worker "resumed" but the PR still conflicts: back to ci-watching, same target sha
+    store.set_state("task-ci-15", "ci-watching")
+    st_15b = run_ship_tail("task-ci-15", wt_mc, 215)
+finally:
+    ci_triage.watch_and_triage = real_watch
+resumes_15b = [e for e in store.events("task-ci-15") if e["kind"] == "resume-request"]
+t15 = store.get_task("task-ci-15")
+check("conflict while ci-watching: first time -> exactly one resume with lockfile note",
+      st_15a == "queued" and len(resumes_15a) == 1
+      and "lockfile" in resumes_15a[0]["data"]["note"]
+      and "origin/main" in resumes_15a[0]["data"]["note"])
+check("conflict again on same target commit -> needs_human/merge-conflict, no 2nd resume",
+      st_15b == "needs_human" and t15["state"] == "needs_human"
+      and t15["reason"] == "merge-conflict" and len(resumes_15b) == 1)
+
+# 10. ci-checks-unavailable but the PR is conflicting -> same single attempt
+ci_triage.watch_and_triage = lambda u, s, w, d=True: ("needs_human", "ci-checks-unavailable")
+ci_triage.pr_conflicting = lambda n, s: True
+try:
+    st_16 = run_ship_tail("task-ci-16", wt_unavail, 216)
+finally:
+    ci_triage.watch_and_triage = real_watch
+    ci_triage.pr_conflicting = real_pr_conflicting
+resumes_16 = [e for e in store.events("task-ci-16") if e["kind"] == "resume-request"]
+check("ci-checks-unavailable + conflicting PR -> one resume attempt",
+      st_16 == "queued" and len(resumes_16) == 1)
+
+# 11. A new target-branch commit allows a new attempt
+commit(repo, "other.txt", "another upstream change\n")
+git(repo, "push", "-q", "origin", "main")
+store.set_state("task-ci-15", "ci-watching")
+ci_triage.watch_and_triage = lambda u, s, w, d=True: ("conflict", "pr-conflicting")
+try:
+    st_15c = run_ship_tail("task-ci-15", wt_mc, 215)
+finally:
+    ci_triage.watch_and_triage = real_watch
+resumes_15c = [e for e in store.events("task-ci-15") if e["kind"] == "resume-request"]
+check("new target commit -> a fresh attempt is allowed", st_15c == "queued" and len(resumes_15c) == 2)
 
 print("OK" if not fails else f"{fails} FAILED")
 raise SystemExit(1 if fails else 0)

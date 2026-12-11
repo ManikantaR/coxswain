@@ -74,7 +74,7 @@ _ARCHIVE_DAYS = store.ARCHIVE_DAYS
 # every needs_human task showed at "review" regardless of where it really failed
 # (a worker-error during implement looked identical to a real review rejection).
 _REASON_STAGE = {
-    "worker-error": 0, "coxd-error": 0, "no-changes": 0,
+    "worker-error": 0, "coxd-error": 0, "no-changes": 0, "merge-conflict": 3,
     "gate-red": 1, "worker-stalled": 1,
     "review-error": 2, "review-findings": 2, "review-cap": 2, "empty-diff": 2,
     "push-rejected": 3, "pr-error": 3,

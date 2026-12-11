@@ -372,3 +372,46 @@ def test_deep_nesting_does_not_fail_harden(tmp_path: Path, monkeypatch) -> None:
 
     assert stat.S_IMODE((g / "refs" / "heads").stat().st_mode) & 0o2070 == 0o2070
     assert stat.S_IMODE((g / "config").stat().st_mode) == 0o644
+
+
+def _init_named(tmp_path: Path, name: str) -> Path:
+    repo = tmp_path / name
+    repo.mkdir()
+    subprocess.run(
+        ["sh", "-c", 'git init -q -b main . && git -c user.name="Test User" '
+         '-c user.email="test@example.test" commit -q --allow-empty -m init'],
+        cwd=repo, check=True, capture_output=True, text=True)
+    return repo
+
+
+def test_repo_cloned_after_startup_is_hardened_before_worktree_create(
+        tmp_path: Path, monkeypatch) -> None:
+    """A repo that appears after the start-up pass has no hardened `.git/worktrees`;
+    worktree.create must harden it first, with hooks kept root-owned."""
+    import worktree  # noqa: E402
+
+    _env(monkeypatch)
+    monkeypatch.setattr(gitperms, "_is_root", lambda: True)  # real script, test identities
+    monkeypatch.setenv("COXD_WORKTREES", str(tmp_path / "work"))
+    monkeypatch.setattr(worktree, "_fetch", lambda repo_path: None)
+    monkeypatch.setattr(worktree, "_default_base", lambda repo_path: "main")
+    monkeypatch.setattr(worktree.sandbox, "own", lambda *a, **k: None)
+
+    alpha = _init_named(tmp_path, "repo-alpha-test")
+    assert gitperms.harden(alpha) is True  # the start-up pass saw only alpha
+
+    beta = _init_named(tmp_path, "repo-beta-test")  # "cloned after startup"
+    g = beta / ".git"
+    assert not (g / "worktrees").exists()
+
+    wt = worktree.create(beta, "student-test-1")
+
+    wt_dir = g / "worktrees"
+    assert wt.is_dir() and (wt / ".git").is_file()
+    assert wt_dir.is_dir() and not wt_dir.is_symlink()
+    assert stat.S_IMODE(wt_dir.stat().st_mode) == 0o2775
+    assert wt_dir.stat().st_gid == os.getgid() or os.geteuid() == 0
+    for pinned in ("hooks", "config"):
+        st = (g / pinned).stat()
+        assert st.st_uid == (os.getuid() if os.geteuid() else 0)
+        assert not stat.S_IMODE(st.st_mode) & 0o022
