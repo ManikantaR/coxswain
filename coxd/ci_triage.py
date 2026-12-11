@@ -103,6 +103,22 @@ def _wait_for_resolution(pr_number: str, repo_slug: str,
     return checks
 
 
+_RERUN_START_WAIT_S = 90
+
+
+def _wait_for_rerun_start(pr_number: str, repo_slug: str) -> None:
+    """After `gh run rerun`, GitHub takes a moment to re-queue the checks; polling
+    straight away would see the stale all-fail result of the first attempt. Wait until
+    a check is pending (or nothing fails any more), bounded by _RERUN_START_WAIT_S."""
+    deadline = time.time() + _RERUN_START_WAIT_S
+    while time.time() < deadline:
+        checks = _checks(pr_number, repo_slug)
+        if checks and (any(c.get("bucket") == "pending" for c in checks)
+                       or not any(c.get("bucket") == "fail" for c in checks)):
+            return
+        time.sleep(_POLL_INTERVAL_S)
+
+
 def _run_id_from_link(link: str) -> str | None:
     m = re.search(r"/actions/runs/(\d+)", link or "")
     return m.group(1) if m else None
@@ -211,6 +227,7 @@ def watch_and_triage(pr_url: str, repo_slug: str, wt,
     pr_number = pr_url.rstrip("/").rsplit("/", 1)[-1]
     reruns: dict[str, int] = {}  # head sha -> reruns done (cap: _MAX_RERUNS)
     first: dict | None = None  # what the first red of the current head sha looked like
+    last_sha = ""
     while True:
         checks = _wait_for_resolution(pr_number, repo_slug, detect_conflict)
         if not checks:
@@ -221,6 +238,10 @@ def watch_and_triage(pr_url: str, repo_slug: str, wt,
             return ("needs_human", "ci-checks-unavailable")
         failing = [c for c in checks if c.get("bucket") == "fail"]
         sha = _head_sha(pr_number, repo_slug) if (failing or first) else ""
+        if not sha:
+            sha = last_sha  # lookup failed: keep counting against the last known head
+        else:
+            last_sha = sha
         if first is not None and first["sha"] != sha:
             first = None  # head moved: a new SHA starts over
         if not failing:
@@ -251,6 +272,9 @@ def watch_and_triage(pr_url: str, repo_slug: str, wt,
                     if urls:
                         detail += " (known timeout, quarantine proposed: " + ", ".join(urls) + ")"
             return ("needs_human", detail)
+        if not sha:
+            return ("needs_human", "ci-red and the head SHA is unknown: not rerunning "
+                                   "without knowing whether this SHA was already rerun")
         if _diff_touches_e2e(wt):
             return ("needs_human", "ci-red and this PR's own diff touches e2e/test "
                                    "files — not auto-retrying a change that could "
@@ -266,3 +290,4 @@ def watch_and_triage(pr_url: str, repo_slug: str, wt,
             if rid:
                 _run(["gh", "run", "rerun", rid, "--failed", "-R", repo_slug])
         reruns[sha] = reruns.get(sha, 0) + 1
+        _wait_for_rerun_start(pr_number, repo_slug)

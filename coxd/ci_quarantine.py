@@ -307,7 +307,7 @@ def upsert_issue(slug: str, test_id: str, signature: str, run_links: list[str],
     if not test_id:
         raise ValueError("empty test id")
     signature = _trim_signature(signature.splitlines())  # defence in depth
-    links = [u for u in run_links if _RUN_LINK.match(u or "")]
+    links = list(dict.fromkeys(u for u in run_links if _RUN_LINK.match(u or "")))
     owner = owner or _owner_of(slug)
     _ensure_label(slug)
     existing = _find_open_issue(slug, test_id)

@@ -250,6 +250,7 @@ def _patch_triage(monkeypatch, pr, gh):
     monkeypatch.setattr(ci_triage, "_fetch_run_logs", pr.fetch)
     monkeypatch.setattr(ci_triage, "_diff_touches_e2e", lambda wt: False)
     monkeypatch.setattr(ci_triage, "_MAX_WAIT_S", 0.05)
+    monkeypatch.setattr(ci_triage, "_RERUN_START_WAIT_S", 0.02)
     monkeypatch.setattr(ci_triage, "_POLL_INTERVAL_S", 0.01)
     monkeypatch.setattr(ci_triage.time, "sleep", lambda s: None)
     monkeypatch.setattr(q, "_gh", gh)
@@ -314,3 +315,26 @@ def test_new_sha_gets_a_fresh_allowance(monkeypatch):
     monkeypatch.setattr(ci_triage, "_run", run)
     ci_triage.watch_and_triage(f"https://github.com/{SLUG}/pull/5", SLUG, Path("."))
     assert len(pr.reruns) == 2  # one per head SHA, never two for the same one
+
+
+def test_unknown_sha_after_rerun_never_reruns_again(monkeypatch):
+    gh = _fresh(monkeypatch)
+    log = f"FAIL  {TID}\nError: Hook timed out in 10000ms\n"
+    pr = FakePr(log, log)
+    _patch_triage(monkeypatch, pr, gh)
+    orig = pr.run
+
+    def run(args, cwd=None):
+        r = orig(args, cwd)
+        if args[:3] == ["gh", "pr", "view"] and pr.reruns:
+            r.returncode = 1  # head lookup fails after the rerun
+        return r
+    monkeypatch.setattr(ci_triage, "_run", run)
+    out, _ = ci_triage.watch_and_triage(f"https://github.com/{SLUG}/pull/5", SLUG, Path("."))
+    assert out == "needs_human" and len(pr.reruns) == 1
+
+
+def test_run_links_deduplicated_on_create(monkeypatch):
+    g = _fresh(monkeypatch)
+    q.upsert_issue(SLUG, TID, "sig", [RUN, RUN], now=NOW)
+    assert g.issues[1]["body"].count("runs/101") == 1
