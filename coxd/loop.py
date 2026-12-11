@@ -23,6 +23,7 @@ import registry
 import roles
 import sandbox
 import store
+import weakened_tests
 import worktree
 
 MAX_FIX = 2
@@ -287,6 +288,21 @@ async def _autofix(task_id: str, wt: Path, entry: dict, emit) -> None:
     emit("autofix", res)
 
 
+async def _green_guard(task_id: str, wt: Path, r):
+    """Deterministic "green but wrong" check (weakened tests) on the FULL branch diff,
+    merged into the review outcome so the findings reach the review event, the task record
+    and the fix loop like model findings. A detector bug fails open to the model result."""
+    if r.outcome != "reviewed":
+        return r
+    try:
+        t = store.get_task(task_id) or {}
+        full = await asyncio.to_thread(gate.diff, wt)
+        return weakened_tests.apply(r, full, t.get("brief") or "")
+    except Exception as e:  # never let the guard take down a review
+        store.append_event(task_id, "green-guard-error", {"err": str(e)[:200]})
+        return r
+
+
 def _last_review(task_id: str) -> tuple[str, list] | None:
     """(reviewed head sha, findings) of the latest completed review that asked for fixes,
     or None. Used when a review runs after a fix round without in-memory state (agy
@@ -410,6 +426,7 @@ async def _gate_review_ship(task_id: str, wt: Path, repo: str, entry: dict,
     store.add_cost(task_id, r.cost)
     if r.quota_reset_at:
         raise quota.QuotaWait(r.quota_reset_at, "review")
+    r = await _green_guard(task_id, wt, r)
     emit("review", {"outcome": r.outcome, "verdict": r.verdict, "findings": r.findings,
                     "head": head, **({"pass": "re-review"} if prev else {})})
     if r.outcome == "reviewed":
@@ -451,6 +468,7 @@ async def _gate_review_ship(task_id: str, wt: Path, repo: str, entry: dict,
         store.add_cost(task_id, r.cost)
         if r.quota_reset_at:
             raise quota.QuotaWait(r.quota_reset_at, "re-review")
+        r = await _green_guard(task_id, wt, r)
         emit("review", {"outcome": r.outcome, "verdict": r.verdict, "findings": r.findings,
                         "pass": "re-review", "head": head})
         if r.outcome == "reviewed":
@@ -586,6 +604,7 @@ async def _agy_continue(task_id: str, t: dict, emit) -> str:
     store.add_cost(task_id, r.cost)
     if r.quota_reset_at:  # just wait for the reset (quota.park); never fall back
         raise quota.QuotaWait(r.quota_reset_at, "review")
+    r = await _green_guard(task_id, wt, r)
     emit("review", {"outcome": r.outcome, "verdict": r.verdict, "findings": r.findings,
                     "head": head, **({"pass": "re-review"} if prev else {})})
     if r.outcome == "reviewed":
