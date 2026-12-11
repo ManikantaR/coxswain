@@ -90,8 +90,11 @@ TRIAGE: dict[str, dict] = {
     "pii-block": {
         "retry": False,
         "next_step": (
-            "Check the flagged rule and location on the board; fix the text "
-            "or add an allow entry."
+            "Check the flagged rule and location on the board. For `pr-body` or "
+            "`commit:<i>`, reword that text (no long digit runs or URLs; write merge "
+            "commits as `git merge -m \"Merge main into <branch>\" origin/main`). "
+            "For `diff:<path>`, fix or remove the content in that file. "
+            "Or add an allow entry."
         ),
     },
     "pii-scan-error": {

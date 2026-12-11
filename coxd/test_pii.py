@@ -483,6 +483,8 @@ check("_redacted_body normalises refs", "#12" in rb and "zork" not in rb.lower()
 
 check("worker brief tells the worker to use #N, not URLs",
       "#N" in lane._PREAMBLE and "GitHub URLs" in lane._PREAMBLE)
+check("worker brief carries the merge-commit rule",
+      'git merge -m "Merge main into <branch>" origin/main' in lane._PREAMBLE)
 ship._build_body = lambda t, wt, h="", **kw: "body"
 Path(os.environ["COXD_HOME"], "pii-denylist.txt").write_text("# c\nzorblax\n")
 

@@ -1,4 +1,5 @@
-"""PII gate: numeric rules (card/ssn) skipped for review_exclude paths; denylist/secret never.
+"""PII gate: numeric rules (card/ssn) skipped for built-in vendor/migration-meta classes
+(independent of review_exclude; registry may only ADD via pii_numeric_skip); denylist/secret never.
 Run: python coxd/test_pii_vendor_skip.py  (invented values only)."""
 from __future__ import annotations
 
@@ -46,13 +47,13 @@ g("commit", "-qm", "base")
 g("update-ref", "refs/remotes/origin/main", "HEAD")
 
 
-def branch(name: str, files: dict[str, str]) -> None:
+def branch(name: str, files: dict[str, str], msg: str = "work") -> None:
     g("checkout", "-q", "-b", name, "origin/main")
     for p, txt in files.items():
         (tmp / p).parent.mkdir(parents=True, exist_ok=True)
         (tmp / p).write_text(txt + "\n")
     g("add", ".")
-    g("commit", "-qm", "work")
+    g("commit", "-qm", msg)
 
 
 branch("vend", {"vendor/x.min.js": f"var n={DIGITS};"})
@@ -62,6 +63,13 @@ branch("gen", {"generated/a.js": f"var n={DIGITS};"})
 branch("none", {"src/ok.py": "x = 1"})
 branch("both", {"vendor/x.min.js": f"var n={DIGITS};", "src/app.py": f"n = {DIGITS}"})
 branch("named", {f"vendor/{TERM}.min.js": f"var n={DIGITS};"})
+
+branch("meta", {"drizzle/meta/_journal.json": f'{{"id": {DIGITS}}}',
+                "db/migrations/meta/0001_snapshot.json": f'{{"id": {DIGITS}}}'})
+branch("srcts", {"src/a.ts": f"const n = {DIGITS};"})
+branch("srcpy", {"lib/b.py": f"n = {DIGITS}"})
+branch("snapname", {"snapshot.json": f'{{"id": {DIGITS}}}'})
+branch("commitmsg", {"src/ok.py": "x = 2"}, msg=f"fix {DIGITS}")
 
 store.create_task("tp", "pvsrepo", "brief", "/wt", repo_path=str(tmp))
 ship._pr_title = lambda t: "t"
@@ -97,10 +105,40 @@ check("same digits in normal source blocks (card)", out == "pii-block"
 out, evs = gate("vdeny")
 check("denylist term in vendored file still blocks", out == "pii-block"
       and '"denylist"' in json.dumps(evs))
-out, _ = gate("gen", review_exclude=["generated/**"])
-check("registry review_exclude override applies", out is None)
-out, _ = gate("vend", review_exclude=["generated/**"])
-check("override REPLACES defaults (vendor now blocks)", out == "pii-block")
+OVR = ["generated/**"]
+out, _ = gate("gen", review_exclude=OVR)
+check("review_exclude does NOT widen the PII skip", out == "pii-block")
+out, _ = gate("gen", pii_numeric_skip=OVR)
+check("pii_numeric_skip adds a class", out is None)
+out, evs = gate("vend", review_exclude=OVR)
+check("vendor skipped even when review_exclude overrides defaults", out is None
+      and scan_ev(evs) and scan_ev(evs)[0]["numeric_skipped_paths"] == ["vendor/x.min.js"])
+out, evs = gate("vdeny", review_exclude=OVR)
+check("denylist in vendor still blocks with override", out == "pii-block"
+      and '"denylist"' in json.dumps(evs))
+for bad in ([], ["other/**"], "x", [1, None], ["**"], ["*"], ["**/*"]):
+    out, _ = gate("vend", pii_numeric_skip=bad)
+    check(f"built-in vendor skip survives pii_numeric_skip={bad!r}", out is None)
+for br in ("src", "srcts", "srcpy"):
+    for reg in ({}, {"review_exclude": OVR}, {"pii_numeric_skip": ["**"]}):
+        out, evs = gate(br, **reg)
+        check(f"real source {br} still flags card {sorted(reg)}", out == "pii-block"
+              and '"card"' in json.dumps(evs))
+out, evs = gate("meta")
+sc = scan_ev(evs)
+check("migration journal/snapshot not flagged for card", out is None and sc
+      and sc[0]["numeric_skipped_paths"] == ["db/migrations/meta/0001_snapshot.json",
+                                             "drizzle/meta/_journal.json"])
+out, _ = gate("snapname")
+check("snapshot.json outside meta/ still flags", out == "pii-block")
+out, evs = gate("commitmsg")
+check("commit message digits still block", out == "pii-block"
+      and "commit:" in json.dumps(evs))
+_bb = ship._build_body
+ship._build_body = lambda t, wt, h="", **kw: f"ids {DIGITS}"
+out, evs = gate("none")
+check("PR body digits still block", out == "pii-block" and "pr-body" in json.dumps(evs))
+ship._build_body = _bb
 out, _ = gate("vend", review_exclude="vendor")
 check("malformed review_exclude falls back to defaults", out is None)
 out, evs = gate("none")
