@@ -17,6 +17,7 @@ import re
 import subprocess
 import time
 
+import ci_quarantine
 import sandbox
 
 # Confirmed tonight (real MoneyPulse CI runs), not guessed: a hook-timeout in one
@@ -40,7 +41,7 @@ _AUTH_CASCADE_MIN_COUNT = 3
 
 _POLL_INTERVAL_S = 15
 _MAX_WAIT_S = 600  # 10 min — CI here has run up to ~5 min for Docker Build alone
-_MAX_RERUNS = 2
+_MAX_RERUNS = 1  # per head SHA: never silently rerun more than once
 
 
 def _run(args: list[str], cwd: str | None = None) -> subprocess.CompletedProcess:
@@ -129,27 +130,62 @@ def _fetch_run_logs(repo_slug: str, run_id: str) -> bytes | None:
     return None
 
 
-def _job_log_matches_flake(repo_slug: str, run_id: str) -> bool:
+def _job_log_text(repo_slug: str, run_id: str) -> str | None:
     # `gh api .../logs` returns a ZIP archive of every job's log, not text — must be
     # unzipped in memory before matching. Fetching with text=True here would crash
     # decoding the binary payload as UTF-8 (confirmed: this silently broke every
     # flake check until caught here).
     stdout = _fetch_run_logs(repo_slug, run_id)
     if stdout is None:
-        return False
+        return None
     import io
     import zipfile
     try:
         with zipfile.ZipFile(io.BytesIO(stdout)) as zf:
-            text = "\n".join(
+            return "\n".join(
                 zf.read(name).decode("utf-8", errors="replace")
                 for name in zf.namelist()
             )
     except zipfile.BadZipFile:
-        return False
+        return None
+
+
+def _text_matches_flake(text: str) -> bool:
     if any(sig.search(text) for sig in _FLAKE_SIGNATURES):
         return True
     return len(_AUTH_CASCADE_PATTERN.findall(text)) >= _AUTH_CASCADE_MIN_COUNT
+
+
+def _job_log_matches_flake(repo_slug: str, run_id: str) -> bool:
+    text = _job_log_text(repo_slug, run_id)
+    return text is not None and _text_matches_flake(text)
+
+
+def _head_sha(pr_number: str, slug: str) -> str:
+    """Head commit of the PR (the rerun allowance is per head SHA). '' when unknown."""
+    try:
+        r = _run(["gh", "pr", "view", str(pr_number), "-R", slug, "--json", "headRefOid"])
+        if r.returncode != 0:
+            return ""
+        data = json.loads(r.stdout)
+    except (OSError, json.JSONDecodeError, ValueError, TypeError):
+        return ""
+    sha = data.get("headRefOid") if isinstance(data, dict) else None
+    return sha if isinstance(sha, str) else ""
+
+
+def _quarantine(slug: str, first: dict, flaky_ids: set[str], run_links: list[str]) -> list[str]:
+    """Open/update one quarantine issue per flaky test id. Best effort: a gh failure
+    never changes the CI outcome. Returns the issue URLs."""
+    urls: list[str] = []
+    for tid in sorted(flaky_ids):
+        try:
+            issue = ci_quarantine.upsert_issue(
+                slug, tid, first["sigs"].get(tid, ""), first["links"] + run_links)
+            urls.append(issue["url"])
+        except Exception as e:  # noqa: BLE001
+            print(f"ci-quarantine: issue for a flaky test failed: {type(e).__name__}")
+    return urls
 
 
 def _diff_touches_e2e(wt) -> bool:
@@ -173,7 +209,8 @@ def watch_and_triage(pr_url: str, repo_slug: str, wt,
     no checks appeared and returns ('conflict', 'pr-conflicting-after-rebase').
     """
     pr_number = pr_url.rstrip("/").rsplit("/", 1)[-1]
-    reruns = 0
+    reruns: dict[str, int] = {}  # head sha -> reruns done (cap: _MAX_RERUNS)
+    first: dict | None = None  # what the first red of the current head sha looked like
     while True:
         checks = _wait_for_resolution(pr_number, repo_slug, detect_conflict)
         if not checks:
@@ -183,21 +220,49 @@ def watch_and_triage(pr_url: str, repo_slug: str, wt,
                 return ("conflict", "pr-conflicting-after-rebase")
             return ("needs_human", "ci-checks-unavailable")
         failing = [c for c in checks if c.get("bucket") == "fail"]
+        sha = _head_sha(pr_number, repo_slug) if (failing or first) else ""
+        if first is not None and first["sha"] != sha:
+            first = None  # head moved: a new SHA starts over
         if not failing:
+            if first is not None and reruns.get(sha, 0):
+                # the failed tests passed on the single rerun of the same SHA
+                ids = set(first["sigs"])
+                if ci_quarantine.classify(ids, set(), first["text"]) == "flaky":
+                    urls = _quarantine(repo_slug, first, ids, [])
+                    if urls:
+                        return ("flaky-cleared", "flaky test(s) passed on rerun; "
+                                "quarantine proposed: " + ", ".join(urls))
             return ("green", "all checks passed")
-        if reruns >= _MAX_RERUNS:
-            return ("needs_human", f"ci-red after {reruns} rerun(s): "
-                                   + ", ".join(c["name"] for c in failing))
+        names = ", ".join(c["name"] for c in failing)
+        run_ids = {_run_id_from_link(c.get("link", "")) for c in failing}
+        run_ids.discard(None)
+        links = [c["link"] for c in failing if c.get("link")]
+        if reruns.get(sha, 0) >= _MAX_RERUNS:
+            detail = f"ci-red after {reruns.get(sha, 0)} rerun(s): {names}"
+            if first is not None:
+                texts = [_job_log_text(repo_slug, rid) or "" for rid in run_ids if rid]
+                text2 = "\n".join(texts)
+                ids2 = {f.test_id for f in ci_quarantine.extract_failures(text2)}
+                combined = first["text"] + "\n" + text2
+                if ids2 and ci_quarantine.classify(set(first["sigs"]), ids2,
+                                                   combined) == "flaky":
+                    flaky = ci_quarantine.flaky_test_ids(set(first["sigs"]), ids2, combined)
+                    urls = _quarantine(repo_slug, first, flaky, links)
+                    if urls:
+                        detail += " (known timeout, quarantine proposed: " + ", ".join(urls) + ")"
+            return ("needs_human", detail)
         if _diff_touches_e2e(wt):
             return ("needs_human", "ci-red and this PR's own diff touches e2e/test "
                                    "files — not auto-retrying a change that could "
                                    "plausibly be a real regression in that area")
-        run_ids = {_run_id_from_link(c.get("link", "")) for c in failing}
-        run_ids.discard(None)
-        if not any(_job_log_matches_flake(repo_slug, rid) for rid in run_ids if rid):
+        text = "\n".join(_job_log_text(repo_slug, rid) or "" for rid in run_ids if rid)
+        failures = ci_quarantine.extract_failures(text)
+        if not failures and not _text_matches_flake(text):
             return ("needs_human", "ci-red, does not match a known flake signature: "
-                                   + ", ".join(c["name"] for c in failing))
+                                   + names)
+        first = {"sha": sha, "text": text, "links": links,
+                 "sigs": {f.test_id: f.signature for f in failures}}
         for rid in run_ids:
             if rid:
                 _run(["gh", "run", "rerun", rid, "--failed", "-R", repo_slug])
-        reruns += 1
+        reruns[sha] = reruns.get(sha, 0) + 1
