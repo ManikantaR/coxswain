@@ -26,8 +26,8 @@ from typing import Any
 TAG = "green-but-wrong"
 
 # --- brief exemption: rule -> phrases that mean "the task asked for this" -----------------
-_REMOVE_TESTS = (r"\b(?:remove|delete|drop|retire|get rid of)\b[^.\n]{0,40}"
-                 r"\b(?:tests?|test cases?|specs?|assertions?|obsolete)\b")
+_REMOVE_TESTS = (r"\b(?:remove|delete|drop|retire|get rid of)\b[^.\n,;]{0,25}?"
+                 r"\b(?:tests?|test cases?|specs?|assertions?)\b")
 BRIEF_EXEMPT: dict[str, tuple[str, ...]] = {
     "test-deleted": (_REMOVE_TESTS,),
     "assertion-removed": (_REMOVE_TESTS,),
@@ -207,7 +207,7 @@ _DISABLED = re.compile(
     r"\bunittest\.(?:skip|skipIf|skipUnless|expectedFailure)\b|"
     r"@(?:skip|skipIf|skipUnless|expectedFailure)\b|\bself\.skipTest\s*\(|#\[ignore\b")
 _RAISE = re.compile(
-    r"(?P<key>timeout|retries|retry\w*|reruns?|max[-_]?warnings|flaky)"
+    r"(?:(?<![\w-])|(?<=--))(?:set|test|hook|global|default)?(?P<key>timeout|retries|retry\w*|reruns?|max[-_]?warnings|flaky)"
     r"[\"']?\W{0,6}(?P<val>\d[\d_]*(?:\.\d+)?)", re.I)
 _FLOOR = re.compile(
     r"(?P<key>fail[_-]?under|cov-fail-under|lines|branches|functions|statements|"
@@ -326,10 +326,13 @@ def _scan_file(f: _File, all_files: list[_File]) -> list[_Hit]:
     return hits
 
 
+_DEP_LINE = re.compile(r'^\s*"[^"]+"\s*:\s*"(?:[\^~<>=]*\d[\w.\-+*]*|workspace:.*|npm:.*)"\s*,?\s*$')
+
+
 def _pairs(lines: list[_Line], rx: re.Pattern[str]) -> list[tuple[str, float, _Line]]:
     out = []
     for x in lines:
-        if _COMMENT.match(x.text):
+        if _COMMENT.match(x.text) or _DEP_LINE.match(x.text):  # dependency version pins
             continue
         for m in rx.finditer(x.text):
             out.append((m.group("key").lower().replace("-", "_"), _num(m.group("val")), x))
@@ -362,7 +365,9 @@ def _threshold_hits(path: str, rem: list[_Line], add: list[_Line], *, floors: bo
 
 
 def _snapshot_hits(files: list[_File]) -> list[_Hit]:
-    snaps = [f for f in files if _is_snapshot(f.path) and f.status != "added"]
+    # a pure addition to an existing snapshot/fixture (no removed lines) is not a rewrite
+    snaps = [f for f in files if _is_snapshot(f.path) and f.status != "added"
+             and (f.status == "deleted" or f.removed)]
     if not snaps or any(_is_source(f.path) for f in files):
         return []
     return [_Hit("snapshot-rewritten", f.path, max(1, f.lines[0].no) if f.lines else 1,

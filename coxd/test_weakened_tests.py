@@ -122,6 +122,10 @@ assert rules(mod("pyproject.toml", "-fail_under = 70", "+fail_under = 90")) == [
 assert rules(mod("jest.config.js", "-  testTimeout: 5000,", "+  testTimeout: 5000,")) == []
 assert rules(mod("src/widget.ts", "-const timeout = 5", "+const timeout = 50")) == []
 
+# dependency version bumps in package.json are not thresholds
+assert rules(mod("package.json", '-    "async-retry": "^1.2.0",', '+    "async-retry": "^1.3.0",')) == []
+assert rules(mod("package.json", '-    "p-retry": "4.1.0"', '+    "p-retry": "5.0.0"')) == []
+
 # --- test-deleted -----------------------------------------------------------------------
 blocking(deleted(TS, "it('a', () => {", "  expect(1).toBe(1);", "});"), "test-deleted", TS, 1)
 blocking(mod(PY, "-def test_b():", "-    assert 1", " def test_a():"), "test-deleted", PY, 10)
@@ -161,6 +165,10 @@ assert one(d_snap, "snapshot-rewritten", SNAP, 10,
 d_to = mod(TS, "-jest.setTimeout(5000);", "+jest.setTimeout(60000);")
 assert one(d_to, "threshold-raised", TS, 10, brief="Bump the timeout")["severity"] == "low"
 assert one(d_to, "threshold-raised", TS, 10, brief="Fix the widget")["severity"] == "high"
+assert one(d_del, "test-deleted", TS, 1, brief="delete the obsolete endpoint")["severity"] == "high"
+assert one(d_del, "test-deleted", TS, 1, brief="remove the flag, add tests")["severity"] == "high"
+# pure addition to an existing fixture is not a rewrite
+assert rules(mod("tests/fixtures/data.json", " {", '+  "b": 2,')) == []
 # an exemption for one rule does not exempt another
 d_skip = mod(TS, " ctx", "+it.skip('a', () => {});")
 assert one(d_skip, "test-disabled", TS, 11,
