@@ -389,7 +389,8 @@ events_before = len(store.events("task-ci-1"))
 pushes.clear()
 res_1_again = rebase.rebase_ci_watching("task-ci-1")
 check("once per target sha: second call does not re-attempt",
-      res_1_again == rebase.ALREADY_TRIED and len(store.events("task-ci-1")) == events_before and not pushes)
+      res_1_again == rebase.ALREADY_TRIED
+      and len(store.events("task-ci-1")) == events_before and not pushes)
 
 # ---------------------------------------------------------------------------
 # 5. rebase_ci_watching: real file conflict
@@ -711,7 +712,8 @@ try:
 finally:
     ci_triage.watch_and_triage = real_watch
 resumes_15c = [e for e in store.events("task-ci-15") if e["kind"] == "resume-request"]
-check("new target commit -> a fresh attempt is allowed", st_15c == "queued" and len(resumes_15c) == 2)
+check("new target commit -> a fresh attempt is allowed",
+      st_15c == "queued" and len(resumes_15c) == 2)
 
 print("OK" if not fails else f"{fails} FAILED")
 raise SystemExit(1 if fails else 0)
