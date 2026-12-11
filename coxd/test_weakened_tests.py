@@ -123,7 +123,8 @@ assert rules(mod("jest.config.js", "-  testTimeout: 5000,", "+  testTimeout: 500
 assert rules(mod("src/widget.ts", "-const timeout = 5", "+const timeout = 50")) == []
 
 # dependency version bumps in package.json are not thresholds
-assert rules(mod("package.json", '-    "async-retry": "^1.2.0",', '+    "async-retry": "^1.3.0",')) == []
+assert rules(mod("package.json", '-    "async-retry": "^1.2.0",',
+                 '+    "async-retry": "^1.3.0",')) == []
 assert rules(mod("package.json", '-    "p-retry": "4.1.0"', '+    "p-retry": "5.0.0"')) == []
 
 # --- test-deleted -----------------------------------------------------------------------

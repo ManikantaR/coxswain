@@ -207,7 +207,8 @@ _DISABLED = re.compile(
     r"\bunittest\.(?:skip|skipIf|skipUnless|expectedFailure)\b|"
     r"@(?:skip|skipIf|skipUnless|expectedFailure)\b|\bself\.skipTest\s*\(|#\[ignore\b")
 _RAISE = re.compile(
-    r"(?:(?<![\w-])|(?<=--))(?:set|test|hook|global|default)?(?P<key>timeout|retries|retry\w*|reruns?|max[-_]?warnings|flaky)"
+    r"(?:(?<![\w-])|(?<=--))(?:set|test|hook|global|default)?"
+    r"(?P<key>timeout|retries|retry\w*|reruns?|max[-_]?warnings|flaky)"
     r"[\"']?\W{0,6}(?P<val>\d[\d_]*(?:\.\d+)?)", re.I)
 _FLOOR = re.compile(
     r"(?P<key>fail[_-]?under|cov-fail-under|lines|branches|functions|statements|"
@@ -326,7 +327,8 @@ def _scan_file(f: _File, all_files: list[_File]) -> list[_Hit]:
     return hits
 
 
-_DEP_LINE = re.compile(r'^\s*"[^"]+"\s*:\s*"(?:[\^~<>=]*\d[\w.\-+*]*|workspace:.*|npm:.*)"\s*,?\s*$')
+_DEP_LINE = re.compile(
+    r'^\s*"[^"]+"\s*:\s*"(?:[\^~<>=]*\d[\w.\-+*]*|workspace:.*|npm:.*)"\s*,?\s*$')
 
 
 def _pairs(lines: list[_Line], rx: re.Pattern[str]) -> list[tuple[str, float, _Line]]:
