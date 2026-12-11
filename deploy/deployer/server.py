@@ -29,6 +29,8 @@ Commands run as argv (no shell).
                              (deploy or rollback) is already running for the repo.
   GET  /deploys/<id>/status  status              -> {"id","repo","status","exit_code","reason"}
   GET  /deploys/<id>/log     stream log (chunked until the deploy finishes)
+Deploy lock: when COXD_DEPLOY_LOCK names a file, every job first takes the lock the lead's
+release script uses (see deploy/README.md "Deploy lock contract"); empty = disabled.
 Auth: `Authorization: Bearer <DEPLOYER_TOKEN>` on every request.
 """
 from __future__ import annotations
@@ -54,6 +56,99 @@ STALE_RC = 65  # exit_code reported when the command succeeded but HEAD != EXPEC
 MAX_JOBS = 50
 DEFAULT_JOB_TIMEOUT_S = 45 * 60  # a hung build must not block the repo's deploys forever
 DEFAULT_SRC_ROOT = "/volume1/docker"
+
+DEFAULT_LOCK_STALE_S = 6 * 3600  # same default as the lead's release script
+DEFAULT_LOCK_WAIT_S = 900
+
+
+class LockHeld(Exception):
+    """The deploy lock stayed held by someone else for the whole wait budget."""
+
+
+class DeployLock:
+    """Exclusive lock file shared with the lead's release script (see deploy/README.md).
+
+    Atomic O_EXCL create (like `set -C`), content `<token> <epoch-seconds>`, released only
+    if the token still matches, replaceable once older than `stale_s`. The path is never
+    logged: events and log lines only ever say `deploy-lock`.
+    """
+
+    def __init__(self, path: str, stale_s: float = DEFAULT_LOCK_STALE_S,
+                 wait_s: float = DEFAULT_LOCK_WAIT_S, poll_s: float = 1.0,
+                 notice_s: float = 30.0):
+        self.path = path
+        self.stale_s = stale_s
+        self.wait_s = wait_s
+        self.poll_s = poll_s
+        self.notice_s = notice_s
+
+    def _read(self) -> str | None:
+        try:
+            with open(self.path, encoding="utf-8", errors="replace") as f:
+                return f.read(256)
+        except OSError:
+            return None
+
+    def _is_stale(self, content: str) -> bool:
+        parts = content.split()
+        try:
+            return time.time() - int(parts[1]) > self.stale_s
+        except (IndexError, ValueError):
+            pass
+        try:  # unparseable: fall back to the file's age
+            return time.time() - os.stat(self.path).st_mtime > self.stale_s
+        except OSError:
+            return False
+
+    def _try_create(self, token: str) -> bool:
+        try:
+            fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            return False
+        try:
+            os.write(fd, f"{token} {int(time.time())}\n".encode())
+        finally:
+            os.close(fd)
+        return True
+
+    def acquire(self, token: str, on_event, wait_s: float | None = None) -> None:
+        """Take the lock or raise LockHeld after `wait_s`. Other OSErrors propagate."""
+        budget = self.wait_s if wait_s is None else wait_s
+        deadline = time.monotonic() + budget
+        next_notice = 0.0
+        while True:
+            if self._try_create(token):
+                return
+            content = self._read()
+            if content is not None and self._is_stale(content):
+                # Only remove the exact stale lock we judged; re-check right before unlink.
+                if self._read() == content:
+                    try:
+                        os.unlink(self.path)
+                    except FileNotFoundError:
+                        pass
+                    on_event("deploy-lock-replaced-stale")
+                continue  # retry the atomic create; losing the race just loops
+            now = time.monotonic()
+            if content is None and not os.path.lexists(self.path):
+                continue  # vanished between create and read: retry immediately
+            if now >= deadline:
+                raise LockHeld()
+            if now >= next_notice:
+                on_event("deploy-waiting-lock")
+                next_notice = now + self.notice_s
+            time.sleep(max(0.0, min(self.poll_s, deadline - time.monotonic())))
+
+    def release(self, token: str) -> None:
+        """Remove the lock only if it is still ours. Never touches a foreign lock."""
+        content = self._read()
+        parts = (content or "").split()
+        if not parts or parts[0] != token:
+            return
+        try:
+            os.unlink(self.path)
+        except OSError:
+            pass
 
 
 def _inside(root: str, path: str) -> bool:
@@ -126,7 +221,9 @@ def load_allowlist(path: str, src_root: str = DEFAULT_SRC_ROOT,
 class Deployer:
     def __init__(self, allowlist: dict[str, dict], token: str, log_dir: str | None = None,
                  src_root: str | None = None, job_timeout_s: float = DEFAULT_JOB_TIMEOUT_S,
-                 backup_root: str | None = None):
+                 backup_root: str | None = None, deploy_lock_path: str | None = None,
+                 lock_stale_s: float = DEFAULT_LOCK_STALE_S,
+                 lock_wait_s: float = DEFAULT_LOCK_WAIT_S, lock_poll_s: float = 1.0):
         if not token:
             raise ValueError("DEPLOYER_TOKEN is empty; refusing to start")
         self.allowlist = allowlist
@@ -137,6 +234,8 @@ class Deployer:
         self.log_dir = log_dir or tempfile.mkdtemp(prefix="deployer-")
         os.makedirs(self.log_dir, exist_ok=True)
         self.lock = threading.Lock()
+        self.deploy_lock = (DeployLock(deploy_lock_path, lock_stale_s, lock_wait_s, lock_poll_s)
+                            if deploy_lock_path else None)
         self.jobs: dict[str, dict] = {}
 
     def auth_ok(self, header: str | None) -> bool:
@@ -157,7 +256,7 @@ class Deployer:
                     return {"busy": j["id"]}
             jid = uuid.uuid4().hex
             job = {"id": jid, "repo": repo, "sha": sha, "kind": kind, "status": "running",
-                   "exit_code": None, "reason": None,
+                   "exit_code": None, "reason": None, "events": [],
                    "timeout_s": (min(timeout_s, self.job_timeout_s)
                                  if timeout_s and timeout_s > 0 else self.job_timeout_s),
                    "log": os.path.join(self.log_dir, jid + ".log")}
@@ -229,47 +328,74 @@ class Deployer:
                 else:
                     steps.append(("deploy", None, ent["cmd"], base_env))
 
-                deadline = time.monotonic() + job["timeout_s"]
-                for idx, (step_name, fail_reason, step_cmd, step_env) in enumerate(steps):
-                    prefix = "" if idx == 0 else "\n"
-                    log.write(f"{prefix}deployer: step {step_name}\n".encode())
+                def event(name: str) -> None:
+                    job["events"].append({"t": time.time(), "event": name})
+                    log.write(f"deployer: {name}\n".encode())
                     log.flush()
-                    try:
-                        if step_name == "backup":
-                            if self.src_root is not None and not _inside_any(
-                                    backup["dir"], self.src_root, self.backup_root):
-                                raise OSError(f"backup dir {backup['dir']} is no longer "
-                                              "inside allowed root")
-                            os.makedirs(step_env["BACKUP_DIR"], exist_ok=True)
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            log.write(
-                                f"\ndeployer: timed out after {job['timeout_s']:.0f}s\n".encode())
-                            step_code = 124
-                        else:
-                            step_code = self._exec(step_cmd, ent["cwd"], step_env, log, remaining)
-                    except OSError as e:
-                        log.write(f"deployer: failed to start: {e}\n".encode())
-                        step_code = -1
-                    if step_code != 0:
-                        code = step_code
-                        if fail_reason is not None:
-                            job["reason"] = fail_reason
-                        return
 
-                code = 0
-                if is_rollback:
-                    return  # no source to verify: the previous image is what runs
-                head, err = self._head(ent["cwd"])
-                if head is None:
-                    log.write(f"\ndeployer: head-unreadable: {err}\n".encode())
-                    job["reason"] = "head-unreadable"
-                    code = STALE_RC
-                elif head != job["sha"]:
-                    log.write(f"\ndeployer: stale-source: HEAD is {head}, "
-                              f"expected {job['sha']}\n".encode())
-                    job["reason"] = "stale-source"
-                    code = STALE_RC
+                lock_token = f"coxd-deployer-{job['id']}"
+                locked = False
+                if self.deploy_lock is not None:
+                    try:
+                        self.deploy_lock.acquire(
+                            lock_token, event, min(self.deploy_lock.wait_s, job["timeout_s"]))
+                        locked = True
+                    except LockHeld:
+                        event("deploy-held")
+                        job["reason"] = "lock-held"
+                        code = 75
+                        return
+                    except OSError as e:  # fail closed: never deploy without the lock
+                        log.write(f"deployer: deploy-lock unavailable: "
+                                  f"{e.strerror or type(e).__name__}\n".encode())
+                        job["reason"] = "lock-error"
+                        return
+                try:
+                    deadline = time.monotonic() + job["timeout_s"]
+                    for idx, (step_name, fail_reason, step_cmd, step_env) in enumerate(steps):
+                        prefix = "" if idx == 0 else "\n"
+                        log.write(f"{prefix}deployer: step {step_name}\n".encode())
+                        log.flush()
+                        try:
+                            if step_name == "backup":
+                                if self.src_root is not None and not _inside_any(
+                                        backup["dir"], self.src_root, self.backup_root):
+                                    raise OSError(f"backup dir {backup['dir']} is no longer "
+                                                  "inside allowed root")
+                                os.makedirs(step_env["BACKUP_DIR"], exist_ok=True)
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                msg = f"\ndeployer: timed out after {job['timeout_s']:.0f}s\n"
+                                log.write(msg.encode())
+                                step_code = 124
+                            else:
+                                step_code = self._exec(step_cmd, ent["cwd"], step_env,
+                                                       log, remaining)
+                        except OSError as e:
+                            log.write(f"deployer: failed to start: {e}\n".encode())
+                            step_code = -1
+                        if step_code != 0:
+                            code = step_code
+                            if fail_reason is not None:
+                                job["reason"] = fail_reason
+                            return
+
+                    code = 0
+                    if is_rollback:
+                        return  # no source to verify: the previous image is what runs
+                    head, err = self._head(ent["cwd"])
+                    if head is None:
+                        log.write(f"\ndeployer: head-unreadable: {err}\n".encode())
+                        job["reason"] = "head-unreadable"
+                        code = STALE_RC
+                    elif head != job["sha"]:
+                        log.write(f"\ndeployer: stale-source: HEAD is {head}, "
+                                  f"expected {job['sha']}\n".encode())
+                        job["reason"] = "stale-source"
+                        code = STALE_RC
+                finally:
+                    if locked:
+                        self.deploy_lock.release(lock_token)
         finally:
             job["exit_code"] = code
             job["status"] = "succeeded" if code == 0 else "failed"
@@ -393,7 +519,10 @@ def main() -> None:
     try:
         d = Deployer(load_allowlist(cfg, root, broot), token, os.environ.get("DEPLOYER_LOG_DIR"),
                      root, float(os.environ.get("DEPLOYER_JOB_TIMEOUT_S") or DEFAULT_JOB_TIMEOUT_S),
-                     broot)
+                     broot,
+                     os.environ.get("COXD_DEPLOY_LOCK") or None,
+                     float(os.environ.get("COXD_DEPLOY_LOCK_STALE_S") or DEFAULT_LOCK_STALE_S),
+                     float(os.environ.get("COXD_DEPLOY_LOCK_WAIT_S") or DEFAULT_LOCK_WAIT_S))
     except (ValueError, OSError) as e:
         print(f"deployer: FATAL config error: {e}. See deploy/README.md (deployer setup).",
               flush=True)
