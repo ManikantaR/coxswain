@@ -117,6 +117,7 @@ def release_now(task_id: str | None = None, now: float | None = None) -> list[st
         if task_id is not None and t["id"] != task_id:
             continue
         store.set_resume_at(t["id"], now)
-        store.append_event(t["id"], "info", {"note": "usage-limit wait released early from the board"})
+        store.append_event(
+            t["id"], "info", {"note": "usage-limit wait released early from the board"})
         marked.append(t["id"])
     return marked
