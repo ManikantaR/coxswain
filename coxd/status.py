@@ -78,7 +78,11 @@ def render(repo: str) -> str:
     out.append(f"## Stuck ({len(stuck)})")
     out += [f"- {t['id']} [{t['state']}: {t.get('reason') or '-'}] next: {_next_step(t)}"
             for t in stuck] or ["- none"]
-    out += ["", f"Last deploy: {_last_deploy(repo, all_tasks)}",
+    import quota
+    qb = quota.blocked_until()
+    qline = ("Quota blocked until: " + time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(qb))
+             if qb else "Quota blocked until: none")
+    out += ["", qline, f"Last deploy: {_last_deploy(repo, all_tasks)}",
             f"Merge level: {tier or 'n/a'} (latest greenlight tier)",
             f"Clean streak: {store.get_clean_streak(repo)}", ""]
     return "\n".join(out)

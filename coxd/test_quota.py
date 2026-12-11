@@ -115,5 +115,61 @@ asyncio.run(run_until(lambda: ("run", "q2") in calls, 30))
 check("q1 resumed its session after reset", ("resume", "q1", True) in calls)
 check("q2 ran after the block lifted", ("run", "q2") in calls)
 
+# --- "Try now": release a parked task early (#234) --------------------------------
+from starlette.testclient import TestClient  # noqa: E402
+
+import board  # noqa: E402
+import status  # noqa: E402
+
+
+def mk(tid, state="queued", session=None):
+    store.create_task(tid, "owner/repo", "do it", "/tmp/wt-" + tid)
+    if session:
+        store.set_session(tid, session)
+    if state != "queued":
+        store.set_state(tid, state)
+
+
+for old in store.waiting_quota_tasks():
+    store.set_resume_at(old["id"], None)
+    store.set_state(old["id"], "pr_ready")
+mk("rel1", session="sess-1")
+mk("rel2")
+mk("rel3")
+quota.park("rel1", time.time() + 86400, "work")
+quota.park("rel2", time.time() + 86400, "work")
+check("parked a day out blocks the factory", quota.blocked_until() is not None)
+check("status shows the block", "Quota blocked until: 20" in status.render("owner/repo"))
+check("release_now ignores a non-waiting task", quota.release_now("rel3") == [])
+check("release_now(one) marks only that task", quota.release_now("rel1") == ["rel1"])
+check("other task still blocks", quota.blocked_until() is not None)
+check("release_now(None) marks all", sorted(quota.release_now()) == ["rel1", "rel2"])
+check("block lifted at once", quota.blocked_until() is None)
+check("state untouched until the supervisor pass", store.get_task("rel1")["state"] == "waiting_quota")
+quota.release_due("auto-retry-on-restart")
+check("session task resumes its session",
+      store.get_task("rel1")["state"] == "queued" and store.get_task("rel1")["reason"] == quota.QUOTA_RESUME)
+check("sessionless task is retried fresh", store.get_task("rel2")["reason"] == "auto-retry-on-restart")
+# still exhausted: it re-parks with a fresh reset, never needs_human
+quota.park("rel1", time.time() + 3600, "work")
+t1 = store.get_task("rel1")
+check("re-park after a failed try", t1["state"] == "waiting_quota" and t1["resume_at"] > time.time())
+check("re-park is not needs_human", t1["state"] != "needs_human")
+
+mk("rel4")
+quota.park("rel4", time.time() + 86400, "work")
+cl = TestClient(board.app, base_url="http://localhost:8791")
+check("factory payload exposes quota_blocked_until",
+      cl.get("/api/factory").json().get("quota_blocked_until") is not None)
+check("endpoint: unknown task 404", cl.post("/api/task/nope-x/release-quota", json={}).status_code == 404)
+check("endpoint: non-waiting task 400", cl.post("/api/task/rel3/release-quota", json={}).status_code == 400)
+r = cl.post("/api/task/rel4/release-quota", json={})
+check("endpoint: waiting task 200, releases only it",
+      r.status_code == 200 and r.json()["released"] == ["rel4"])
+check("endpoint: other parked task still waits", store.get_task("rel1")["resume_at"] > time.time())
+r = cl.post("/api/task/rel1/release-quota", json={"all": True})
+check("endpoint: all=true releases every parked task", r.status_code == 200 and sorted(r.json()["released"]) == ["rel1", "rel4"])
+check("endpoint: block lifted", quota.blocked_until() is None)
+
 print("OK" if not fails else f"{fails} FAILED")
 raise SystemExit(1 if fails else 0)

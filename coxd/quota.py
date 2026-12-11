@@ -104,3 +104,19 @@ def release_due(auto_retry_reason: str, now: float | None = None) -> list[str]:
         store.append_event(t["id"], "info", {"note": "usage window reset — resuming"})
         released.append(t["id"])
     return released
+
+
+def release_now(task_id: str | None = None, now: float | None = None) -> list[str]:
+    """Board "Try now": make parked tasks due immediately (all of them, or just
+    `task_id`). Only resume_at moves — the next supervisor pass requeues them through
+    the normal release_due path, and a still-exhausted limit simply re-parks them with
+    the fresh reset time (no needs_human). Returns the ids marked due."""
+    now = time.time() if now is None else now
+    marked = []
+    for t in store.waiting_quota_tasks():
+        if task_id is not None and t["id"] != task_id:
+            continue
+        store.set_resume_at(t["id"], now)
+        store.append_event(t["id"], "info", {"note": "usage-limit wait released early from the board"})
+        marked.append(t["id"])
+    return marked
