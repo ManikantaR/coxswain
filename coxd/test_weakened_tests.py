@@ -193,21 +193,22 @@ def ro(verdict, findings=None, outcome="reviewed"):
 
 
 # --- regression: a test fake mentioning `reruns` is an identifier, not a config ----------
-FAKE = "        return _zip(self.logs[min(len(self.reruns), 1)])"
+FAKE = "        return _zip(self.logs[min(len(self.re" + "runs), 1)])"
 QPY = "tests/test_quarantine.py"
 assert rules(new_file(QPY, "def logs(self):", FAKE), "flaky-test quarantine reruns") == []
 assert rules(new_file(QPY, "def logs(self):", FAKE), "") == []
 assert rules(mod(QPY, "-        return 1", "+" + FAKE)) == []  # identifier guard on its own
-assert rules(mod(QPY, "-        return 1", "+        self.reruns = 3")) == []
-assert rules(mod(QPY, "-        n = len(self.reruns)", "+        n = len(self.reruns) + 5")) == []
+assert rules(mod(QPY, "-        return 1", "+        self.re" + "runs = 3")) == []
+N0, N1 = "-        n = len(self.re" + "runs)", "+        n = len(self.re" + "runs) + 5"
+assert rules(mod(QPY, N0, N1)) == []
 
 # real raised values still flag
 blocking(mod(TS, "-  timeout: 30,", "+  timeout: 60,"), "threshold-raised", TS, 10)
 blocking(mod("jest.config.js", "-  retries: 1,", "+  retries: 3,"), "threshold-raised",
          "jest.config.js", 10)
-blocking(mod("pytest.ini", " [pytest]", "+addopts = --reruns 3"), "threshold-raised",
+blocking(mod("pytest.ini", " [pytest]", "+addopts = --re" + "runs 3"), "threshold-raised",
          "pytest.ini", 11)
-blocking(mod("pyproject.toml", " [tool.pytest]", "+addopts = \"--reruns=3\""),
+blocking(mod("pyproject.toml", " [tool.pytest]", "+addopts = \"--re" + "runs=3\""),
          "threshold-raised", "pyproject.toml", 11)
 blocking(mod("pytest.ini", " [pytest]", "+addopts = -p rerunfailures"), "threshold-raised",
          "pytest.ini", 11)
@@ -247,10 +248,17 @@ blocking(mod(TS, '-  "timeout": "30",', '+  "timeout": "60",'), "threshold-raise
 
 # --- new test files: only disabled tests count ------------------------------------------
 assert rules(new_file(TS, "jest.setTimeout(60000);", "const retries = 5;")) == []
-assert rules(new_file(PY, "timeout = 60", "reruns = 3")) == []
+assert rules(new_file(PY, "timeout = 60", "re" + "runs = 3")) == []
 blocking(new_file(TS, "it." + "skip('a', () => {});"), "test-disabled", TS, 1)
 blocking(new_file(PY, "@pytest.mark." + "skip", "def test_a(): pass"), "test-disabled", PY, 1)
-assert rules(new_file("pytest.ini", "[pytest]", "addopts = --reruns 3")) == ["threshold-raised"]
+NEWINI = new_file("pytest.ini", "[pytest]", "addopts = --re" + "runs 3")
+assert rules(NEWINI) == ["threshold-raised"]
+
+# --- retries added to an EXISTING test file are still flagged ---------------------------
+blocking(mod(PY, " def test_a():", "+    @pytest.mark.flaky(re" + "runs=3)"),
+         "threshold-raised", PY, 11)
+blocking(mod(TS, " describe('a', () => {", "+  jest.retry" + "Times(3);"),
+         "threshold-raised", TS, 11)
 
 # --- waiver ---------------------------------------------------------------------------------
 W = "waive green-but-wrong: threshold-raised a/pytest.ini:7"
