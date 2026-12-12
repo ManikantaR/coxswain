@@ -267,7 +267,7 @@ def test_refresh_populates_cache_and_payload_only_reads() -> None:
     board._AGY_QUEUE_CACHE.clear()
     with _patch(agy_handoff, "queue_inputs", fake_inputs):
         p0 = board._tasks_payload()
-        p1 = board._tasks_payload()
+        board._tasks_payload()
         check("_tasks_payload never calls queue_inputs (cold cache -> empty queue)",
               calls == 0 and p0["agy_queue"] == {"ready": [], "waiting": []})
         agy_handoff.refresh_queue_cache()

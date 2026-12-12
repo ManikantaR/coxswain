@@ -10,8 +10,9 @@ import functools
 import threading
 import time
 from collections import deque
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from typing import Callable, Iterator, TypeVar
+from typing import TypeVar
 
 SLOW_MS = 500.0
 _KEEP = 200  # samples kept per label

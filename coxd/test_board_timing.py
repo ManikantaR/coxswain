@@ -45,7 +45,8 @@ with contextlib.redirect_stdout(buf):
     client.get("/api/nope-1")
     client.get("/api/nope-2")
 summ = client.get("/api/timing").json()
-check("request logs `timing path=/api/factory ms=`", "timing path=/api/factory ms=" in buf.getvalue())
+check("request logs `timing path=/api/factory ms=`",
+      "timing path=/api/factory ms=" in buf.getvalue())
 check("/api/factory sample recorded", summ.get("path:/api/factory", {}).get("count") == 1)
 check("summary shape {count,p50_ms,max_ms}",
       set(summ["path:/api/factory"]) == {"count", "p50_ms", "max_ms"})
@@ -82,7 +83,8 @@ store.append_event("task-test-1", "note", {"x": 2})
 ids = ["task-test-1", "task-test-2", "task-test-3", "task-missing"]
 bulk = store.events_for(ids)
 check("events_for matches events() per task (incl. none)",
-      all(bulk[i] == store.events(i) for i in ids) and bulk["task-missing"] == [] and set(bulk) == set(ids))
+      all(bulk[i] == store.events(i) for i in ids) and bulk["task-missing"] == []
+      and set(bulk) == set(ids))
 check("events_for chunks past 500 ids",
       len(store.events_for([f"x-{i}" for i in range(1200)])) == 1200)
 
