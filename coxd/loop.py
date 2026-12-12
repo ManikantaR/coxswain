@@ -352,7 +352,6 @@ async def _evidence(task_id: str, wt: Path, entry: dict, emit) -> None:
     a repo without an `evidence` entry; never fails the task (any error → inconclusive)."""
     if evidence.evidence_cmd(entry) is None:
         return
-    store.set_state(task_id, "gating")
     try:
         ev = await asyncio.to_thread(evidence.run_evidence, wt, entry)
     except Exception as e:  # noqa: BLE001
@@ -454,6 +453,8 @@ async def _gate_review_ship(task_id: str, wt: Path, repo: str, entry: dict,
         if not g["passed"]:
             return _terminal(task_id, "needs_human", "gate-red")
         store.set_gate_steps(task_id, g.get("steps"))
+        # The fix changed the code that ships: re-drive it so the PR's evidence is current.
+        await _evidence(task_id, wt, entry, emit)
         # Re-review the fixed diff. Shipping on "the worker said it fixed it"
         # let two PRs land with their own reviewer's blocking finding still
         # open (2026-10). Only a fresh `approve` ships; anything else stops.

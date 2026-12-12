@@ -111,6 +111,9 @@ def run_evidence(wt: Path, entry: dict) -> dict:
     globs = [g for g in (spec.get("artifacts") or []) if isinstance(g, str) and _safe_rel(g)]
     for g in globs:
         for m in sorted(glob.glob(g, root_dir=wt, recursive=True)):
+            # skip symlinks / anything resolving outside the worktree
+            if (wt / m).is_symlink() or not (wt / m).resolve().is_relative_to(wt.resolve()):
+                continue
             artifacts.append(m)
     return {"verdict": verdict, "artifacts": clean_artifacts(artifacts),
             "log_tail": _tail((r.stdout or "") + "\n" + (r.stderr or "")), "command": cmd}
