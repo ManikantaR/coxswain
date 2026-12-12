@@ -230,8 +230,8 @@ assert rules(mod("package.json", ' "devDependencies": {', '-    "async-retry": "
                  '+    "async-retry": "^1.3.0",', " }")) == []
 assert rules(mod("package.json", '   "dependencies": {', '-    "x-timeout": "30",',
                  '+    "x-timeout": "60",')) == []
-blocking(mod("package.json", ' "jest": {', '-    "testTimeout": 5000,', '+    "testTimeout": 10000,'),
-         "threshold-raised", "package.json", 11)
+blocking(mod("package.json", ' "jest": {', '-    "testTimeout": 5000,',
+             '+    "testTimeout": 10000,'), "threshold-raised", "package.json", 11)
 # a dependency-shaped line outside a dependency section, or in another file, still flags
 blocking(mod("package.json", ' "config": {', '-    "timeout": "30",', '+    "timeout": "60",'),
          "threshold-raised", "package.json", 11)
