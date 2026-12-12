@@ -15,6 +15,7 @@ from pathlib import Path
 
 import agy_handoff
 import autofix
+import evidence
 import gate
 import lane
 import notify
@@ -346,6 +347,20 @@ async def _ensure_commits(task_id: str, wt: Path, worker_model: str, emit,
     return _terminal(task_id, "needs_human", "no-changes")
 
 
+async def _evidence(task_id: str, wt: Path, entry: dict, emit) -> None:
+    """Live-evidence step: drive the change on demo data and record the verdict. No-op for
+    a repo without an `evidence` entry; never fails the task (any error → inconclusive)."""
+    if evidence.evidence_cmd(entry) is None:
+        return
+    store.set_state(task_id, "gating")
+    try:
+        ev = await asyncio.to_thread(evidence.run_evidence, wt, entry)
+    except Exception as e:  # noqa: BLE001
+        ev = {"verdict": "inconclusive", "artifacts": [], "command": evidence.evidence_cmd(entry),
+              "log_tail": f"[evidence step error: {type(e).__name__}]"}
+    emit("evidence", ev)
+
+
 async def _gate_review_ship(task_id: str, wt: Path, repo: str, entry: dict,
                             worker_model: str, review_model: str, effort: str,
                             emit, review_effort: str = "medium",
@@ -389,6 +404,8 @@ async def _gate_review_ship(task_id: str, wt: Path, repo: str, entry: dict,
                 return _terminal(task_id, "needs_human", "worker-stalled")
             store.set_gate_steps(task_id, g.get("steps"), g.get("test_output"))
             break
+
+    await _evidence(task_id, wt, entry, emit)
 
     # --- one review pass ---------------------------------------------------
     if _review_capped(task_id):  # e.g. a human-resumed task that already used its rounds
