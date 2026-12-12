@@ -103,7 +103,6 @@ def fake_gh(args: list[str], timeout: float = 10.0) -> tuple[int, str]:
     if args[:2] == ["pr", "list"]:
         return 0, json.dumps([])
     if args[:2] == ["issue", "view"]:
-        num = int(args[2])
         if "closedByPullRequestsReferences" in args:
             return 0, json.dumps({"closedByPullRequestsReferences": [{"number": 420}]})
         return 0, json.dumps({"labels": []})
