@@ -52,6 +52,14 @@ TRIAGE: dict[str, dict] = {
             "then Resume with a note or Archive."
         ),
     },
+    "merge-conflict": {
+        "retry": False,
+        "next_step": (
+            "The branch still conflicts with the target branch after one automatic "
+            "attempt. Open the task, then resolve the conflict by hand or Resume "
+            "with a note, or Archive."
+        ),
+    },
     "gate-red": {
         "retry": False,
         "next_step": (

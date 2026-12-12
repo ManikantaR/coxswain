@@ -509,19 +509,29 @@ async def _ship_tail(task_id: str, wt: Path, emit) -> str:
             ci_outcome, detail = await asyncio.to_thread(
                 ci_triage.watch_and_triage, url, slug, wt)
             emit("ci-triage", {"outcome": ci_outcome, "detail": detail})
-            if ci_outcome == "conflict":
+            if ci_outcome == "needs_human" and detail == "ci-checks-unavailable":
+                # GitHub can report the conflict a moment after the poll gave up: look
+                # once more so a conflicting PR takes the same single-attempt path.
+                if await asyncio.to_thread(
+                        ci_triage.pr_conflicting, url.rstrip("/").rsplit("/", 1)[-1], slug):
+                    ci_outcome, detail = "conflict", "pr-conflicting"
+                    emit("ci-triage", {"outcome": ci_outcome, "detail": detail})
+            if ci_outcome == "conflict" and detail == "pr-conflicting":
                 import rebase
                 rb_outcome = await asyncio.to_thread(rebase.rebase_ci_watching, task_id)
                 emit("ci-rebase", {"outcome": rb_outcome})
                 if rb_outcome == "rebased":
                     # Post-rebase triage must not re-enter the rebase (one attempt only);
-                    # a second "conflict" falls through to needs_human below.
+                    # a second "conflict" stops as merge-conflict below.
                     ci_outcome, detail = await asyncio.to_thread(
                         ci_triage.watch_and_triage, url, slug, wt, False)
                     emit("ci-triage", {"outcome": ci_outcome, "detail": detail})
                 elif rb_outcome == "rebase-conflict":
                     cur = store.get_task(task_id)
                     return cur["state"] if cur else "queued"
+                elif rb_outcome == rebase.ALREADY_TRIED:
+                    # One automatic attempt per target-branch commit, and it is spent.
+                    return _terminal(task_id, "needs_human", "merge-conflict")
                 else:
                     cur = store.get_task(task_id)
                     if cur and cur["state"] == "needs_human":
@@ -529,7 +539,9 @@ async def _ship_tail(task_id: str, wt: Path, emit) -> str:
                         return _terminal(task_id, "needs_human", cur.get("reason"))
                     return _terminal(task_id, "needs_human",
                                      "ci-red: pr-conflicting")
-            if ci_outcome in ("needs_human", "conflict"):
+            if ci_outcome == "conflict":
+                return _terminal(task_id, "needs_human", "merge-conflict")
+            if ci_outcome == "needs_human":
                 return _terminal(task_id, "needs_human", f"ci-red: {detail}")
     # pr | local -> ready for the captain's merge (the one standing human gate)
     return _terminal(task_id, "pr_ready", None)
