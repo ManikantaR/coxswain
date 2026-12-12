@@ -11,16 +11,21 @@ Rules (tag in every summary: `[green-but-wrong:<rule>]`):
   assertion-loosened  an exact assertion rewritten to a looser matcher / wider tolerance
   test-disabled       skip / only / todo / xfail / @Disabled ... added
   threshold-raised    a timeout / retry / lint limit raised, or a coverage floor lowered
+                      (only an existing numeric value that changed, or a known retry/rerun
+                      config form; never an identifier inside an expression)
   test-deleted        a test file deleted, or a test case removed
   snapshot-rewritten  a snapshot / golden / fixture changed with no source change
 
 A rule the task brief explicitly asks for is downgraded to an informational `low` finding.
+A lead/owner can clear one finding with a resume note containing
+`waive green-but-wrong: <rule> <file>:<line>` (see `parse_waivers`).
 """
 from __future__ import annotations
 
 import copy
 import dataclasses
 import re
+from collections.abc import Iterable
 from typing import Any
 
 TAG = "green-but-wrong"
@@ -70,6 +75,7 @@ class _Line:
     text: str
     no: int  # new-side line; for "-" the new-side position it was removed at
     block: int  # id of the run of consecutive +/- lines it belongs to
+    dep: bool = False  # package.json line inside (or possibly inside) a dependency section
 
 
 @dataclasses.dataclass
@@ -85,6 +91,17 @@ class _File:
     @property
     def removed(self) -> list[_Line]:
         return [x for x in self.lines if x.kind == "-"]
+
+
+_DEP_OPEN = re.compile(
+    r'^\s*"(?:dependencies|devDependencies|peerDependencies|optionalDependencies|'
+    r'overrides|resolutions)"\s*:\s*\{')
+_OBJ_OPEN = re.compile(r'^\s*"[^"]+"\s*:\s*\{\s*$')
+_OBJ_CLOSE = re.compile(r"^\s*\}")
+
+
+def _is_package_json(path: str) -> bool:
+    return path.rsplit("/", 1)[-1] == "package.json"
 
 
 _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
@@ -104,6 +121,7 @@ def _parse(diff_text: str) -> list[_File]:
     new_no = 0
     block = 0
     prev_change = False
+    section: bool | None = None  # in a package.json dependency section? None = unknown
     for raw in (diff_text or "").splitlines():
         if raw.startswith("diff --git "):
             head = raw[len("diff --git "):]
@@ -131,22 +149,29 @@ def _parse(diff_text: str) -> list[_File]:
             in_hunk = True
             new_no = int(m.group(1))
             prev_change = False
+            section = None
             continue
         if not in_hunk:
             continue
+        if raw.startswith("\\"):
+            continue
+        text = raw[1:]
+        if _DEP_OPEN.match(text):
+            section = True
+        elif _OBJ_OPEN.match(text) or _OBJ_CLOSE.match(text):
+            section = False
+        dep = _is_package_json(cur.path) and section is not False
         if raw.startswith("+"):
             if not prev_change:
                 block += 1
-            cur.lines.append(_Line("+", raw[1:], new_no, block))
+            cur.lines.append(_Line("+", text, new_no, block, dep))
             new_no += 1
             prev_change = True
         elif raw.startswith("-"):
             if not prev_change:
                 block += 1
-            cur.lines.append(_Line("-", raw[1:], new_no, block))
+            cur.lines.append(_Line("-", text, new_no, block, dep))
             prev_change = True
-        elif raw.startswith("\\"):
-            continue
         else:
             new_no += 1
             prev_change = False
@@ -162,7 +187,7 @@ _SNAPSHOT = re.compile(
     r"(?:\.snap$|(?:^|/)__snapshots__/|\.golden$|(?:^|/)golden/|\.approved\.|"
     r"(?:^|/)fixtures?/)")
 _CONFIG = re.compile(
-    r"(?:^|/)(?:package\.json|(?:vitest|jest|playwright|karma)\.config\.[\w]+|"
+    r"(?:^|/)(?:package\.json|(?:vitest|jest|playwright|karma|cypress)\.config\.[\w]+|"
     r"jest\.config\.[\w]+|pyproject\.toml|\.coveragerc|\.eslintrc[\w.]*|eslint\.config\.[\w]+|"
     r"pytest\.ini|setup\.cfg|tox\.ini|\.nycrc[\w.]*|codecov\.ya?ml|\.codecov\.ya?ml)$")
 _SOURCE_EXT = (".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".go", ".java", ".kt",
@@ -206,10 +231,15 @@ _DISABLED = re.compile(
     r"@(?:Disabled|Ignore|Ignored)\b|\bt\.Skip(?:Now|f)?\s*\(|"
     r"\bunittest\.(?:skip|skipIf|skipUnless|expectedFailure)\b|"
     r"@(?:skip|skipIf|skipUnless|expectedFailure)\b|\bself\.skipTest\s*\(|#\[ignore\b")
+# A config key must be followed directly by an assignment / separator / call paren and a
+# number, and must not be an attribute or call argument of an expression (`self.reruns`,
+# `len(reruns)`, `min(reruns, 1)`): those are identifiers, not settings. Timeout keys may
+# carry any prefix (`actionTimeout`, `defaultCommandTimeout`, `PYTEST_TIMEOUT`).
 _RAISE = re.compile(
-    r"(?:(?<![\w-])|(?<=--))(?:set|test|hook|global|default)?"
-    r"(?P<key>timeout|retries|retry\w*|reruns?|max[-_]?warnings|flaky)"
-    r"[\"']?\W{0,6}(?P<val>\d[\d_]*(?:\.\d+)?)", re.I)
+    r"(?:(?<![\w-])|(?<=--))(?<!self\.)(?<!this\.)(?<!cls\.)(?<!len\()"
+    r"(?P<key>\w*timeout|retries|retry\w*|reruns?|max[-_]?warnings|flaky)"
+    r"[\"']?(?:\s*[=:]\s*[\"']?|\s+[\"']?|\()(?P<val>\d[\d_]*(?:\.\d+)?)", re.I)
+_RERUN_PLUGIN = re.compile(r"(?<![\w-])-p\s+rerunfailures\b")
 _FLOOR = re.compile(
     r"(?P<key>fail[_-]?under|cov-fail-under|lines|branches|functions|statements|"
     r"thresholds?|min(?:imum)?_coverage)[\"']?\W{0,6}(?P<val>\d+(?:\.\d+)?)", re.I)
@@ -317,7 +347,7 @@ def _scan_file(f: _File, all_files: list[_File]) -> list[_Hit]:
                 hits.append(_Hit("test-disabled", f.path, x.no,
                                  f"test disabled/focused: `{m.group(0).strip()}`"))
 
-    if test or cfg:
+    if cfg or (test and f.status != "added"):  # new test files: only disabled tests count
         by_block2: dict[int, tuple[list[_Line], list[_Line]]] = {}
         for x in f.lines:
             rem, add = by_block2.setdefault(x.block, ([], []))
@@ -334,7 +364,7 @@ _DEP_LINE = re.compile(
 def _pairs(lines: list[_Line], rx: re.Pattern[str]) -> list[tuple[str, float, _Line]]:
     out = []
     for x in lines:
-        if _COMMENT.match(x.text) or _DEP_LINE.match(x.text):  # dependency version pins
+        if _COMMENT.match(x.text) or (x.dep and _DEP_LINE.match(x.text)):  # version pins
             continue
         for m in rx.finditer(x.text):
             out.append((m.group("key").lower().replace("-", "_"), _num(m.group("val")), x))
@@ -344,6 +374,11 @@ def _pairs(lines: list[_Line], rx: re.Pattern[str]) -> list[tuple[str, float, _L
 def _threshold_hits(path: str, rem: list[_Line], add: list[_Line], *, floors: bool
                     ) -> list[_Hit]:
     hits: list[_Hit] = []
+    if not rem:
+        for x in add:
+            if not _COMMENT.match(x.text) and _RERUN_PLUGIN.search(x.text):
+                hits.append(_Hit("threshold-raised", path, x.no,
+                                 f"retries added: `{_norm(x.text)[:80]}`"))
     specs = [(_RAISE, +1)] + ([(_FLOOR, -1)] if floors else [])
     for rx, direction in specs:
         old = _pairs(rem, rx)
@@ -377,8 +412,43 @@ def _snapshot_hits(files: list[_File]) -> list[_Hit]:
             for f in snaps]
 
 
-def scan(diff_text: str, brief: str = "") -> list[dict[str, Any]]:
+_WAIVE = re.compile(r"waive\s+green-but-wrong\s*:\s*([\w-]+)\s+(\S+?):(\d+)", re.I)
+_RULE_TAG = re.compile(r"\[" + TAG + r":([\w-]+)\]")
+
+
+def _norm_path(p: str) -> str:
+    p = p.strip().strip("`'\"")
+    while p.startswith("./"):
+        p = p[2:]
+    return p
+
+
+def parse_waivers(notes: Iterable[str]) -> set[tuple[str, str, int]]:
+    """`(rule, file, line)` triples from lead/owner resume notes containing
+    `waive green-but-wrong: <rule> <file>:<line>` (several per note are fine)."""
+    out: set[tuple[str, str, int]] = set()
+    for note in notes:
+        for m in _WAIVE.finditer(str(note or "")):
+            out.add((m.group(1).lower(), _norm_path(m.group(2)), int(m.group(3))))
+    return out
+
+
+def _finding_key(f: dict[str, Any]) -> tuple[str, str, int] | None:
+    m = _RULE_TAG.search(str(f.get("summary", "")))
+    if not m:
+        return None
+    return (m.group(1), _norm_path(str(f.get("file", ""))), int(f.get("line") or 0))
+
+
+def scan(diff_text: str, brief: str = "",
+         waivers: set[tuple[str, str, int]] | None = None,
+         waived_out: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     """Findings (lane._REVIEW_SCHEMA shape) for weakened tests in `diff_text`.
+
+    `waivers` (from `parse_waivers`) clear findings whose `(rule, file, line)` equals the
+    reported, collapsed finding's; a waiver clears exactly that one finding (including any
+    "+N more in this file" it stands for) and nothing else. Cleared findings are appended
+    to `waived_out` when given, so the caller can record them.
 
     Blocking hits: severity "high", pillar "correctness". A rule the brief explicitly asks
     for becomes severity "low", pillar "advisory", summary prefixed "informational".
@@ -409,6 +479,15 @@ def scan(diff_text: str, brief: str = "") -> list[dict[str, Any]]:
         more = fnd.pop("_more")
         if more:
             fnd["summary"] += f" (+{more} more in this file)"
+    if waivers:
+        kept: list[dict[str, Any]] = []
+        for fnd in out:
+            if _finding_key(fnd) in waivers:
+                if waived_out is not None:
+                    waived_out.append(fnd)
+            else:
+                kept.append(fnd)
+        out = kept
     return out
 
 
@@ -416,15 +495,18 @@ def is_blocking(finding: dict[str, Any]) -> bool:
     return f"[{TAG}:" in str(finding.get("summary", "")) and finding.get("severity") == "high"
 
 
-def apply(outcome: Any, diff_text: str, brief: str = "") -> Any:
+def apply(outcome: Any, diff_text: str, brief: str = "",
+          waivers: set[tuple[str, str, int]] | None = None,
+          waived_out: list[dict[str, Any]] | None = None) -> Any:
     """Merge deterministic hits into a `lane.ReviewOutcome` (returns a new one).
 
     Only a `reviewed` outcome is touched. Blocking hits go first; an `approve` becomes
     `fix` (a `reject` stays `reject`); informational hits are appended and never change
-    the verdict."""
+    the verdict. Waived findings (see `scan`) are dropped; if that leaves none, `outcome` is
+    returned unchanged."""
     if getattr(outcome, "outcome", None) != "reviewed":
         return outcome
-    hits = scan(diff_text, brief)
+    hits = scan(diff_text, brief, waivers, waived_out)
     if not hits:
         return outcome
     blocking = [h for h in hits if h["severity"] == "high"]

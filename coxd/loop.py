@@ -297,7 +297,18 @@ async def _green_guard(task_id: str, wt: Path, r):
     try:
         t = store.get_task(task_id) or {}
         full = await asyncio.to_thread(gate.diff, wt)
-        return weakened_tests.apply(r, full, t.get("intent") or t.get("brief") or "")
+        notes = [str((e.get("data") or {}).get("note") or "") for e in store.events(task_id)
+                 if e.get("kind") == "resume-request"]
+        waived: list[dict] = []
+        out = weakened_tests.apply(r, full, t.get("intent") or t.get("brief") or "",
+                                   waivers=weakened_tests.parse_waivers(notes),
+                                   waived_out=waived)
+        for w in waived:
+            rule = (weakened_tests._finding_key(w) or ("", "", 0))[0]
+            store.append_event(task_id, "green-waiver", {
+                "rule": rule, "file": w.get("file"), "line": w.get("line"),
+                "summary": str(w.get("summary", ""))[:200]})
+        return out
     except Exception as e:  # never let the guard take down a review
         store.append_event(task_id, "green-guard-error", {"err": str(e)[:200]})
         return r
