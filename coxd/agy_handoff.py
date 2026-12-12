@@ -297,6 +297,61 @@ def issue_state(slug: str, issue: int) -> str | None:
     return st
 
 
+def closing_pr(slug: str, issue: int) -> int | None:
+    """Best-effort lookup of the PR that closed `slug#issue`. Returns PR number or None."""
+    try:
+        rc, out = _gh([
+            "issue", "view", str(issue), "-R", slug,
+            "--json", "closedByPullRequestsReferences",
+        ])
+    except Exception as e:  # noqa: BLE001 - fail open
+        print(f"agy_handoff: gh issue view closing PR failed: {type(e).__name__}")
+        return None
+    if rc != 0:
+        return None
+    try:
+        data = json.loads(out or "{}")
+    except ValueError:
+        return None
+    refs = data.get("closedByPullRequestsReferences") if isinstance(data, dict) else None
+    if not isinstance(refs, list):
+        return None
+    for ref in refs:
+        if isinstance(ref, dict):
+            num = ref.get("number")
+            if isinstance(num, int) and not isinstance(num, bool) and num > 0:
+                return num
+    return None
+
+
+def sweep_closed_waiting(tasks: list[dict] | None = None) -> list[str]:
+    """Retire waiting_agy agy-handoff tasks whose GitHub issue has closed."""
+    retired: list[str] = []
+    for t in (store.list_tasks() if tasks is None else tasks):
+        tid = t.get("id")
+        if (not tid or t.get("archived_at")
+                or t.get("lane") != "agy-handoff"
+                or t.get("state") != "waiting_agy"):
+            continue
+        try:
+            ref = store.issue_ref(t.get("brief"))
+            if ref is None:
+                continue
+            if agy_active(store.events(tid)):
+                continue
+            if issue_state(*ref) != "CLOSED":
+                continue
+            pr = closing_pr(*ref)
+            by = f"PR#{pr}" if pr is not None else None
+            if not store.supersede_task(tid, "issue-closed", by):
+                continue
+            retired.append(tid)
+            delete_handoff_branch(t)
+        except Exception as e:  # noqa: BLE001 - one bad task must not abort sweep
+            print(f"agy_handoff: closed-issue sweep failed for {tid}: {type(e).__name__}")
+    return retired
+
+
 def superseded_reason(task: dict) -> tuple[str, str | None] | None:
     """Why a waiting/queued card should not be planned or started: ("issue-closed", None)
     when its GitHub issue is closed, ("newer-task", id) when a newer non-failed,
@@ -663,6 +718,7 @@ def notify_queue(now: float | None = None) -> list[str]:
     debounce_s = _ping_debounce_s()
     state = _load_notify_state()
 
+    sweep_closed_waiting()
     tasks, events, open_pr_files, issue_labels = queue_inputs()
     rows = queue(tasks, events, open_pr_files, issue_labels)
     ready_rows = [r for r in rows if r["status"] == "ready"]
