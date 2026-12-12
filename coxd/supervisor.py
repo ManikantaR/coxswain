@@ -21,6 +21,7 @@ import factory
 import intake
 import landed
 import loop
+import postgrade
 import prune
 import quota
 import rebase
@@ -34,6 +35,7 @@ import watchdog
 _CLEANUP_INTERVAL_S = 60
 _PRUNE_INTERVAL_S = 86400
 _AUTO_ARCHIVE_INTERVAL_S = 900
+_POST_GRADE_INTERVAL_S = 86400
 
 # Populated by `_runner`, read by `cancel()` — lets the board stop an in-flight
 # task (kill its asyncio.Task, which propagates a CancelledError into whatever
@@ -331,6 +333,16 @@ async def _prune_loop() -> None:
         await asyncio.sleep(_PRUNE_INTERVAL_S)
 
 
+async def _post_grade_loop() -> None:
+    """Daily: grade tasks that landed 7+ days ago (reverted / follow-up-fix / clean)."""
+    while True:
+        try:
+            await asyncio.to_thread(postgrade.sweep)
+        except Exception as e:  # noqa: BLE001 - log and keep polling, never die
+            print(f"post-landing grade pass failed: {type(e).__name__}")
+        await asyncio.sleep(_POST_GRADE_INTERVAL_S)
+
+
 async def _auto_archive_loop() -> None:
     """Archive landed cards older than COXD_AUTO_ARCHIVE_LANDED_HOURS (0 = off)."""
     while True:
@@ -374,5 +386,6 @@ async def serve(host: str | None = None, port: int = 8791, concurrency: int = 2,
                          _cleanup_loop(concurrency),
                          _prune_loop(),
                          _auto_archive_loop(),
+                         _post_grade_loop(),
                          watchdog.run(),
                          intake.run())

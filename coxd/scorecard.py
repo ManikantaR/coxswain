@@ -68,6 +68,11 @@ def _summarize(repo: str, lane: str, pairs: list[tuple[dict, list[dict]]],
     landed = sum(1 for t, _ in pairs if t.get("state") == "landed")
     needs_you = sum(1 for t, _ in pairs if t.get("state") in NEEDS_YOU)
 
+    post_graded = sum(1 for t, _ in pairs
+                      if t.get("state") == "landed" and t.get("post_grade"))
+    post_clean = sum(1 for t, _ in pairs
+                     if t.get("state") == "landed" and t.get("post_grade") == "clean")
+
     fr_pass = fr_tot = 0
     fg_pass = fg_tot = 0
     for _, evs in pairs:
@@ -110,6 +115,9 @@ def _summarize(repo: str, lane: str, pairs: list[tuple[dict, list[dict]]],
         "first_gate_total": fg_tot,
         "median_cost": median_cost,
         "total_cost": total_cost,
+        "post_clean": post_clean,
+        "post_graded": post_graded,
+        "post_clean_pct": round(100.0 * post_clean / post_graded, 1) if post_graded else None,
         "streak_current": streak[0] if streak is not None else None,
         "streak_best": streak[1] if streak is not None else None,
     }
@@ -227,6 +235,7 @@ def _finite_ts(v: object) -> float | None:
 def _empty_repo(repo: str) -> dict:
     return {"repo": repo, "total": 0, "landed": 0, "landed_known": 0,
             "landed_cost": None, "cost_per_merged": None,
+            "post_landing": {"clean": 0, "graded": 0, "pct": None},
             "classes": {c: {"count": 0, "total_cost": None, "cost_unknown": 0}
                         for c in _grade.CLASSES}}
 
@@ -273,12 +282,18 @@ def outcomes_by_month(tasks: list[dict],
             cell["total_cost"] = round((cell["total_cost"] or 0.0) + c, 4)
         if landed:
             r["landed"] += 1
+            if t.get("post_grade"):
+                r["post_landing"]["graded"] += 1
+                r["post_landing"]["clean"] += int(t.get("post_grade") == "clean")
             if c is not None:
                 r["landed_known"] += 1
                 r["landed_cost"] = round((r["landed_cost"] or 0.0) + c, 4)
     out: dict = {"months": {"current": cur_s, "previous": prev_s}}
     for month, repos in buckets.items():
         for r in repos.values():
+            pl = r["post_landing"]
+            if pl["graded"]:
+                pl["pct"] = round(100.0 * pl["clean"] / pl["graded"], 1)
             if r["landed_known"]:
                 r["cost_per_merged"] = round(r["landed_cost"] / r["landed_known"], 4)
         out[month] = [repos[k] for k in sorted(repos)]
