@@ -196,7 +196,7 @@ r = wt.apply(ro("approve"), bad, "")
 assert r.verdict == "fix" and r.cost == 0.5 and len(r.findings) == 1
 r = wt.apply(ro("approve", [MODEL]), bad, "")
 assert r.findings[0]["summary"].startswith("[green-but-wrong:") and r.findings[1] == MODEL
-assert set(r.findings[0]) == {"severity", "pillar", "summary", "file", "line"}
+assert set(r.findings[0]) == {"severity", "pillar", "summary", "file", "line", "action"}
 assert wt.apply(ro("fix", [MODEL]), bad, "").verdict == "fix"
 assert wt.apply(ro("reject", [MODEL]), bad, "").verdict == "reject"
 err = ro(None, outcome="review-error")
@@ -217,6 +217,7 @@ import store  # noqa: E402
 shipped: list[str] = []
 events: list[tuple[str, dict]] = []
 gate.run_gate = lambda wt_, entry: {"passed": True, "steps": {"test": "ok"}}  # type: ignore
+gate.changed_files = lambda wt_, entry=None: {TS}  # type: ignore
 notify.notify_async = lambda *a, **k: None  # type: ignore[assignment]
 sys.modules["ship"] = SimpleNamespace(ship=lambda tid: (shipped.append(tid) or ("local", None)))
 

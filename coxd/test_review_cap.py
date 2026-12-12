@@ -26,6 +26,7 @@ import triage  # noqa: E402
 shipped: list[str] = []
 gate.run_gate = lambda wt, entry: {"passed": True, "steps": {"test": "ok"}}  # type: ignore
 gate.head_sha = lambda wt: "a" * 40  # type: ignore
+gate.changed_files = lambda wt, entry=None: {"x"}  # type: ignore
 gate.review_diff = lambda wt, entry=None, base=None, budget=0: "FULL_DIFF"  # type: ignore
 gate.rereview_input = lambda wt, entry, since, prev, budget=0: "DELTA"  # type: ignore
 notify.notify_async = lambda *a, **k: None  # type: ignore
@@ -38,7 +39,8 @@ async def fake_worker(*a, **k):
 
 lane.run_worker = fake_worker  # type: ignore
 
-FINDING = [{"severity": "high", "message": "open finding F"}]
+FINDING = [{"severity": "high", "pillar": "correctness", "file": "x", "action": "auto-fix",
+            "message": "open finding F"}]
 
 
 def run(tid, prior_reviews, verdicts):

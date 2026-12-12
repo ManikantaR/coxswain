@@ -344,26 +344,41 @@ def diff(worktree: Path, base: str | None = None) -> str:
     return r.stdout
 
 
+def _resolve_base(worktree: Path, entry: dict | None = None) -> str:
+    """The branch-point ref: the registry `target_branch` when it resolves, else the default."""
+    tb = (entry or {}).get("target_branch")
+    if isinstance(tb, str) and tb.strip():
+        tb = tb.strip()
+        for ref in (f"origin/{tb}", tb):
+            r = sandbox.run_in_worktree(["git", "rev-parse", "--verify", "-q", ref], worktree)
+            if r.returncode == 0:
+                return ref
+    return _base_ref(worktree)
+
+
 def has_changes(worktree: Path, entry: dict | None = None) -> bool:
     """True when HEAD has a non-empty diff against the base ref; fails open on error."""
     try:
-        tb = (entry or {}).get("target_branch")
-        base = None
-        if isinstance(tb, str) and tb.strip():
-            tb = tb.strip()
-            for ref in (f"origin/{tb}", tb):
-                r = sandbox.run_in_worktree(["git", "rev-parse", "--verify", "-q", ref], worktree)
-                if r.returncode == 0:
-                    base = ref
-                    break
-        if base is None:
-            base = _base_ref(worktree)
+        base = _resolve_base(worktree, entry)
         r = sandbox.run_in_worktree(["git", "diff", "--quiet", f"{base}...HEAD"], worktree)
     except Exception:
         return True
     if r.returncode == 0:
         return False
     return True
+
+
+def changed_files(worktree: Path, entry: dict | None = None) -> set[str]:
+    """Paths changed on this branch since its base. Fails CLOSED (empty set) on any error,
+    so a review finding can never be judged "in the diff" without evidence."""
+    try:
+        base = _resolve_base(worktree, entry)
+        r = sandbox.run_in_worktree(["git", "diff", "--name-only", f"{base}...HEAD"], worktree)
+    except Exception:
+        return set()
+    if r.returncode != 0:
+        return set()
+    return {ln.strip() for ln in r.stdout.splitlines() if ln.strip()}
 
 
 # --- review diff: leave vendored/generated files out, cap the size ----------------------

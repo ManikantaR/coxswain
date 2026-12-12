@@ -404,6 +404,9 @@ def scan(diff_text: str, brief: str = "") -> list[dict[str, Any]]:
             "pillar": "advisory" if informational else "correctness",
             "summary": ("informational (the brief asks for it): " if informational else "")
             + f"[{TAG}:{h.rule}] {h.what}",
+            # deterministic + in the diff: the worker fixes it unattended (review_actions
+            # still demands high/correctness and a file in the diff before honouring it)
+            "action": "no-op" if informational else "auto-fix",
             "file": h.file, "line": h.line, "_more": 0})
     for fnd in out:
         more = fnd.pop("_more")

@@ -28,6 +28,7 @@ reviews: list[str] = []
 
 gate.run_gate = lambda wt, entry: {"passed": True, "steps": {"test": "ok"}}  # type: ignore[assignment]
 gate.diff = lambda wt: "diff"  # type: ignore[assignment]
+gate.changed_files = lambda wt, entry=None: {"x"}  # type: ignore[assignment]
 notify.notify_async = lambda *a, **k: None  # type: ignore[assignment]
 
 
@@ -47,7 +48,9 @@ def run(verdicts: list[str]) -> str:
         v = next(seq)
         reviews.append(v)
         return SimpleNamespace(outcome="reviewed", verdict=v, cost=0.0, quota_reset_at=None,
-                               findings=[{"severity": "high", "file": "x", "message": "m"}])
+                               findings=[{"severity": "high", "pillar": "correctness",
+                                          "file": "x", "action": "auto-fix",
+                                          "message": "m"}])
 
     lane.review = fake_review  # type: ignore[assignment]
     tid = f"t-{len(reviews)}-{'-'.join(verdicts)}"
