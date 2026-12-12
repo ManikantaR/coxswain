@@ -20,6 +20,7 @@ import lane
 import notify
 import quota
 import registry
+import review_actions
 import roles
 import sandbox
 import store
@@ -274,6 +275,20 @@ def _review_cap_stop(task_id: str, emit, findings: list | None = None) -> str:
     return _terminal(task_id, "needs_human", "review-cap")
 
 
+async def _triage_findings(wt: Path, entry: dict | None, findings: list) -> list[dict]:
+    """Stamp each finding with a valid `action` (see review_actions); fails closed."""
+    files = await asyncio.to_thread(gate.changed_files, wt, entry)
+    return review_actions.normalize(findings, files)
+
+
+def _auto_feedback(emit, findings: list[dict]) -> tuple[list[dict], str]:
+    """The auto-fix subset + the worker feedback for it; marks them on the event log."""
+    fix_list = review_actions.autofix_list(findings)
+    emit("auto-fix", {"count": len(fix_list), "findings": fix_list})
+    return fix_list, ("Address these review findings, then re-run tests and commit "
+                      "(do not push):\n" + str(fix_list))
+
+
 async def _autofix(task_id: str, wt: Path, entry: dict, emit) -> None:
     """Free pre-gate formatter/linter fixes, committed before the gate so a format-only
     failure never costs a Claude round. Never counts as a fix round."""
@@ -410,6 +425,8 @@ async def _gate_review_ship(task_id: str, wt: Path, repo: str, entry: dict,
     store.add_cost(task_id, r.cost)
     if r.quota_reset_at:
         raise quota.QuotaWait(r.quota_reset_at, "review")
+    if r.outcome == "reviewed":
+        r.findings = await _triage_findings(wt, entry, r.findings)
     emit("review", {"outcome": r.outcome, "verdict": r.verdict, "findings": r.findings,
                     "head": head, **({"pass": "re-review"} if prev else {})})
     if r.outcome == "reviewed":
@@ -422,12 +439,12 @@ async def _gate_review_ship(task_id: str, wt: Path, repo: str, entry: dict,
     if r.verdict == "reject":
         return _terminal(task_id, "needs_human", "review-findings")
     if r.verdict == "fix" and r.findings:
-        if fixes >= MAX_FIX:
+        if fixes >= MAX_FIX or not review_actions.can_auto_fix(r.findings):
+            # any ask-user finding (or nothing actionable) pages the owner
             return _terminal(task_id, "needs_human", "review-findings")
-        feedback = ("Address these review findings, then re-run tests and commit "
-                   "(do not push):\n" + str(r.findings))
-        emit("fix-trigger", {"source": "review", "findings": r.findings, "feedback": feedback,
-                             "fix-mode": mode})
+        fix_list, feedback = _auto_feedback(emit, r.findings)
+        emit("fix-trigger", {"source": "review", "findings": fix_list, "feedback": feedback,
+                             "fix-mode": mode, "auto": True})
         if await _resume_fix(task_id, wt, worker_model, emit, feedback, effort=effort,
                              fresh=fresh):
             return _terminal(task_id, "needs_human", "worker-stalled")
@@ -451,6 +468,8 @@ async def _gate_review_ship(task_id: str, wt: Path, repo: str, entry: dict,
         store.add_cost(task_id, r.cost)
         if r.quota_reset_at:
             raise quota.QuotaWait(r.quota_reset_at, "re-review")
+        if r.outcome == "reviewed":
+            r.findings = await _triage_findings(wt, entry, r.findings)
         emit("review", {"outcome": r.outcome, "verdict": r.verdict, "findings": r.findings,
                         "pass": "re-review", "head": head})
         if r.outcome == "reviewed":
@@ -586,6 +605,8 @@ async def _agy_continue(task_id: str, t: dict, emit) -> str:
     store.add_cost(task_id, r.cost)
     if r.quota_reset_at:  # just wait for the reset (quota.park); never fall back
         raise quota.QuotaWait(r.quota_reset_at, "review")
+    if r.outcome == "reviewed":
+        r.findings = await _triage_findings(wt, entry, r.findings)
     emit("review", {"outcome": r.outcome, "verdict": r.verdict, "findings": r.findings,
                     "head": head, **({"pass": "re-review"} if prev else {})})
     if r.outcome == "reviewed":
@@ -600,6 +621,11 @@ async def _agy_continue(task_id: str, t: dict, emit) -> str:
     if r.verdict == "fix" and r.findings:
         if agy_handoff.rounds_used(task_id) >= agy_handoff.MAX_FIX_ROUNDS:
             return _terminal(task_id, "needs_human", "review-findings")
+        if review_actions.can_auto_fix(r.findings):  # nothing needs the owner: no stop
+            agy_handoff.record_claude_round(task_id, "review")
+            _, fb = _auto_feedback(emit, r.findings)
+            return await _agy_claude_fix(task_id, t, wt, cfg, emit, source="review",
+                                         feedback=fb)
         if not agy_handoff.send_enabled(repo):  # no needs_choice stop: straight to Claude
             agy_handoff.record_claude_round(task_id, "review")
             return await _agy_claude_fix(task_id, t, wt, cfg, emit, source="review")

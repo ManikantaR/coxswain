@@ -327,6 +327,14 @@ _CRITERIA = (
     "- verdict `fix`  = one or more high/med defects in a BLOCKING pillar (1-3 above).\n"
     "- verdict `reject` = the change is fundamentally wrong or unsafe to land at all.\n"
     "- verdict `approve` = no blocking-pillar defects; advisory findings may still be listed.\n"
+    "\nTriage EVERY finding with `action` (decides whether the owner is paged):\n"
+    "- `auto-fix`: ONLY a high-severity correctness defect in a file that is already in "
+    "this diff, with an unambiguous fix the worker can make without a product/design "
+    "decision.\n"
+    "- `ask-user`: anything else that needs a person's call (security, contract/migration, "
+    "design trade-offs, files outside the diff, med/low severity, unclear fix). When in "
+    "doubt use `ask-user`.\n"
+    "- `no-op`: advisory/informational; nothing to do.\n"
     "\nYou can Read/Grep/Glob the checked-out worktree (read-only; secrets and paths outside "
     "it are refused). Open the code before reporting:\n"
     "- A finding about anything outside the diff (dependency wiring, an enum or migration "
@@ -364,6 +372,8 @@ _REVIEW_SCHEMA = {
                     "summary": {"type": "string"},
                     "file": {"type": "string"},
                     "line": {"type": "integer"},
+                    # NOT required: a missing/invalid value is treated as ask-user.
+                    "action": {"type": "string", "enum": ["auto-fix", "ask-user", "no-op"]},
                 },
                 "required": ["severity", "summary"],
             },

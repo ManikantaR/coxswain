@@ -31,6 +31,7 @@ import factory
 import intake
 import pii_health
 import registry
+import review_actions
 import scorecard
 import spend
 import stepspend
@@ -558,12 +559,24 @@ def _last_claude_fix_cost(evs: list[dict]) -> float | None:
     return None
 
 
+def auto_fixed_count(evs: list[dict]) -> int:
+    """Review findings the loop sent to the worker without paging the owner."""
+    n = 0
+    for e in evs:
+        if e.get("kind") == "auto-fix":
+            c = (e.get("data") or {}).get("count")
+            n += c if isinstance(c, int) and c > 0 else 0
+    return n
+
+
 def _choice_payload(t: dict, evs: list[dict]) -> dict:
     used = sum(1 for e in evs if e["kind"] == "fix-round")
     capped = used >= agy_handoff.MAX_FIX_ROUNDS
     findings = [{"severity": _SEV_CHIP.get(str(f.get("severity")), "minor"),
                  "summary": str(f.get("summary") or ""), "file": f.get("file"),
-                 "line": f.get("line")}
+                 "line": f.get("line"),
+                 "action": f.get("action") if f.get("action") in review_actions.VALID
+                 else review_actions.ASK_USER}
                 for f in store.findings_of(t)]
     order = ("critical", "major", "minor")
     findings.sort(key=lambda f: order.index(f["severity"]))
@@ -791,6 +804,7 @@ def _tasks_payload(show_archived: bool = False, *, fetch_queue: bool = True) -> 
             "agy_status": _agy_status_view(t, info),
             **({"agy_usage": agyusage.latest(evs)} if is_agy else {}),
             "choice": _choice_payload(t, evs) if t["state"] == "needs_choice" else None,
+            "auto_fixed": auto_fixed_count(evs),
             "quota_wait_at": agy_handoff.quota_wait_at(t) if t.get("lane") == "agy-handoff" else None,
             # Deploy shows on a landed task with a deploy command not yet deployed after merge.
             "approve_auto": levels.setdefault(
@@ -1597,7 +1611,7 @@ function applyFilters(tasks,f){return tasks.filter(t=>(f.archived||!t.archived)&
 function filterCounts(tasks,f){const vis=tasks.filter(t=>f.archived||!t.archived),ln=t=>t.lane==='agy'?'agy':'claude',inR=t=>!f.repos.length||f.repos.includes(t.repo),inL=t=>f.lane==='all'||ln(t)===f.lane;const lane={all:0,claude:0,agy:0},repos={};for(const t of vis){if(inR(t)){lane.all++;lane[ln(t)]++}if(inL(t)&&t.repo)repos[t.repo]=(repos[t.repo]||0)+1}return{total:vis.length,shown:vis.filter(t=>inR(t)&&inL(t)).length,lane,repos,needs_you:vis.filter(t=>t.needs_you).length,active:vis.filter(t=>t.active).length}}
 function parseFilters(search){const p=new URLSearchParams(search||''),l=p.get('lane');return{lane:l==='claude'||l==='agy'?l:'all',repos:Array.from(new Set((p.get('repo')||'').split(',').map(x=>x.trim()).filter(Boolean))),archived:p.get('archived')==='1'}}
 function buildQuery(f){const q=[];if(f.lane&&f.lane!=='all')q.push('lane='+encodeURIComponent(f.lane));if(f.repos&&f.repos.length)q.push('repo='+f.repos.map(encodeURIComponent).join(','));if(f.archived)q.push('archived=1');return q.length?'?'+q.join('&'):''}
-function cardKey(t){return JSON.stringify([t.title,t.status_text,t.issue_num,(typeof expanded!=='undefined'&&expanded.has(t.id)),t.lane,t.agy_pickup,t.claude_split,t.claude_total,t.waiting_since&&Math.floor(Date.now()/60000),t.agy_status&&[t.agy_status.ts,Math.floor(Date.now()/10000)],t.state,t.reason,t.archived,t.archived_at,t.archive_kind,t.cost,t.over_budget,t.plan_cost,t.plan_md&&t.plan_md.length,t.models,t.last,t.issue_url,t.resume_at,t.agy_round,t.quota_wait_at,t.timing&&[t.timing.started_at,t.timing.queued_at,t.timing.finished_at,t.timing.in_progress,t.timing.review_rounds,Math.floor((t.timing.paused_quota_s||0)/60)],t.agy_cmd,t.agy_wait,t.agy_usage,t.needs_you,t.choice,t.pr_url,t.deployable,t.merged_at,t.deployed_at,t.last_deploy_at,t.approve_auto,t.automerge_at,t.archivable,t.resumable,t.stage,t.stages,t.active,t.budget,t.repo])}
+function cardKey(t){return JSON.stringify([t.title,t.status_text,t.issue_num,(typeof expanded!=='undefined'&&expanded.has(t.id)),t.lane,t.agy_pickup,t.claude_split,t.claude_total,t.auto_fixed,t.waiting_since&&Math.floor(Date.now()/60000),t.agy_status&&[t.agy_status.ts,Math.floor(Date.now()/10000)],t.state,t.reason,t.archived,t.archived_at,t.archive_kind,t.cost,t.over_budget,t.plan_cost,t.plan_md&&t.plan_md.length,t.models,t.last,t.issue_url,t.resume_at,t.agy_round,t.quota_wait_at,t.timing&&[t.timing.started_at,t.timing.queued_at,t.timing.finished_at,t.timing.in_progress,t.timing.review_rounds,Math.floor((t.timing.paused_quota_s||0)/60)],t.agy_cmd,t.agy_wait,t.agy_usage,t.needs_you,t.choice,t.pr_url,t.deployable,t.merged_at,t.deployed_at,t.last_deploy_at,t.approve_auto,t.automerge_at,t.archivable,t.resumable,t.stage,t.stages,t.active,t.budget,t.repo])}
 function cardBusy(el){const a=document.activeElement;if(a&&el.contains(a)){const n=String(a.tagName||'').toUpperCase();if(n==='INPUT'||n==='TEXTAREA'||n==='SELECT'||a.isContentEditable)return true}const rn=el.querySelector('.rsnote');if(rn&&String(rn.value||'')!=='')return true;const sc=el.querySelector('.spconf');if(sc&&!sc.hidden)return true;if(el.querySelector('.ovm:not([hidden])'))return true;return !!(el.querySelector('.agyb[data-copied]')||el.querySelector('.cidb[data-copied]'))}
 // Inbox view (issue #176): one first-match-wins group per task. pr_ready and waiting_agy are
 // needs_you states server-side but get their own labelled groups; the rest of needs_you is 'needs'.
@@ -1631,14 +1645,14 @@ if(t.agy_usage){const u=t.agy_usage;h+='<div class=meta title="≈ API price (pa
 if(t.waiting_since&&t.state==='waiting_agy')h+='<div class=meta>waiting on you '+Math.max(0,Math.floor((Date.now()/1000-t.waiting_since)/60))+'m</div>';
 return h}
 function fmtTime(ts){if(!ts)return'--:--:--';return new Date(ts*1000).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit'})}
-function fmtFindings(fs){if(!fs||!fs.length)return'    (none)';return fs.map(f=>'    - ['+(f.severity||'?')+'/'+(f.pillar||'?')+'] '+(f.file?f.file+(f.line?':'+f.line:'')+' — ':'')+(f.summary||'')).join('\\n')}
+function fmtFindings(fs){if(!fs||!fs.length)return'    (none)';return fs.map(f=>'    - ['+(f.severity||'?')+'/'+(f.pillar||'?')+(f.action?'/'+f.action:'')+'] '+(f.file?f.file+(f.line?':'+f.line:'')+' — ':'')+(f.summary||'')).join('\\n')}
 function feedLine(e,t){
 if(e.kind==='state'){const st=String((e.data||{}).state||'').toUpperCase(),rs=(e.data||{}).reason;return'\\n'+t+'▸ '+st+(rs?' — '+rs:'')}
 if(e.kind==='gate'){const g=e.data||{};if(g.passed)return t+'  ✓ gate passed'+(g.steps?' ('+Object.entries(g.steps).map(([k,v])=>k+':'+v).join(', ')+')':'');
 return t+'  ✕ gate FAILED at '+g.failing+(g.reason?'\\n      reason: '+String(g.reason).slice(0,600).split('\\n').join('\\n      '):'')}
 if(e.kind==='review'){const r=e.data||{};return t+'  review — outcome:'+r.outcome+' verdict:'+r.verdict+'\\n'+fmtFindings(r.findings)}
 if(e.kind==='result'){const r=e.data||{};return t+'    ['+(r.model||'unknown')+'] $'+(typeof r.cost==='number'?r.cost.toFixed(3):'?')+' · '+(r.num_turns==null?'?':r.num_turns)+' turns'}
-if(e.kind==='fix-trigger'){const f=e.data||{};return t+'  → sending back to fix (source: '+f.source+(f['fix-mode']?', fix-mode: '+f['fix-mode']:'')+')\\n'+
+if(e.kind==='fix-trigger'){const f=e.data||{};return t+'  → sending back to fix'+(f.auto?' [AUTO-FIX, owner not paged]':'')+' (source: '+f.source+(f['fix-mode']?', fix-mode: '+f['fix-mode']:'')+')\\n'+
   (f.source==='gate'?'    '+f.failing+': '+String(f.reason||'').slice(0,400).split('\\n').join('\\n    '):fmtFindings(f.findings))}
 return t+'    '+e.kind+' '+JSON.stringify(e.data).slice(0,90)}
 const prevState=new Map();
@@ -1717,6 +1731,7 @@ wallStr+
 const metaParts=[esc(t.repo),issueNum!=null?(t.issue_url?'<a href="'+esc(t.issue_url)+'" target=_blank rel=noopener class=cilnk>#'+esc(String(issueNum))+'</a>':'#'+esc(String(issueNum))):'',age?esc(age):''].filter(Boolean).join(' · ');
 const prim=!t.archived&&t.state==='waiting_agy'?agyCardHtml(t):!t.archived&&t.choice?agyChoiceHtml(t.choice):(!isExp&&(primHtml(t,prNum)||visArch(t))?'<div class="crow cact">'+primHtml(t,prNum)+(visArch(t)?archBtn(t):'')+'</div>':'');
 h+='<div class="card'+(t.needs_you?' needs':'')+(changed.has(t.id)?' flash':'')+'" id="task-'+esc(t.id)+'" data-id="'+esc(t.id)+'" data-state="'+esc(t.state)+'"><div class=ctop>'+badgeHtml(t)+'<span class="lane '+(t.lane==='agy'?'agy':'')+'">'+(t.lane==='agy'?'AGY':'CLAUDE')+'</span>'+
+(t.auto_fixed?'<span class="chip" title="review findings the worker fixed without paging you">'+esc(t.auto_fixed+' auto-fixed')+'</span>':'')+
 (t.over_budget?'<span class="chip budget" title="'+esc('Claude cost $'+(t.cost||0).toFixed(2)+' exceeds $'+(t.budget||3).toFixed(2)+' budget')+'">over budget</span>':'')+
 (t.cost?'<span class=cost>'+esc(usd(t.cost))+'</span>':'')+'</div>'+
 '<button type=button class=ctitle aria-expanded="'+(isExp?'true':'false')+'"><span>'+esc(t.title||t.id)+'</span><span class=chev aria-hidden=true>'+(isExp?'▾':'▸')+'</span></button>'+

@@ -25,6 +25,7 @@ import store  # noqa: E402
 notify.notify_async = lambda *a, **k: None
 gate.diff = lambda wt, base=None: "DIFF-BODY +added line"
 gate._base_ref = lambda wt: "origin/main"
+gate.changed_files = lambda wt, entry=None: {"x"}  # type: ignore
 sys.modules["ship"] = SimpleNamespace(ship=lambda tid: ("local", None))
 loop.registry.load = lambda repo: None
 
@@ -112,7 +113,7 @@ assert trig(tid)[0]["fix-mode"] == "fresh"
 assert store.get_task(tid)["session_id"] == "n1"  # new session id stored
 
 # fresh, review "fix" verdict, re-review approves
-finding = [{"severity": "high", "summary": "FINDING-X"}]
+finding = [{"severity": "high", "pillar": "correctness", "file": "x", "action": "auto-fix", "summary": "FINDING-X"}]
 tid, r = run("fresh-review", {"fix_mode": "fresh"}, [True, True],
              [("fix", finding), ("approve", [])])
 assert r == "pr_ready" and len(calls) == 1
