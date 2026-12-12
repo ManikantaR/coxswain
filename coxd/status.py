@@ -78,6 +78,17 @@ def render(repo: str) -> str:
     out.append(f"## Stuck ({len(stuck)})")
     out += [f"- {t['id']} [{t['state']}: {t.get('reason') or '-'}] next: {_next_step(t)}"
             for t in stuck] or ["- none"]
+    try:
+        import decisions
+
+        decs = [d for d in decisions.collect() if d.get("repo") == repo]
+        out.append(f"## Decisions ({len(decs)})")
+        out += [
+            f"- {d['key']} age={decisions.format_age(d['age_s'])} → {d['action']}"
+            for d in decs
+        ] or ["- none"]
+    except Exception:  # noqa: BLE001
+        pass
     import quota
     qb = quota.blocked_until()
     qline = ("Quota blocked until: " + time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(qb))

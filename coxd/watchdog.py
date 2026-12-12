@@ -147,6 +147,16 @@ def maybe_send_morning_summary(now_local=None) -> bool:
     return True
 
 
+def _remind_decisions() -> None:
+    """Best-effort 24h reminder ping for open decisions; never raises."""
+    try:
+        import decisions
+
+        decisions.remind_due(decisions.collect())
+    except Exception:  # noqa: BLE001
+        pass
+
+
 async def run() -> None:
     """Supervisor loop. A crashing pass must never take down serve."""
     while True:
@@ -156,6 +166,7 @@ async def run() -> None:
             spend.maybe_alert()
             pii_health.maybe_ping(notify.local_now(), notify.notify_async)
             status.refresh_all()
+            await asyncio.to_thread(_remind_decisions)
         except Exception as e:  # noqa: BLE001
             print(f"watchdog pass failed: {e}")
         await asyncio.sleep(CHECK_INTERVAL_S)
