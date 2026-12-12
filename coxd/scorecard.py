@@ -63,6 +63,25 @@ def _first_gate_passed(evs: list[dict]) -> bool | None:
     return None
 
 
+def _stop_hook_summary(pairs: list[tuple[dict, list[dict]]]) -> dict:
+    """Stop-hook done-check (#255): tasks that had one, how many ended passing, continues used."""
+    tasks = passed = continues = gave_up = 0
+    for _, evs in pairs:
+        hooks = [e["data"] for e in evs
+                 if e.get("kind") == "stop-hook" and isinstance(e.get("data"), dict)]
+        if not hooks:
+            continue
+        tasks += 1
+        last = hooks[-1]
+        passed += int(last.get("passed") is True)
+        gave_up += int(any(h.get("gave_up") is True for h in hooks))
+        used = [h["continues"] for h in hooks
+                if isinstance(h.get("continues"), int) and not isinstance(h["continues"], bool)]
+        continues += max(used, default=0)
+    return {"stop_hook_tasks": tasks, "stop_hook_passed": passed,
+            "stop_hook_gave_up": gave_up, "stop_hook_continues": continues}
+
+
 def _summarize(repo: str, lane: str, pairs: list[tuple[dict, list[dict]]],
                *, is_total: bool, streak: tuple[int, int] | None) -> dict:
     landed = sum(1 for t, _ in pairs if t.get("state") == "landed")
@@ -120,6 +139,7 @@ def _summarize(repo: str, lane: str, pairs: list[tuple[dict, list[dict]]],
         "post_clean_pct": round(100.0 * post_clean / post_graded, 1) if post_graded else None,
         "streak_current": streak[0] if streak is not None else None,
         "streak_best": streak[1] if streak is not None else None,
+        **_stop_hook_summary(pairs),
     }
 
 
