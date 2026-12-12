@@ -309,13 +309,15 @@ def _merge_own(repo_path: Path, base: str, ref: str) -> tuple[dict[str, str], se
     ({path: added text}, {paths newly added by the merge itself})."""
     out: dict[str, str] = {}
     added: set[str] = set()
-    for ln in _git_text(repo_path, "log", "--merges", "--format=%H %P", f"{base}..{ref}").splitlines():
+    merges = _git_text(repo_path, "log", "--merges", "--format=%H %P", f"{base}..{ref}")
+    for ln in merges.splitlines():
         m, first, *others = ln.split()
         mine = _added_lines(_git_text(repo_path, "diff", *_PATCH_FLAGS, first, m))
         theirs: dict[str, set[str]] = {}
         theirs_paths: set[str] = set()
         for o in others:
-            for pth, txt in _added_lines(_git_text(repo_path, "diff", *_PATCH_FLAGS, first, o)).items():
+            patch = _git_text(repo_path, "diff", *_PATCH_FLAGS, first, o)
+            for pth, txt in _added_lines(patch).items():
                 theirs.setdefault(pth, set()).update(txt.split("\n"))
             theirs_paths.update(x for x in _git_text(
                 repo_path, "diff", "--name-only", "-z", "--no-renames", "--diff-filter=AC",

@@ -288,7 +288,8 @@ def _base_ref(worktree: Path, entry: dict | None = None) -> str:
     """The branch point to diff against — for turbo's `--filter=[<ref>]` affected scope.
     The registry's target branch wins over the main/master guesses."""
     tb = _target_name(entry)
-    for ref in ((f"origin/{tb}",) if tb else ()) + ("origin/main", "origin/master", "main", "master"):
+    cands = ((f"origin/{tb}",) if tb else ()) + ("origin/main", "origin/master", "main", "master")
+    for ref in cands:
         r = sandbox.run_in_worktree(["git", "rev-parse", "--verify", "-q", ref], worktree)
         if r.returncode == 0:
             return ref
@@ -561,8 +562,8 @@ def rereview_input(worktree: Path, entry: dict | None, since_sha: str | None,
         findings = findings[:_FINDINGS_CAP] + "\n[findings truncated]"
     stat = ""
     try:
-        r = sandbox.run_in_worktree(["git", "diff", "--stat", f"{_base_ref(worktree, entry)}...HEAD"],
-                                    worktree)
+        base = _base_ref(worktree, entry)
+        r = sandbox.run_in_worktree(["git", "diff", "--stat", f"{base}...HEAD"], worktree)
         if r.returncode == 0:
             stat = r.stdout[:_STAT_CAP]
     except Exception:
