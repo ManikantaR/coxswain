@@ -560,9 +560,11 @@ def supersede_task(task_id: str, reason: str, by: str | None = None) -> bool:
 
 
 def dequeue_task(task_id: str, reason: str) -> bool:
-    """Remove a still-queued task from the queue (it never started): state
-    failed/`reason`, archived. Returns False if it is no longer queued."""
-    if not cas_state(task_id, "queued", "failed", reason):
+    """Remove a queued or waiting_agy task from play: state failed/`reason`,
+    archived. Returns False if it is no longer queued or waiting_agy."""
+    ok = (cas_state(task_id, "queued", "failed", reason)
+          or cas_state(task_id, "waiting_agy", "failed", reason))
+    if not ok:
         return False
     archive_task(task_id)
     return True

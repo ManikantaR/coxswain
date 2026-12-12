@@ -64,9 +64,9 @@ _ARCHIVABLE = store.ARCHIVABLE
 # human has already decided the task is dead (e.g. superseded, or its
 # underlying issue closed via another path), so hiding it is a deliberate
 # choice, not silent cleanup. pr_ready is excluded: close the PR instead.
-# A queued task may be archived too: it never started, so archiving just takes it
-# out of the queue (a duplicate card otherwise couldn't be removed until it ran).
-_MANUAL_ARCHIVABLE = _ARCHIVABLE | {"needs_human", "queued"}
+# A queued or waiting_agy task may be archived too: it has not run on a worker yet
+# (or is waiting for manual agy pickup), so archiving takes it out of play.
+_MANUAL_ARCHIVABLE = _ARCHIVABLE | {"needs_human", "queued", "waiting_agy"}
 _ARCHIVE_DAYS = store.ARCHIVE_DAYS
 
 
@@ -270,6 +270,8 @@ REASON_SENTENCES: dict[str, str] = {
     "superseded": "Not planned again: its issue is closed or a newer task covers it.",
     "archived-while-queued": "Removed from the queue by you before it started.",
     "stopped-while-queued": "Removed from the queue by you before it started.",
+    "archived-while-waiting": "Removed by you while waiting for handoff.",
+    "stopped-while-waiting": "Stopped by you while waiting for handoff.",
     "auto-rebase": "Rebasing onto the latest main branch.",
 }
 
@@ -319,11 +321,27 @@ def task_title(t: dict) -> str:
     return str(t["id"])
 
 
-def _status_text(t: dict, last: str) -> str:
+def _superseded_by_pr(evs: list[dict] | None) -> str | None:
+    if not evs:
+        return None
+    for e in reversed(evs):
+        if e.get("kind") == "superseded" and isinstance(e.get("data"), dict):
+            d = e["data"]
+            by = d.get("by")
+            if d.get("reason") == "issue-closed" and isinstance(by, str) and by.startswith("PR#"):
+                return by
+    return None
+
+
+def _status_text(t: dict, last: str, evs: list[dict] | None = None) -> str:
     state = t.get("state")
     reason = t.get("reason")
     if state == "waiting_quota" and last.startswith("Paused:"):
         return last
+    if state == "failed" and reason == "superseded":
+        pr = _superseded_by_pr(evs)
+        if pr:
+            return f"Not planned again: its issue was closed by {pr}."
     if state in ("needs_human", "failed", "pr_ready", "waiting_agy", "needs_choice",
                  "waiting_quota", "landed"):
         return reason_sentence(reason, state)
@@ -758,7 +776,7 @@ def _tasks_payload(show_archived: bool = False, *, fetch_queue: bool = True) -> 
         rows.append({
             "id": t["id"], "title": task_title(t), "repo": t["repo"],
             "state": t["state"], "reason": t["reason"],
-            "status_text": _status_text(t, last_status),
+            "status_text": _status_text(t, last_status, evs),
             "cost": t["cost"], "budget": budget,
             "ci_parity": (lambda p: None if not p or p["ok"] else p)(parity[t["repo"]]),
             "over_budget": scorecard.over_budget(t["cost"], budget),
@@ -863,7 +881,8 @@ async def api_task_plan(req: Request) -> JSONResponse:
 
 
 async def api_agy_queue(_: Request) -> JSONResponse:
-    """Read-only: ordered agy-handoff queue with file-overlap blocking status."""
+    """Ordered agy-handoff queue with file-overlap blocking status."""
+    await asyncio.to_thread(agy_handoff.sweep_closed_waiting)
     tasks, events, open_pr_files, issue_labels = await asyncio.to_thread(
         agy_handoff.queue_inputs)
     rows = agy_handoff.queue(tasks, events, open_pr_files, issue_labels)
@@ -991,8 +1010,9 @@ async def api_task_stop(req: Request) -> JSONResponse:
     t = store.get_task(tid)
     if not t:
         return JSONResponse({"error": "unknown task"}, status_code=404)
-    if t["state"] == "queued":  # not started: just leave the queue, nothing to cancel
-        if not store.dequeue_task(tid, "stopped-while-queued"):
+    if t["state"] in ("queued", "waiting_agy"):  # not running on a worker: just dequeue
+        reason = "stopped-while-queued" if t["state"] == "queued" else "stopped-while-waiting"
+        if not store.dequeue_task(tid, reason):
             return JSONResponse({"error": "task already started"}, status_code=409)
         await _cleanup_handoff_branch(t)
         return JSONResponse({"ok": True})
@@ -1080,8 +1100,9 @@ async def api_task_archive(req: Request) -> JSONResponse:
             else f"cannot archive from state '{t['state']}'"
         )
         return JSONResponse({"error": msg}, status_code=400)
-    if t["state"] == "queued":  # leave the queue for good so it can never start
-        if not store.dequeue_task(tid, "archived-while-queued"):
+    if t["state"] in ("queued", "waiting_agy"):  # leave play so it can never start
+        reason = "archived-while-queued" if t["state"] == "queued" else "archived-while-waiting"
+        if not store.dequeue_task(tid, reason):
             return JSONResponse({"error": "task already started"}, status_code=409)
         await _cleanup_handoff_branch(t)
         return JSONResponse({"ok": True})
@@ -1615,13 +1636,14 @@ function primHtml(t,prNum){if(t.archived)return '';if(t.state==='needs_human')re
 function ovHtml(items){return items.length?'<div class=ovf><button type=button class=ovb aria-haspopup=menu aria-expanded=false aria-label="More actions">⋯</button><div class=ovm role=menu hidden>'+items.join('')+'</div></div>':''}
 function visArch(t){return !t.archived&&t.archivable&&(t.state==='landed'||t.state==='failed')}
 function archBtn(t,menu){return '<button type=button '+(menu?'role=menuitem class=arb':'class="gbtn arb"')+' data-mode=archive data-state="'+esc(t.state)+'" title="Hide this completed task from the board now — same as it aging out on its own, just immediate.">Archive</button>'}
-function actionRow(t){const prNum=prNumOf(t.pr_url),parts=[];const p=primHtml(t,prNum);if(p)parts.push(p);parts.push('<button type=button class="gbtn fb">'+(open.has(t.id)?'Hide':'Events')+'</button>');if(t.plan_md)parts.push('<button type=button class="gbtn planb">'+planL(t)+'</button>');const ov=[];if(!t.archived&&t.deployable)ov.push('<button type=button role=menuitem class=depb data-repo="'+esc(t.repo)+'" title="Build + recreate this repo\\'s containers on the NAS at current main, then run migrations. Human-gated — coxd does the work; watch Events for progress.">Deploy ▸</button>');if(!t.archived&&t.state==='needs_human')ov.push('<button type=button role=menuitem class=rtb data-pr="'+(t.pr_url?'1':'')+'" title="Starts over from the original brief in a fresh worker call — discards this session\\'s context.">Retry from scratch</button>');if(t.archived)ov.push('<button type=button role=menuitem class=arb data-mode=unarchive title="Bring this task back into the normal board view.">Unarchive</button>');else if(t.archivable&&!visArch(t))ov.push(archBtn(t,true));if(!t.archived&&t.active)ov.push('<button type=button role=menuitem class="spb danger" data-pr="'+(t.pr_url?'1':'')+'">Stop</button>');if(visArch(t))parts.push(archBtn(t));const m=ovHtml(ov);if(m)parts.push(m);return '<div class="crow cact">'+parts.join('')+'</div>'}
+function actionRow(t){const prNum=prNumOf(t.pr_url),parts=[];const p=primHtml(t,prNum);if(p)parts.push(p);parts.push('<button type=button class="gbtn fb">'+(open.has(t.id)?'Hide':'Events')+'</button>');if(t.plan_md)parts.push('<button type=button class="gbtn planb">'+planL(t)+'</button>');const ov=[];if(!t.archived&&t.deployable)ov.push('<button type=button role=menuitem class=depb data-repo="'+esc(t.repo)+'" title="Build + recreate this repo\\'s containers on the NAS at current main, then run migrations. Human-gated — coxd does the work; watch Events for progress.">Deploy ▸</button>');if(!t.archived&&t.state==='needs_human')ov.push('<button type=button role=menuitem class=rtb data-pr="'+(t.pr_url?'1':'')+'" title="Starts over from the original brief in a fresh worker call — discards this session\\'s context.">Retry from scratch</button>');if(t.archived)ov.push('<button type=button role=menuitem class=arb data-mode=unarchive title="Bring this task back into the normal board view.">Unarchive</button>');else if(t.archivable&&!visArch(t))ov.push(archBtn(t,true));if(!t.archived&&t.active||!t.archived&&t.state==='waiting_agy')ov.push('<button type=button role=menuitem class="spb danger" data-pr="'+(t.pr_url?'1':'')+'">Stop</button>');if(visArch(t))parts.push(archBtn(t));const m=ovHtml(ov);if(m)parts.push(m);return '<div class="crow cact">'+parts.join('')+'</div>'}
 function closeMenus(root,refocus){for(const ovf of (root||document).querySelectorAll('.ovf')){const b=ovf.querySelector('.ovb'),m=ovf.querySelector('.ovm');if(m&&!m.hidden){m.hidden=true;m.style.right='';m.style.left='';if(b){b.setAttribute('aria-expanded','false');if(refocus)b.focus()}}}}
 document.addEventListener('click',e=>{for(const m of document.querySelectorAll('.ovm:not([hidden])')){const ovf=m.closest('.ovf');if(ovf&&!ovf.contains(e.target))closeMenus(ovf,false)}});
 document.addEventListener('keydown',e=>{if(e.key==='Escape'){const m=document.querySelector('.ovm:not([hidden])');if(m){e.preventDefault();closeMenus(m.closest('.ovf'),true)}}});
 function agyCardHtml(t){let h='';
 if(t.state==='waiting_agy'&&t.agy_cmd){h+='<div class=agybox><code>'+esc(t.agy_cmd)+'</code><button type=button class="agyb pbtn" data-cmd="'+esc(t.agy_cmd)+'">Copy</button></div>'}
 else if(t.state==='waiting_agy'&&t.agy_wait){h+='<div class=agybox><div class=meta>'+esc(t.agy_wait)+'</div></div>'}
+if(t.state==='waiting_agy'&&t.archivable){h+='<div class="crow cact">'+archBtn(t)+'</div>'}
 return h}
 function agyDetailHtml(t){let h='';const sp=t.claude_split;
 if(t.state==='waiting_agy'&&t.agy_status)h+=agyLiveHtml(t.agy_status);
@@ -1736,7 +1758,7 @@ timingLine(t)+
 (t.pr_url&&(t.archived||t.state!=='pr_ready')?'<div class=meta><a class=cilnk href="'+esc(t.pr_url)+'" target=_blank rel=noopener>Open PR'+(prNum?' #'+esc(prNum):'')+' ↗</a></div>':'')+
 planCardHtml(t)+
 actionRow(t)+
-(!t.archived&&t.active?'<div class="sconf spconf" hidden><span>Stop this task now? Committed work is kept and you can resume with a note later.</span><button type=button class=spno>Cancel</button><button type=button class="spyes danger">Stop task</button></div><span class=spmsg></span>':'')+
+(!t.archived&&t.active||!t.archived&&t.state==='waiting_agy'?'<div class="sconf spconf" hidden><span>Stop this task now? Committed work is kept and you can resume with a note later.</span><button type=button class=spno>Cancel</button><button type=button class="spyes danger">Stop task</button></div><span class=spmsg></span>':'')+
 (!t.archived&&t.deployable?'<span class=depmsg></span>':'')+
 (!t.archived&&t.state==='pr_ready'&&t.resumable?'<div class=retryrow><button type=button class=rsb title="Review found something? Sends your note to the same session; the fix is gated, re-reviewed and pushed to this same PR.">Send fixes with a note</button><input class=rsnote hidden placeholder="what needs fixing?"><button type=button class=rsgo hidden>Go</button><span class=rsmsg></span></div>':'')+
 (!t.archived&&t.approve_auto?'<div class=retryrow><button type=button class=aab data-repo="'+esc(t.repo)+'" title="This repo earned a clean-merge streak. Approving lets coxd merge its PRs without you — only this button enables it.">Approve auto-merge</button><span class=aamsg></span></div>':'')+
