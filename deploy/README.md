@@ -181,6 +181,11 @@ venv, and test temp files fsync'd to the mirrored disks. Now:
   It is mounted `exec` (docker's tmpfs default is `noexec`, which breaks tests that run stub scripts).
   Anything bigger than 2 GB of temp data fails with ENOSPC rather than hitting the disks.
 - The entrypoint no longer `chown -R`s all of `/work` each start, only files with a wrong owner.
+  The repair runs in the background after the server starts (the board answers immediately) and logs
+  `coxd-entrypoint: ownership repair fixed N entries in Ts`. It prunes `node_modules`, `.venv`, `.turbo`,
+  `.next` and the cache dir (the directories themselves are still fixed). coxd starts no task until the
+  repair has created the ready flag (`COXD_OWNERSHIP_READY_FILE`, default `$COXD_HOME/.ownership-ready`,
+  removed at every start). If the repair fails, tasks stay blocked until the next start.
 - `provision` events now carry `secs`; the second install of a repo should be much faster.
 - Not done: a per-repo base venv rebuilt on lockfile change; only the pip/uv cache is shared.
 - Measure: `docker stats --no-stream --format '{{.BlockIO}}' coxd` before and after a few tasks.

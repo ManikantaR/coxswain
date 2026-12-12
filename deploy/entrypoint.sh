@@ -14,9 +14,18 @@ if [ -n "$u" ]; then
     claude_dir="${COXD_CLAUDE_DIR:-/home/$u/.claude}"
     wg="${COXD_WORKER_GROUP:-$u}"
     mkdir -p "$work_dir" "$claude_dir"
-    for d in "$work_dir" "$claude_dir"; do
-        find "$d" -xdev \( ! -user "$u" -o ! -group "$wg" \) -exec chown -h "$u:$wg" {} +
-    done
+    # Control-plane state dir (also holds the ready flag, see repair_ownership below).
+    h="${COXD_HOME:?}"
+    mkdir -p "$h"
+    # Whole-tree repair runs in the background AFTER the server starts (the board must
+    # answer in seconds, not minutes). coxd's supervisor starts no task until this flag
+    # exists (COXD_OWNERSHIP_READY_FILE), so workers never hit a permission error.
+    ready="${COXD_OWNERSHIP_READY_FILE:-$h/.ownership-ready}"
+    export COXD_OWNERSHIP_READY_FILE="$ready"
+    rm -f "$ready"   # a stale flag from the previous boot must not open the gate early
+    # The roots themselves are fixed synchronously (cheap); their contents in the background.
+    find "$work_dir" "$claude_dir" -maxdepth 0 \( ! -user "$u" -o ! -group "$wg" \) \
+        -exec chown -h "$u:$wg" {} +
     # Shared pnpm store / pip / uv caches + base venvs (same fs as worktrees → hard-links).
     cache="${COXD_CACHE_DIR:-$work_dir/.cache}"
     mkdir -p "$cache/pnpm-store" "$cache/pip" "$cache/uv" "$cache/venvs"
@@ -38,14 +47,37 @@ if [ -n "$u" ]; then
     done
     # Control-plane state: root only. 711 lets the worker reach worktrees of tasks
     # dispatched before /work existed, without listing or reading anything else.
-    h="${COXD_HOME:?}"
-    mkdir -p "$h"
     chmod 711 "$h"
     for f in "$h"/coxd.sqlite*; do [ -e "$f" ] && chmod 600 "$f"; done
     [ -d "$h/repos" ] && chmod -R go-rwx "$h/repos"
-    if [ -d "$h/worktrees" ]; then
-        find "$h/worktrees" -xdev \( ! -user "$u" -o ! -group "$wg" \) -exec chown -h "$u:$wg" {} +
-    fi
+    repair_ownership() {
+        # Subshell: failures here must neither kill the entrypoint (set -e) nor open the gate.
+        (
+            set +e
+            start=$(date +%s)
+            list=$(mktemp "$h/.own-fixed.XXXXXX") || { echo "coxd-entrypoint: ownership repair FAILED (mktemp); tasks stay blocked" >&2; exit 1; }
+            rc=0
+            for d in "$work_dir" "$claude_dir" "$h/worktrees"; do
+                [ -d "$d" ] || continue
+                # Prune dependency trees and the shared caches (the pruned directory itself is
+                # still fixed; -h never follows symlinks, no -L, -xdev stays on each mount).
+                find "$d" -xdev \
+                    \( -name node_modules -o -name .venv -o -name .turbo -o -name .next -o -path "$cache" \) -prune \
+                    -a \( ! -user "$u" -o ! -group "$wg" \) -print -exec chown -h "$u:$wg" {} + \
+                    -o \( ! -user "$u" -o ! -group "$wg" \) -print -exec chown -h "$u:$wg" {} + >> "$list" || rc=1
+            done
+            n=$(wc -l < "$list" | tr -d ' ')
+            rm -f "$list"
+            secs=$(( $(date +%s) - start ))
+            if [ "$rc" -eq 0 ]; then
+                echo "coxd-entrypoint: ownership repair fixed $n entries in ${secs}s"
+                : > "$ready" || echo "coxd-entrypoint: cannot write ready flag $ready; tasks stay blocked" >&2
+            else
+                echo "coxd-entrypoint: ownership repair FAILED after ${secs}s ($n entries fixed); tasks stay blocked until next start" >&2
+            fi
+        ) &
+    }
+    repair_ownership
 fi
 # Root's own git (fetch, push, rebase in coxd/) runs in repos the worker can write to.
 # Command-line-scope config beats anything in a repo's config files, so pin the settings

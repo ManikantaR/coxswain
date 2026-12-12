@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -137,3 +138,73 @@ def test_entrypoint_repairs_root_owned_file_as_root(tmp_path: Path) -> None:
     st = root_file.stat()
     assert st.st_uid == worker_uid
     assert st.st_gid == worker_gid
+
+
+def _run_bg(env: dict[str, str], tmp_path: Path) -> subprocess.Popen:
+    # Output goes to files, not pipes, so the background repair cannot hold our pipes open.
+    return subprocess.Popen(
+        ["sh", str(ENTRY_PATH), "true"], env=env,
+        stdout=open(tmp_path / "out.log", "w"), stderr=open(tmp_path / "err.log", "w"),
+    )
+
+
+def _wait_for(path: Path, timeout: float = 20.0) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if path.exists():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def test_entrypoint_execs_before_slow_repair_finishes(tmp_path: Path) -> None:
+    real_chown = shutil.which("chown")
+    assert real_chown is not None
+    env, log_path, work_dir, _, coxd_home = _setup_env(tmp_path, real_chown)
+    wrong = work_dir / "task-test-2" / "wrong.txt"
+    wrong.write_text("x\n")
+    other_gids = [g for g in os.getgroups() if g != os.getgid()]
+    if not other_gids:
+        pytest.skip("needs a second group to create a wrong-owner file")
+    os.chown(wrong, os.getuid(), other_gids[0])
+    # Slow chown: the repair must not delay exec "$@".
+    stub = tmp_path / "bin" / "chown"
+    stub.write_text(f'#!/bin/sh\nsleep 2\nexec "{real_chown}" "$@"\n')
+    flag = tmp_path / "ready-flag"
+    env["COXD_OWNERSHIP_READY_FILE"] = str(flag)
+    flag.write_text("stale")
+    p = _run_bg(env, tmp_path)
+    assert p.wait(timeout=1.5) == 0
+    assert not flag.exists()  # stale flag removed, repair not finished yet
+    assert _wait_for(flag)
+    assert "ownership repair fixed" in (tmp_path / "out.log").read_text()
+
+
+def test_entrypoint_logs_count_and_sets_ready_flag(tmp_path: Path) -> None:
+    real_chown = shutil.which("chown")
+    assert real_chown is not None
+    env, _, _, _, _ = _setup_env(tmp_path, real_chown)
+    flag = tmp_path / "ready-flag"
+    env["COXD_OWNERSHIP_READY_FILE"] = str(flag)
+    r = subprocess.run(["sh", str(ENTRY_PATH), "true"], env=env, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert flag.exists()
+    assert "ownership repair fixed 0 entries in" in r.stdout
+
+
+def test_entrypoint_prunes_dependency_trees(tmp_path: Path) -> None:
+    real_chown = shutil.which("chown")
+    assert real_chown is not None
+    env, log_path, work_dir, _, _ = _setup_env(tmp_path, real_chown)
+    other_gids = [g for g in os.getgroups() if g != os.getgid()]
+    if not other_gids:
+        pytest.skip("needs a second group to create wrong-owner files")
+    nm = work_dir / "task-test-2" / "node_modules"
+    inner = nm / "pkg.js"
+    os.chown(nm, os.getuid(), other_gids[0])
+    os.chown(inner, os.getuid(), other_gids[0])
+    r = subprocess.run(["sh", str(ENTRY_PATH), "true"], env=env, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    log = log_path.read_text()
+    assert str(nm) in log        # the directory itself is fixed
+    assert str(inner) not in log  # its contents are not scanned
