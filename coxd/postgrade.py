@@ -8,11 +8,12 @@ lands, look at the default branch and grade it:
                  or the issue was reopened
   clean          none of the above
 
-A non-clean grade on a recent landing (< 14 days old) resets the repo's clean streak (the
-one earned auto-merge counts) and withdraws a pending auto-merge proposal; the reason is recorded on the task. It never
-demotes `auto` itself - `landed.check_reverts` owns that. Everything fails closed: if
-GitHub cannot be read, the task stays ungraded and is retried on the next pass; "clean"
-is never inferred from an error.
+Only landings 7 to 14 days old are graded; older ones are skipped, so the first run after
+rollout does not grade months of history. A non-clean grade resets the repo's clean streak
+(the one earned auto-merge counts) and withdraws a pending auto-merge proposal; the reason
+is recorded on the task. It never demotes `auto` itself - `landed.check_reverts` owns
+that. Everything fails closed: if GitHub cannot be read, the task stays ungraded and is
+retried on the next pass; "clean" is never inferred from an error.
 """
 
 from __future__ import annotations
@@ -34,9 +35,8 @@ FOLLOW_UP_FIX = "follow-up-fix"
 CLEAN = "clean"
 GRADES = (REVERTED, FOLLOW_UP_FIX, CLEAN)
 GRACE_S = 7 * 86400
-# Side effects (streak reset, proposal withdrawal, notification) only apply to landings this
-# recent; older history (e.g. the first backfill after rollout) is graded but left alone.
-ACT_WINDOW_S = GRACE_S + 7 * 86400
+# Landings older than this are never graded (no backfill of history on first deploy).
+MAX_AGE_S = GRACE_S + 7 * 86400
 
 _REVERTS_SHA_RE = re.compile(r"This reverts commit ([0-9a-f]{7,40})")
 
@@ -191,7 +191,7 @@ def grade_task(t: dict, landed_ts: float) -> tuple[str, str]:
 
 
 def sweep(now: float | None = None) -> int:
-    """One pass: grade every landed task that is >= 7 days old and not yet graded.
+    """One pass: grade every landed task that is 7-14 days old and not yet graded.
     Returns the number of tasks graded. Idempotent; a task whose evidence cannot be read
     stays ungraded for the next pass."""
     now = time.time() if now is None else now
@@ -204,10 +204,10 @@ def sweep(now: float | None = None) -> int:
             lts = scorecard._landed_ts(store.events(t["id"]))
             if lts is None:
                 lts = scorecard._finite_ts(t.get("updated"))
-            if lts is None or now - lts < GRACE_S:
+            if lts is None or not GRACE_S <= now - lts <= MAX_AGE_S:
                 continue
             grade, reason = grade_task(t, lts)
-            act = grade != CLEAN and now - lts <= ACT_WINDOW_S
+            act = grade != CLEAN
             if store.set_post_grade(t["id"], grade, reason, now,
                                     reset_repo=t["repo"] if act else None):
                 graded += 1

@@ -195,11 +195,10 @@ check("revert beats follow-up fix", postgrade.grade_landing(
          {"sha": "6" * 40, "message": f'Revert "Add (#{PR})"'}],
     pr_files=["src/a.py"])[0] == "reverted")
 
-# old landings (e.g. first backfill) are graded but do not touch streak/proposal/pings -----
+# old landings (e.g. first backfill) are skipped entirely ---------------------------------
 setup("t-old", landed_at=NOW - 30 * DAY, level="proposed")
 fake["commits"] = [{"sha": "a1" * 20, "message": f'Revert "Add (#{PR})"'}]
-postgrade.sweep(NOW)
-check("old landing still graded", grade_of("t-old")[0] == "reverted")
+check("old landing: not graded", postgrade.sweep(NOW) == 0 and grade_of("t-old")[0] is None)
 check("old landing leaves streak, proposal and pings alone",
       store.get_clean_streak(REPO) == 3 and registry.merge_level(REPO) == "proposed"
       and pings == [])
