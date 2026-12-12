@@ -307,6 +307,26 @@ def test_outcome_in_flight_not_counted() -> None:
     assert out["current"] == [] and out["previous"] == []
 
 
+def test_post_landing_clean_rate() -> None:
+    now = _dt(2026, 12, 11)
+    pairs = [_landed("task-test-1", "repo-test-a", 1.0, _dt(2026, 12, 1), post_grade="clean"),
+             _landed("task-test-2", "repo-test-a", 1.0, _dt(2026, 12, 2), post_grade="reverted"),
+             _landed("task-test-3", "repo-test-a", 1.0, _dt(2026, 12, 3), post_grade="clean"),
+             _landed("task-test-4", "repo-test-a", 1.0, _dt(2026, 12, 4)),  # not graded yet
+             _landed("task-test-5", "repo-test-b", 1.0, _dt(2026, 12, 5))]
+    (a, b) = _outcomes(pairs, now)["current"]
+    assert a["post_landing"] == {"clean": 2, "graded": 3, "pct": 66.7}
+    assert b["post_landing"] == {"clean": 0, "graded": 0, "pct": None}
+    tasks = [p[0] for p in pairs]
+    rows = scorecard.build(tasks, {p[0]["id"]: p[1] for p in pairs}, {})
+    ra = next(r for r in rows if r["repo"] == "repo-test-a")
+    rb = next(r for r in rows if r["repo"] == "repo-test-b")
+    tot = next(r for r in rows if r["is_total"])
+    assert (ra["post_clean"], ra["post_graded"], ra["post_clean_pct"]) == (2, 3, 66.7)
+    assert rb["post_clean_pct"] is None and rb["post_graded"] == 0
+    assert (tot["post_clean"], tot["post_graded"], tot["post_clean_pct"]) == (2, 3, 66.7)
+
+
 if __name__ == "__main__":
     test_counts_per_repo_lane_and_all()
     test_first_review_and_first_gate_pass_pct()
@@ -321,4 +341,5 @@ if __name__ == "__main__":
     test_outcome_month_bucketing()
     test_outcome_month_rollover_january()
     test_outcome_in_flight_not_counted()
+    test_post_landing_clean_rate()
     print("ok test_scorecard")

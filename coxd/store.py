@@ -61,7 +61,9 @@ def _conn() -> sqlite3.Connection:
                      ("intent", "TEXT"), ("resume_at", "REAL"),
                      ("greenlight_tier", "TEXT"), ("greenlight_reasons", "TEXT"),
                      ("lane", "TEXT"), ("plan_md", "TEXT"), ("base_sha", "TEXT"),
-                     ("size", "TEXT"), ("title", "TEXT")):
+                     ("size", "TEXT"), ("title", "TEXT"),
+                     ("post_grade", "TEXT"), ("post_grade_reason", "TEXT"),
+                     ("post_graded_at", "REAL")):
         if col not in have:
             c.execute(f"ALTER TABLE tasks ADD COLUMN {col} {ddl}")
     have_sugg = {r[1] for r in c.execute("PRAGMA table_info(rule_suggestions)")}
@@ -359,6 +361,31 @@ def approve_auto_merge(repo: str) -> bool:
         registry.withdraw_proposal(repo)
         return False
     return registry.approve_auto_merge(repo)
+
+
+def set_post_grade(task_id: str, grade: str, reason: str, ts: float | None = None,
+                   reset_repo: str | None = None) -> bool:
+    """Record the 7-day post-landing grade (reverted / follow-up-fix / clean) on the task
+    plus a `post-landing-grade` event, in one transaction. Idempotent: returns False and
+    changes nothing if the task is already graded (or does not exist). With `reset_repo`
+    the repo's clean streak is zeroed in the same transaction (best_streak is kept)."""
+    ts = time.time() if ts is None else ts
+    with _conn() as c:
+        cur = c.execute(
+            "UPDATE tasks SET post_grade=?, post_grade_reason=?, post_graded_at=? "
+            "WHERE id=? AND post_grade IS NULL", (grade, reason, ts, task_id))
+        if cur.rowcount != 1:
+            return False
+        c.execute("INSERT INTO events(task_id,ts,kind,data) VALUES(?,?,?,?)",
+                  (task_id, ts, "post-landing-grade",
+                   json.dumps({"grade": grade, "reason": reason,
+                               "streak_reset": reset_repo is not None})))
+        if reset_repo is not None:
+            c.execute(
+                "INSERT INTO repo_streaks(repo,clean_streak,best_streak,updated) "
+                "VALUES(?,0,0,?) ON CONFLICT(repo) DO UPDATE SET clean_streak=0, "
+                "updated=excluded.updated", (reset_repo, ts))
+    return True
 
 
 def reset_streak(repo: str) -> None:
