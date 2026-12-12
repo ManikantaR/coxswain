@@ -8,8 +8,8 @@ lands, look at the default branch and grade it:
                  or the issue was reopened
   clean          none of the above
 
-A non-clean grade resets the repo's clean streak (the one earned auto-merge counts) and
-withdraws a pending auto-merge proposal; the reason is recorded on the task. It never
+A non-clean grade on a recent landing (< 14 days old) resets the repo's clean streak (the
+one earned auto-merge counts) and withdraws a pending auto-merge proposal; the reason is recorded on the task. It never
 demotes `auto` itself - `landed.check_reverts` owns that. Everything fails closed: if
 GitHub cannot be read, the task stays ungraded and is retried on the next pass; "clean"
 is never inferred from an error.
@@ -34,6 +34,9 @@ FOLLOW_UP_FIX = "follow-up-fix"
 CLEAN = "clean"
 GRADES = (REVERTED, FOLLOW_UP_FIX, CLEAN)
 GRACE_S = 7 * 86400
+# Side effects (streak reset, proposal withdrawal, notification) only apply to landings this
+# recent; older history (e.g. the first backfill after rollout) is graded but left alone.
+ACT_WINDOW_S = GRACE_S + 7 * 86400
 
 _REVERTS_SHA_RE = re.compile(r"This reverts commit ([0-9a-f]{7,40})")
 
@@ -204,13 +207,12 @@ def sweep(now: float | None = None) -> int:
             if lts is None or now - lts < GRACE_S:
                 continue
             grade, reason = grade_task(t, lts)
-            non_clean = grade != CLEAN
-            if non_clean:  # idempotent, so safe to run before the grade is stored
-                store.reset_streak(t["repo"])
-                registry.withdraw_proposal(t["repo"])
-            if store.set_post_grade(t["id"], grade, reason, now, streak_reset=non_clean):
+            act = grade != CLEAN and now - lts <= ACT_WINDOW_S
+            if store.set_post_grade(t["id"], grade, reason, now,
+                                    reset_repo=t["repo"] if act else None):
                 graded += 1
-                if non_clean:
+                if act:
+                    registry.withdraw_proposal(t["repo"])
                     notify.notify_async(
                         f"coxd: landed PR graded {grade}",
                         f"{t['repo']}: PR #{_pr_number(t['pr_url'])} - {reason}; "
