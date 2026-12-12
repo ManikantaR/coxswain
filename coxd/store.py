@@ -367,7 +367,8 @@ def reset_streak(repo: str) -> None:
             (repo, time.time()))
 
 
-def record_merge(repo: str, clean: bool, task_id: str | None = None) -> int:
+def record_merge(repo: str, clean: bool, task_id: str | None = None,
+                 foreign_commits: bool | None = None) -> int:
     """A clean merge bumps the repo's streak; any non-clean merge resets it to 0.
     With task_id it is idempotent: the dedupe check, the counter update and the
     'streak' event share one transaction, so a re-run (or a crash after the update)
@@ -392,7 +393,9 @@ def record_merge(repo: str, clean: bool, task_id: str | None = None) -> int:
         if task_id is not None:
             c.execute("INSERT INTO events(task_id,ts,kind,data) VALUES(?,?,?,?)",
                       (task_id, time.time(), "streak",
-                       json.dumps({"clean": clean, "streak": n})))
+                       json.dumps({"clean": clean, "streak": n,
+                                   **({"foreign_commits": foreign_commits}
+                                      if foreign_commits is not None else {})})))
     if task_id is not None:
         import status
         status.refresh_for_task(task_id)
