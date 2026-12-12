@@ -192,6 +192,99 @@ def ro(verdict, findings=None, outcome="reviewed"):
     return ReviewOutcome(outcome, verdict, list(findings or []), 0.5)
 
 
+# --- regression: a test fake mentioning `reruns` is an identifier, not a config ----------
+FAKE = "        return _zip(self.logs[min(len(self.re" + "runs), 1)])"
+QPY = "tests/test_quarantine.py"
+assert rules(new_file(QPY, "def logs(self):", FAKE), "flaky-test quarantine reruns") == []
+assert rules(new_file(QPY, "def logs(self):", FAKE), "") == []
+assert rules(mod(QPY, "-        return 1", "+" + FAKE)) == []  # identifier guard on its own
+assert rules(mod(QPY, "-        return 1", "+        self.re" + "runs = 3")) == []
+N0, N1 = "-        n = len(self.re" + "runs)", "+        n = len(self.re" + "runs) + 5"
+assert rules(mod(QPY, N0, N1)) == []
+
+# real raised values still flag
+blocking(mod(TS, "-  timeout: 30,", "+  timeout: 60,"), "threshold-raised", TS, 10)
+blocking(mod("jest.config.js", "-  retries: 1,", "+  retries: 3,"), "threshold-raised",
+         "jest.config.js", 10)
+blocking(mod("pytest.ini", " [pytest]", "+addopts = --re" + "runs 3"), "threshold-raised",
+         "pytest.ini", 11)
+blocking(mod("pyproject.toml", " [tool.pytest]", "+addopts = \"--re" + "runs=3\""),
+         "threshold-raised", "pyproject.toml", 11)
+blocking(mod("pytest.ini", " [pytest]", "+addopts = -p rerunfailures"), "threshold-raised",
+         "pytest.ini", 11)
+blocking(mod(TS, "-    this.timeout(2000);", "+    this.timeout(10000);"),
+         "threshold-raised", TS, 10)
+blocking(mod(TS, "-    this.retries(1);", "+    this.retries(3);"), "threshold-raised", TS, 10)
+blocking(mod("pytest.ini", "-addopts = -q", "+addopts = -q -p rerunfailures"),
+         "threshold-raised", "pytest.ini", 10)
+assert rules(mod(QPY, " x = 1", "+    p = '-p rerunfailures'")) == []  # not a config file
+
+# --- camelCase / UPPER_CASE timeout keys ------------------------------------------------
+blocking(mod("playwright.config.ts", "-  actionTimeout: 5000,", "+  actionTimeout: 10000,"),
+         "threshold-raised", "playwright.config.ts", 10)
+blocking(mod("cypress.config.ts", "-  defaultCommandTimeout: 4000,",
+             "+  defaultCommandTimeout: 8000,"), "threshold-raised", "cypress.config.ts", 10)
+blocking(mod("tox.ini", "-PYTEST_TIMEOUT=30", "+PYTEST_TIMEOUT=60"), "threshold-raised",
+         "tox.ini", 10)
+blocking(mod("jest.config.js", "-  navigationTimeout: 5000,", "+  navigationTimeout: 9000,"),
+         "threshold-raised", "jest.config.js", 10)
+assert rules(mod("playwright.config.ts", "-  actionTimeout: 10000,",
+                 "+  actionTimeout: 5000,")) == []
+assert rules(mod("tox.ini", "-PYTEST_TIMEOUT=60", "+PYTEST_TIMEOUT=60")) == []
+
+# --- package.json: the dependency skip is scoped to dependency sections ------------------
+assert rules(mod("package.json", ' "devDependencies": {', '-    "async-retry": "^1.2.0",',
+                 '+    "async-retry": "^1.3.0",', " }")) == []
+assert rules(mod("package.json", '   "dependencies": {', '-    "x-timeout": "30",',
+                 '+    "x-timeout": "60",')) == []
+blocking(mod("package.json", ' "jest": {', '-    "testTimeout": 5000,',
+             '+    "testTimeout": 10000,'), "threshold-raised", "package.json", 11)
+# a dependency-shaped line outside a dependency section, or in another file, still flags
+blocking(mod("package.json", ' "config": {', '-    "timeout": "30",', '+    "timeout": "60",'),
+         "threshold-raised", "package.json", 11)
+blocking(mod("jest.config.js", '-  "timeout": "30",', '+  "timeout": "60",'),
+         "threshold-raised", "jest.config.js", 10)
+blocking(mod(TS, '-  "timeout": "30",', '+  "timeout": "60",'), "threshold-raised", TS, 10)
+
+# --- new test files: only disabled tests count ------------------------------------------
+assert rules(new_file(TS, "jest.setTimeout(60000);", "const retries = 5;")) == []
+assert rules(new_file(PY, "timeout = 60", "re" + "runs = 3")) == []
+blocking(new_file(TS, "it." + "skip('a', () => {});"), "test-disabled", TS, 1)
+blocking(new_file(PY, "@pytest.mark." + "skip", "def test_a(): pass"), "test-disabled", PY, 1)
+NEWINI = new_file("pytest.ini", "[pytest]", "addopts = --re" + "runs 3")
+assert rules(NEWINI) == ["threshold-raised"]
+
+# --- retries added to an EXISTING test file are still flagged ---------------------------
+blocking(mod(PY, " def test_a():", "+    @pytest.mark.flaky(re" + "runs=3)"),
+         "threshold-raised", PY, 11)
+blocking(mod(TS, " describe('a', () => {", "+  jest.retry" + "Times(3);"),
+         "threshold-raised", TS, 11)
+
+# --- waiver ---------------------------------------------------------------------------------
+W = "waive green-but-wrong: threshold-raised a/pytest.ini:7"
+assert wt.parse_waivers([W]) == {("threshold-raised", "a/pytest.ini", 7)}
+assert wt.parse_waivers(["ok. Waive Green-But-Wrong: Threshold-Raised ./a/pytest.ini:7 and\n"
+                         "waive green-but-wrong: test-disabled x.ts:2"]) == {
+    ("threshold-raised", "a/pytest.ini", 7), ("test-disabled", "x.ts", 2)}
+assert wt.parse_waivers(["", None, "just resume please"]) == set()  # type: ignore[list-item]
+wd = mod("a/pytest.ini", "-timeout = 30", "+timeout = 60", start=7)
+assert rules(wd) == ["threshold-raised"]
+out_w: list = []
+assert wt.scan(wd, "", wt.parse_waivers([W]), out_w) == [] and len(out_w) == 1
+assert out_w[0]["file"] == "a/pytest.ini" and out_w[0]["line"] == 7
+for other in ("waive green-but-wrong: threshold-raised a/pytest.ini:8",
+              "waive green-but-wrong: threshold-raised a/tox.ini:7",
+              "waive green-but-wrong: test-disabled a/pytest.ini:7"):
+    assert len(wt.scan(wd, "", wt.parse_waivers([other]))) == 1, other
+two_w = wd + mod("c/tox.ini", "-timeout = 30", "+timeout = 60", start=3)
+left = wt.scan(two_w, "", wt.parse_waivers([W]))
+assert [(f["file"], f["line"]) for f in left] == [("c/tox.ini", 3)]
+rw: list = []
+base = ro("approve")
+assert wt.apply(base, wd, "", wt.parse_waivers([W]), rw) is base and len(rw) == 1
+r = wt.apply(base, two_w, "", wt.parse_waivers([W]))
+assert r.verdict == "fix" and [f["file"] for f in r.findings] == ["c/tox.ini"]
+
 r = wt.apply(ro("approve"), bad, "")
 assert r.verdict == "fix" and r.cost == 0.5 and len(r.findings) == 1
 r = wt.apply(ro("approve", [MODEL]), bad, "")
@@ -252,4 +345,18 @@ assert rv and "[green-but-wrong:assertion-loosened]" in rv[0]["findings"][0]["su
 assert any(k == "fix-trigger" for k, _ in events)
 assert run("t-ok", new_file(TS, "it('a', () => {});"), "add a test") == "pr_ready"
 assert shipped == ["t-ok"]
+# a resume-note waiver clears the one finding and is recorded as an event
+WD = mod("a/pytest.ini", "-timeout = 30", "+timeout = 60", start=7)
+assert run("t-nowaive", WD, "fix the widget") == "needs_human"
+store.create_task("t-waive", "example", "fix the widget", "/wt", repo_path="/repo/example")
+store.append_event("t-waive", "resume-request", {"note": W})
+gate.diff = lambda wt_, base=None: WD  # type: ignore[assignment]
+store.set_session("t-waive", "s0")
+events.clear()
+asyncio.run(loop._gate_review_ship("t-waive", Path("/wt"), "example", {}, "w", "r", "low",
+                                   lambda k, d: events.append((k, d))))
+assert store.get_task("t-waive")["state"] == "pr_ready"
+gw = [e for e in store.events("t-waive") if e["kind"] == "green-waiver"]
+assert len(gw) == 1 and gw[0]["data"]["rule"] == "threshold-raised", gw
+assert gw[0]["data"]["file"] == "a/pytest.ini" and gw[0]["data"]["line"] == 7
 print("ok test_weakened_tests")
