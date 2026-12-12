@@ -388,7 +388,8 @@ def _threshold_hits(path: str, rem: list[_Line], add: list[_Line], *, floors: bo
             idx = next((i for i, (k, _v, _l) in enumerate(old) if k == key and i not in used),
                        None)
             if idx is None:
-                if floors and direction > 0 and key in ("reruns", "rerun", "retrytimes") and val > 0:
+                if (floors and direction > 0 and val > 0
+                        and key in ("reruns", "rerun", "retrytimes")):
                     hits.append(_Hit("threshold-raised", path, line.no,
                                      f"retries added: `{_norm(line.text)[:80]}`"))
                 continue
