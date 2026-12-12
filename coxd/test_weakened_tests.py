@@ -248,8 +248,8 @@ blocking(mod(TS, '-  "timeout": "30",', '+  "timeout": "60",'), "threshold-raise
 # --- new test files: only disabled tests count ------------------------------------------
 assert rules(new_file(TS, "jest.setTimeout(60000);", "const retries = 5;")) == []
 assert rules(new_file(PY, "timeout = 60", "reruns = 3")) == []
-blocking(new_file(TS, "it.skip('a', () => {});"), "test-disabled", TS, 1)
-blocking(new_file(PY, "@pytest.mark.skip", "def test_a(): pass"), "test-disabled", PY, 1)
+blocking(new_file(TS, "it." + "skip('a', () => {});"), "test-disabled", TS, 1)
+blocking(new_file(PY, "@pytest.mark." + "skip", "def test_a(): pass"), "test-disabled", PY, 1)
 assert rules(new_file("pytest.ini", "[pytest]", "addopts = --reruns 3")) == ["threshold-raised"]
 
 # --- waiver ---------------------------------------------------------------------------------
