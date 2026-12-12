@@ -626,6 +626,14 @@ def events(task_id: str, after_seq: int = 0) -> list[dict]:
             for r in rows]
 
 
+def last_event_ts(task_id: str) -> float | None:
+    """Return the latest event timestamp for `task_id`, or None if no events exist."""
+    with _conn() as c:
+        row = c.execute("SELECT MAX(ts) FROM events WHERE task_id=?", (task_id,)).fetchone()
+    val = row[0] if row else None
+    return float(val) if val is not None else None
+
+
 def add_rule_suggestion(repo: str, text: str, source: str, evidence: str = "",
                         session_id: str = "") -> int:
     """Record a machine-discovered candidate rule (pending captain review). Never
