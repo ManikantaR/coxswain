@@ -211,6 +211,12 @@ blocking(mod("pyproject.toml", " [tool.pytest]", "+addopts = \"--reruns=3\""),
          "threshold-raised", "pyproject.toml", 11)
 blocking(mod("pytest.ini", " [pytest]", "+addopts = -p rerunfailures"), "threshold-raised",
          "pytest.ini", 11)
+blocking(mod(TS, "-    this.timeout(2000);", "+    this.timeout(10000);"),
+         "threshold-raised", TS, 10)
+blocking(mod(TS, "-    this.retries(1);", "+    this.retries(3);"), "threshold-raised", TS, 10)
+blocking(mod("pytest.ini", "-addopts = -q", "+addopts = -q -p rerunfailures"),
+         "threshold-raised", "pytest.ini", 10)
+assert rules(mod(QPY, " x = 1", "+    p = '-p rerunfailures'")) == []  # not a config file
 
 # --- camelCase / UPPER_CASE timeout keys ------------------------------------------------
 blocking(mod("playwright.config.ts", "-  actionTimeout: 5000,", "+  actionTimeout: 10000,"),

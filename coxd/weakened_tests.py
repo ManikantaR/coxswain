@@ -236,7 +236,7 @@ _DISABLED = re.compile(
 # `len(reruns)`, `min(reruns, 1)`): those are identifiers, not settings. Timeout keys may
 # carry any prefix (`actionTimeout`, `defaultCommandTimeout`, `PYTEST_TIMEOUT`).
 _RAISE = re.compile(
-    r"(?:(?<![\w-])|(?<=--))(?<!self\.)(?<!this\.)(?<!cls\.)(?<!len\()"
+    r"(?:(?<![\w-])|(?<=--))(?<!self\.)(?<!cls\.)(?<!len\()"
     r"(?P<key>\w*timeout|retries|retry\w*|reruns?|max[-_]?warnings|flaky)"
     r"[\"']?(?:\s*[=:]\s*[\"']?|\s+[\"']?|\()(?P<val>\d[\d_]*(?:\.\d+)?)", re.I)
 _RERUN_PLUGIN = re.compile(r"(?<![\w-])-p\s+rerunfailures\b")
@@ -374,7 +374,7 @@ def _pairs(lines: list[_Line], rx: re.Pattern[str]) -> list[tuple[str, float, _L
 def _threshold_hits(path: str, rem: list[_Line], add: list[_Line], *, floors: bool
                     ) -> list[_Hit]:
     hits: list[_Hit] = []
-    if not rem:
+    if floors and not any(_RERUN_PLUGIN.search(x.text) for x in rem):  # config files only
         for x in add:
             if not _COMMENT.match(x.text) and _RERUN_PLUGIN.search(x.text):
                 hits.append(_Hit("threshold-raised", path, x.no,
@@ -388,7 +388,7 @@ def _threshold_hits(path: str, rem: list[_Line], add: list[_Line], *, floors: bo
             idx = next((i for i, (k, _v, _l) in enumerate(old) if k == key and i not in used),
                        None)
             if idx is None:
-                if direction > 0 and key in ("reruns", "rerun", "retrytimes") and val > 0:
+                if floors and direction > 0 and key in ("reruns", "rerun", "retrytimes") and val > 0:
                     hits.append(_Hit("threshold-raised", path, line.no,
                                      f"retries added: `{_norm(line.text)[:80]}`"))
                 continue
