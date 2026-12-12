@@ -235,7 +235,7 @@ lane.review = approve  # type: ignore[assignment]
 
 
 def run(tid: str, diff: str, brief: str) -> str:
-    gate.diff = lambda wt_, base=None: diff  # type: ignore[assignment]
+    gate.diff = lambda wt_, base=None, entry=None: diff  # type: ignore[assignment]
     events.clear()
     store.create_task(tid, "example", brief, "/wt", repo_path="/repo/example")
     store.set_session(tid, "s0")

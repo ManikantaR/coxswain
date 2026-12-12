@@ -23,7 +23,7 @@ import sandbox  # noqa: E402
 import store  # noqa: E402
 
 notify.notify_async = lambda *a, **k: None
-gate.diff = lambda wt, base=None: "DIFF-BODY +added line"
+gate.diff = lambda wt, base=None, entry=None: "DIFF-BODY +added line"
 gate._base_ref = lambda wt: "origin/main"
 sys.modules["ship"] = SimpleNamespace(ship=lambda tid: ("local", None))
 loop.registry.load = lambda repo: None
@@ -127,11 +127,11 @@ assert "db/*.csv" in calls[0]["prompt"]
 loop.registry.load = lambda repo: None
 
 # oversized diff is capped
-gate.diff = lambda wt, base=None: "Z" * (loop.MAX_BRIEF_DIFF_CHARS + 500)
+gate.diff = lambda wt, base=None, entry=None: "Z" * (loop.MAX_BRIEF_DIFF_CHARS + 500)
 tid, r = run("fresh-big", {"fix_mode": "fresh"}, [False, True])
 assert "[truncated" in calls[0]["prompt"]
 assert calls[0]["prompt"].count("Z") == loop.MAX_BRIEF_DIFF_CHARS
-gate.diff = lambda wt, base=None: "DIFF-BODY +added line"
+gate.diff = lambda wt, base=None, entry=None: "DIFF-BODY +added line"
 
 # human resume note keeps resuming, even in fresh mode
 store.create_task("fm-note", "example-shop", "b", "/wt", repo_path="/repo/x")

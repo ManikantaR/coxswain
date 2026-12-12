@@ -296,7 +296,8 @@ async def _green_guard(task_id: str, wt: Path, r):
         return r
     try:
         t = store.get_task(task_id) or {}
-        full = await asyncio.to_thread(gate.diff, wt)
+        reg = registry.load(t.get("repo")) if t.get("repo") else None
+        full = await asyncio.to_thread(gate.diff, wt, None, reg)
         return weakened_tests.apply(r, full, t.get("intent") or t.get("brief") or "")
     except Exception as e:  # never let the guard take down a review
         store.append_event(task_id, "green-guard-error", {"err": str(e)[:200]})

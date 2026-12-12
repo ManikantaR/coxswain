@@ -104,7 +104,7 @@ check("pii-scan event lists the path only",
       and DIGITS not in json.dumps(evs))
 out, evs = gate("src")
 check("same digits in normal source blocks (card)", out == "pii-block"
-      and '"card"' in json.dumps(evs) and not scan_ev(evs))
+      and '"card"' in json.dumps(evs) and not any("numeric_skipped_paths" in e for e in scan_ev(evs)))
 out, evs = gate("vdeny")
 check("denylist term in vendored file still blocks", out == "pii-block"
       and '"denylist"' in json.dumps(evs))
@@ -156,7 +156,7 @@ ship._build_body = _bb
 out, _ = gate("vend", review_exclude="vendor")
 check("malformed review_exclude falls back to defaults", out is None)
 out, evs = gate("none")
-check("no skipped paths -> no pii-scan event", out is None and not scan_ev(evs))
+check("no skipped paths -> no pii-scan event", out is None and not any("numeric_skipped_paths" in e for e in scan_ev(evs)))
 out, evs = gate("both")
 check("mixed: normal-source digits still block", out == "pii-block")
 out, evs = gate("named")

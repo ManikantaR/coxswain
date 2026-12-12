@@ -264,9 +264,31 @@ def _migrate_run(worktree: Path, entry: dict, env: dict) -> str | None:
             shutil.rmtree(tmp, ignore_errors=True)
 
 
-def _base_ref(worktree: Path) -> str:
-    """The branch point to diff against — for turbo's `--filter=[<ref>]` affected scope."""
-    for ref in ("origin/main", "origin/master", "main", "master"):
+def _target_name(entry: dict | None) -> str | None:
+    tb = (entry or {}).get("target_branch")
+    if isinstance(tb, str) and tb.strip() and not tb.strip().startswith("-"):
+        return tb.strip()
+    return None
+
+
+def target_base(worktree: Path, entry: dict | None = None) -> str:
+    """`_base_ref`, after refreshing origin's target branch so main commits merged since
+    the task started are not mistaken for the branch's own change. The fetch is best
+    effort (no remote / no network in the sandbox → the existing local ref is used)."""
+    tb = _target_name(entry)
+    try:
+        sandbox.run_in_worktree(
+            ["git", "fetch", "--quiet", "origin", *([tb] if tb else [])], worktree)
+    except Exception:  # noqa: BLE001 — fail open: a stale base only widens the diff
+        pass
+    return _base_ref(worktree, entry)
+
+
+def _base_ref(worktree: Path, entry: dict | None = None) -> str:
+    """The branch point to diff against — for turbo's `--filter=[<ref>]` affected scope.
+    The registry's target branch wins over the main/master guesses."""
+    tb = _target_name(entry)
+    for ref in ((f"origin/{tb}",) if tb else ()) + ("origin/main", "origin/master", "main", "master"):
         r = sandbox.run_in_worktree(["git", "rev-parse", "--verify", "-q", ref], worktree)
         if r.returncode == 0:
             return ref
@@ -325,7 +347,7 @@ def run_gate(worktree: Path, entry: dict, path: str = "full") -> dict:
     return {"passed": True, "steps": steps, "test_output": test_output}
 
 
-def diff(worktree: Path, base: str | None = None) -> str:
+def diff(worktree: Path, base: str | None = None, entry: dict | None = None) -> str:
     """The FULL diff since the branch point — never just the last commit.
 
     Defaulted to `base="HEAD~1"` before, which only happens to be correct when the
@@ -337,7 +359,7 @@ def diff(worktree: Path, base: str | None = None) -> str:
     scoping, so review always sees everything since origin/main, regardless of how
     many commits (fix-rounds) are on the branch.
     """
-    base = base or _base_ref(worktree)
+    base = base or target_base(worktree, entry)
     r = sandbox.run_in_worktree(["git", "diff", f"{base}...HEAD"], worktree)
     if r.returncode != 0:  # e.g. no common ancestor — fall back to the last commit's diff
         r = sandbox.run_in_worktree(["git", "show", "HEAD"], worktree)
@@ -347,17 +369,7 @@ def diff(worktree: Path, base: str | None = None) -> str:
 def has_changes(worktree: Path, entry: dict | None = None) -> bool:
     """True when HEAD has a non-empty diff against the base ref; fails open on error."""
     try:
-        tb = (entry or {}).get("target_branch")
-        base = None
-        if isinstance(tb, str) and tb.strip():
-            tb = tb.strip()
-            for ref in (f"origin/{tb}", tb):
-                r = sandbox.run_in_worktree(["git", "rev-parse", "--verify", "-q", ref], worktree)
-                if r.returncode == 0:
-                    base = ref
-                    break
-        if base is None:
-            base = _base_ref(worktree)
+        base = target_base(worktree, entry)
         r = sandbox.run_in_worktree(["git", "diff", "--quiet", f"{base}...HEAD"], worktree)
     except Exception:
         return True
@@ -502,7 +514,7 @@ def review_diff(worktree: Path, entry: dict | None = None, base: str | None = No
         return _review_diff(worktree, entry, base, budget)
     except Exception:  # a review input must degrade, never error out
         try:
-            return _hard_cap(diff(worktree, base), budget)
+            return _hard_cap(diff(worktree, base, entry), budget)
         except Exception:
             return ""
 
@@ -549,7 +561,7 @@ def rereview_input(worktree: Path, entry: dict | None, since_sha: str | None,
         findings = findings[:_FINDINGS_CAP] + "\n[findings truncated]"
     stat = ""
     try:
-        r = sandbox.run_in_worktree(["git", "diff", "--stat", f"{_base_ref(worktree)}...HEAD"],
+        r = sandbox.run_in_worktree(["git", "diff", "--stat", f"{_base_ref(worktree, entry)}...HEAD"],
                                     worktree)
         if r.returncode == 0:
             stat = r.stdout[:_STAT_CAP]
@@ -580,12 +592,12 @@ def _hard_cap(text: str, budget: int) -> str:
 
 
 def _review_diff(worktree: Path, entry: dict | None, base: str | None, budget: int) -> str:
-    base = base or _base_ref(worktree)
+    base = base or target_base(worktree, entry)
     pats = _review_patterns(entry)
     specs = [_pathspec(p) for p in pats]
     all_files = _numstat(worktree, base, [])
     if all_files is None:  # no merge-base etc. — same fallback as diff()
-        return _hard_cap(diff(worktree, base), budget)
+        return _hard_cap(diff(worktree, base, entry), budget)
     kept = _numstat(worktree, base, specs) if specs else dict(all_files)
     if kept is None:
         kept = dict(all_files)

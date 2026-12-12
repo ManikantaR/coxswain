@@ -285,6 +285,51 @@ def _resolve_base(repo_path: Path, preferred: str | None = None) -> str:
     raise RuntimeError("no base ref resolves")
 
 
+def _fetch_target(repo_path: Path, target: str | None) -> None:
+    """Refresh origin's target branch in the main checkout so the scan base is current
+    (a stale origin/<target> makes everything merged into main since the task started
+    look like the task's own change). Scratch repos with no remote → skip. A repo WITH
+    a remote whose fetch fails raises — the scan fails closed (pii-scan-error)."""
+    if not _git_text(repo_path, "remote").split():
+        return
+    if target and not target.startswith("-"):
+        args = ["fetch", "--quiet", "origin", target]
+    else:
+        args = ["fetch", "--quiet", "origin"]
+    r = subprocess.run(["git", *args], cwd=repo_path, capture_output=True, timeout=300)
+    if r.returncode != 0:
+        raise RuntimeError("git fetch failed")
+
+
+def _merge_own(repo_path: Path, base: str, ref: str) -> tuple[dict[str, str], set[str]]:
+    """What the merge commits in base..ref add that is NOT content brought in from the
+    merged-in parent(s): conflict resolutions / manual edits made in the merge. A merge's
+    first-parent patch alone would show everything the other side brought (e.g. main
+    merged into the branch), which is not this task's change. Returns
+    ({path: added text}, {paths newly added by the merge itself})."""
+    out: dict[str, str] = {}
+    added: set[str] = set()
+    for ln in _git_text(repo_path, "log", "--merges", "--format=%H %P", f"{base}..{ref}").splitlines():
+        m, first, *others = ln.split()
+        mine = _added_lines(_git_text(repo_path, "diff", *_PATCH_FLAGS, first, m))
+        theirs: dict[str, set[str]] = {}
+        theirs_paths: set[str] = set()
+        for o in others:
+            for pth, txt in _added_lines(_git_text(repo_path, "diff", *_PATCH_FLAGS, first, o)).items():
+                theirs.setdefault(pth, set()).update(txt.split("\n"))
+            theirs_paths.update(x for x in _git_text(
+                repo_path, "diff", "--name-only", "-z", "--no-renames", "--diff-filter=AC",
+                first, o).split("\0") if x)
+        for pth, txt in mine.items():
+            own = "\n".join(x for x in txt.split("\n") if x not in theirs.get(pth, ()))
+            if own.strip():
+                out[pth] = out.get(pth, "") + "\n" + own
+        added.update(x for x in _git_text(
+            repo_path, "diff", "--name-only", "-z", "--no-renames", "--diff-filter=AC",
+            first, m).split("\0") if x and x not in theirs_paths)
+    return out, added
+
+
 def _pii_items(repo_path: Path, base: str, ref: str, title: str, body: str,
                deny: list[str] | None = None, exclude: list[str] | None = None,
                skip_out: dict[str, str | None] | None = None) -> dict[str, str]:
@@ -299,21 +344,25 @@ def _pii_items(repo_path: Path, base: str, ref: str, title: str, body: str,
     value is None for a path that itself hits a rule — it must not be named."""
     _git_text(repo_path, "rev-parse", "--verify", "--quiet", f"{base}^{{commit}}")
     _git_text(repo_path, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
-    flags = (*_PATCH_FLAGS, "--diff-merges=first-parent")
-    patches = _git_text(repo_path, "log", "-p", "--format=%x01%H", *flags, f"{base}..{ref}")
+    # --no-merges: a merge commit's first-parent patch is everything the OTHER side
+    # brought in (e.g. main merged into the branch), which is not this task's change.
+    # Conflict resolutions made in a merge are still covered by the net diff below.
+    patches = _git_text(repo_path, "log", "-p", "--no-merges", "--format=%x01%H",
+                        *_PATCH_FLAGS, f"{base}..{ref}")
+    merge_own, _ = _merge_own(repo_path, base, ref)
     net = _git_text(repo_path, "diff", *_PATCH_FLAGS, f"{base}...{ref}")
-    names = (_git_text(repo_path, "log", "--name-only", "-z", "--format=",
-                       "--diff-merges=first-parent", f"{base}..{ref}")
+    names = (_git_text(repo_path, "log", "--name-only", "-z", "--format=", "--no-merges",
+                       f"{base}..{ref}")
              + "\0" + _git_text(repo_path, "diff", "--name-only", "-z", f"{base}...{ref}"))
-    paths = sorted({x for x in names.split("\0") if x})
+    paths = sorted({x for x in names.split("\0") if x} | set(merge_own))
     msgs = _git_text(repo_path, "log", "--format=%B%x00", f"{base}..{ref}")
     idx = {pth: i for i, pth in enumerate(paths)}
     dirty = {pth for pth in paths if pii.scan({"p": pth}, deny or [])}
     items: dict[str, str] = {}
     for pth in paths:
         items[f"path:{idx[pth]}"] = pth
-    for src in (patches, net):
-        for pth, txt in _added_lines(src).items():
+    for added in (_added_lines(patches), merge_own, _added_lines(net)):
+        for pth, txt in added.items():
             loc = f"diff:path:{idx[pth]}" if pth in dirty and pth in idx else f"diff:{pth}"
             items[loc] = items.get(loc, "") + "\n" + txt
             if skip_out is not None and exclude and pii.matches_any(pth, exclude):
@@ -329,10 +378,9 @@ def _added_paths(repo_path: Path, base: str, ref: str) -> list[str]:
     """Sorted paths ADDED anywhere in base..ref (any commit, even if later removed) or
     in the net diff."""
     flt = ("--name-only", "--no-renames", "--diff-filter=AC", "-z")  # rename/copy => add
-    names = (_git_text(repo_path, "log", *flt, "--format=",
-                       "--diff-merges=first-parent", f"{base}..{ref}")
+    names = (_git_text(repo_path, "log", *flt, "--format=", "--no-merges", f"{base}..{ref}")
              + "\0" + _git_text(repo_path, "diff", *flt, f"{base}...{ref}"))
-    return sorted({x for x in names.split("\0") if x})
+    return sorted({x for x in names.split("\0") if x} | _merge_own(repo_path, base, ref)[1])
 
 
 def _pii_block(task_id: str, reason: str, data: dict) -> str:
@@ -365,7 +413,9 @@ def _pii_gate(task_id: str, t: dict, repo_path: Path, branch: str, wt: Path,
         if ctx is not None:
             ctx.update(sha=sha, title=title, body=body, tier=_tier, reasons=_reasons)
         entry = registry.load(t["repo"]) or {}
+        _fetch_target(repo_path, entry.get("target_branch"))
         base = _resolve_base(repo_path, entry.get("target_branch"))
+        base_sha = _git_text(repo_path, "merge-base", base, sha).strip()
         deny, missing = pii.load_denylist()
         if pii_health.status()["level"] == "blocked" and (
                 entry.get("intake") is True or entry.get("data_globs")):
@@ -380,10 +430,11 @@ def _pii_gate(task_id: str, t: dict, repo_path: Path, branch: str, wt: Path,
         remote = f"coxd-agy/{task_id}" if t.get("lane") == "agy-handoff" else branch
         hits += pii.scan({"branch": remote}, deny, {"branch"})  # the ref name is published on push
         names = sorted({n[:gate._PATH_CLIP] for n in skipped.values() if n})
+        ev: dict = {"base_ref": base, "base_sha": base_sha}  # no file content
         if names:  # paths only, never content
-            store.append_event(task_id, "pii-scan", {
-                "numeric_skipped_paths": names[:gate._LIST_CAP],
-                "numeric_skipped_total": len(names)})
+            ev.update(numeric_skipped_paths=names[:gate._LIST_CAP],
+                      numeric_skipped_total=len(names))
+        store.append_event(task_id, "pii-scan", ev)
         dg, fxd = entry.get("data_globs"), entry.get("fixture_dir")
         if dg is not None and (not isinstance(dg, list) or not all(isinstance(x, str) for x in dg)
                                or not (fxd is None or isinstance(fxd, str))):
