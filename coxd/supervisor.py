@@ -322,6 +322,21 @@ async def _cleanup_loop(concurrency: int = 2) -> None:
         await asyncio.sleep(_CLEANUP_INTERVAL_S)
 
 
+_AGY_QUEUE_INTERVAL_S = 10.0
+
+
+async def _agy_queue_loop() -> None:
+    """Keep the agy queue cache the board reads warm. All the GitHub calls behind
+    GET /api/agy/queue and the Next-Up strip happen here, off the request path.
+    A failing pass must not take down the supervisor."""
+    while True:
+        try:
+            await asyncio.to_thread(agy_handoff.refresh_queue_cache)
+        except Exception as e:  # noqa: BLE001 - log and keep polling, never die
+            print(f"agy queue refresh failed: {type(e).__name__}")
+        await asyncio.sleep(_AGY_QUEUE_INTERVAL_S)
+
+
 async def _prune_loop() -> None:
     """Prune worktrees of old terminal tasks on startup (non-blocking) and daily.
     First iteration runs immediately in the gather so the board API stays fast."""
@@ -384,6 +399,7 @@ async def serve(host: str | None = None, port: int = 8791, concurrency: int = 2,
     await asyncio.gather(server.serve(),
                          _runner(concurrency, worker_model, review_model, effort),
                          _cleanup_loop(concurrency),
+                         _agy_queue_loop(),
                          _prune_loop(),
                          _auto_archive_loop(),
                          _post_grade_loop(),

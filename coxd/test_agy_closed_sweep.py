@@ -118,6 +118,7 @@ with (
     _patch(ci_triage, "repo_slug", lambda _p: "example/repo-test"),
 ):
     client = TestClient(board.app, base_url="http://localhost:8791")
+    agy_handoff.refresh_queue_cache()  # the supervisor loop sweeps; GET only reads the cache
     resp = client.get("/api/agy/queue")
 
 check("/api/agy/queue ok after sweep", resp.status_code == 200)
@@ -143,7 +144,7 @@ check(
     "open task unchanged",
     t2 is not None and t2["state"] == "waiting_agy" and not t2["archived_at"],
 )
-all_payload = board._tasks_payload(show_archived=True, fetch_queue=False)
+all_payload = board._tasks_payload(show_archived=True)
 row1 = next(r for r in all_payload["tasks"] if r["id"] == "task-test-1")
 check("status_text mentions closing PR", "PR#420" in row1["status_text"])
 
@@ -244,7 +245,7 @@ store.set_state("task-test-pr", "pr_ready")
 cleaned.clear()
 with _patch(agy_handoff, "delete_handoff_branch", fake_delete_branch):
     client = TestClient(board.app, base_url="http://localhost:8791")
-    payload = board._tasks_payload(fetch_queue=False)
+    payload = board._tasks_payload()
     by_id = {r["id"]: r for r in payload["tasks"]}
     check("waiting_agy tile is archivable", by_id["task-test-wait-arch"]["archivable"] is True)
 
