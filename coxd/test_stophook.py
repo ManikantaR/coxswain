@@ -1,4 +1,4 @@
-"""Stop-hook done-check (#255): blocks failing/uncommitted/TODO work, bounded, with an off switch."""
+"""Stop-hook done-check (#255): blocks failing/uncommitted/TODO work; bounded; off switch."""
 from __future__ import annotations
 
 import asyncio

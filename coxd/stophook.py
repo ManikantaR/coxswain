@@ -20,7 +20,7 @@ import gate
 import sandbox
 
 MAX_CONTINUES = 2
-HOOK_TIMEOUT_S = 1800.0      # HookMatcher timeout; the SDK default (60s) is too short for a test run
+HOOK_TIMEOUT_S = 1800.0      # HookMatcher timeout; SDK default (60s) is too short for tests
 _CMD_TIMEOUT_S = 600
 _MAX_TEXT = 1500
 _PER_CMD_TAIL = 500
@@ -30,7 +30,7 @@ Emit = Callable[[str, dict], None]
 
 
 def enabled(entry: dict | None) -> bool:
-    """On by default; only a literal `stop_hook: false` in the repo's registry entry turns it off."""
+    """On by default; only a literal `stop_hook: false` in the registry entry turns it off."""
     if entry is None:
         return False
     return entry.get("stop_hook") is not False
