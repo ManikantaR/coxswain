@@ -113,7 +113,8 @@ assert trig(tid)[0]["fix-mode"] == "fresh"
 assert store.get_task(tid)["session_id"] == "n1"  # new session id stored
 
 # fresh, review "fix" verdict, re-review approves
-finding = [{"severity": "high", "pillar": "correctness", "file": "x", "action": "auto-fix", "summary": "FINDING-X"}]
+finding = [{"severity": "high", "pillar": "correctness", "file": "x",
+            "action": "auto-fix", "summary": "FINDING-X"}]
 tid, r = run("fresh-review", {"fix_mode": "fresh"}, [True, True],
              [("fix", finding), ("approve", [])])
 assert r == "pr_ready" and len(calls) == 1

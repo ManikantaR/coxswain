@@ -46,7 +46,9 @@ def run(tid, verdicts):
         calls.append((diff, model, effort))
         return SimpleNamespace(outcome="reviewed", verdict=next(seq), cost=0.0,
                                quota_reset_at=None,
-                               findings=[{"severity": "high", "pillar": "correctness", "file": "x", "action": "auto-fix", "message": f"F{len(calls)}"}])
+                               findings=[{"severity": "high", "pillar": "correctness",
+                                          "file": "x", "action": "auto-fix",
+                                          "message": f"F{len(calls)}"}])
 
     lane.review = fake_review  # type: ignore
     store.create_task(tid, "example", "brief", "/wt", repo_path="/repo/example")

@@ -48,7 +48,9 @@ def run(verdicts: list[str]) -> str:
         v = next(seq)
         reviews.append(v)
         return SimpleNamespace(outcome="reviewed", verdict=v, cost=0.0, quota_reset_at=None,
-                               findings=[{"severity": "high", "pillar": "correctness", "file": "x", "action": "auto-fix", "message": "m"}])
+                               findings=[{"severity": "high", "pillar": "correctness",
+                                          "file": "x", "action": "auto-fix",
+                                          "message": "m"}])
 
     lane.review = fake_review  # type: ignore[assignment]
     tid = f"t-{len(reviews)}-{'-'.join(verdicts)}"
