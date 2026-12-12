@@ -1196,14 +1196,71 @@ async def api_dispatch(req: Request) -> JSONResponse:
     return JSONResponse({"id": tid})
 
 
+MIN_RULE_SESSIONS = 2  # a suggestion needs evidence from >=2 distinct sessions
+
+
+def _repo_path_for(name: str) -> str | None:
+    """Clone path for a repo *name*: the clone-root listing, else the repo_path of
+    its most recent task."""
+    from pathlib import Path
+
+    import repos
+    for r in repos.list_repos():
+        if r["name"] == name:
+            return r["path"]
+    for t in store.list_tasks():
+        if t.get("repo") == name and t.get("repo_path") and Path(t["repo_path"]).is_dir():
+            return t["repo_path"]
+    return None
+
+
+def agents_md_brief(rule: str, remove: bool = False, reason: str = "") -> str:
+    import rules
+    line = rules.agents_line(rule)
+    if remove:
+        return (
+            "Edit `AGENTS.md` at the repo root: remove this retired rule and nothing else.\n\n"
+            f"Remove the bullet `{line}` from the `{rules.AGENTS_HEADING}` section. If that "
+            f"leaves the section empty, remove the heading too.\nReason it was retired: "
+            f"{reason}\n\nOnly `AGENTS.md` may change."
+        )
+    return (
+        "Edit `AGENTS.md` at the repo root (create it if missing) to add one captain-approved "
+        "learned rule, and nothing else.\n\n"
+        f"Under the `{rules.AGENTS_HEADING}` section (append the section at the end of the file "
+        f"if it does not exist), add exactly this bullet if it is not already present:\n\n"
+        f"{line}\n\nKeep the change idempotent and leave every other line untouched. "
+        "Only `AGENTS.md` may change."
+    )
+
+
+def _rules_view(repos_: set[str]) -> dict:
+    import rules
+    return {r: rules.budget_status(r) for r in sorted(repos_) if r}
+
+
 async def api_suggestions(_: Request) -> JSONResponse:
     """Pending machine-discovered candidate rules (issue #7) — session_miner.py
     writes these; the board is the only path that turns one into a durable rule
-    (captain-gated, same trust boundary as the old manual promote_rule)."""
-    return JSONResponse({"suggestions": store.list_rule_suggestions(status="pending")})
+    (captain-gated, same trust boundary as the old manual promote_rule). A candidate
+    is surfaced only with evidence from >=2 distinct sessions; each carries its token
+    cost, and `rules` lists every repo's loaded rules with cost + over-budget flag."""
+    import rules
+    out = []
+    for g in store.list_rule_suggestions(status="pending", min_sessions=MIN_RULE_SESSIONS):
+        if rules.is_retired(g["repo"], g["text"]):
+            continue
+        g["tokens"] = rules.estimate_tokens(g["text"])
+        out.append(g)
+    repos_ = {g["repo"] for g in out} | set(rules.known_repos())
+    return JSONResponse({"suggestions": out, "min_sessions": MIN_RULE_SESSIONS,
+                         "rules": _rules_view(repos_)})
 
 
 async def api_suggestion_approve(req: Request) -> JSONResponse:
+    """Approve = a normal coxd task that edits the target repo's AGENTS.md (so the
+    gate and review apply), plus the registry record that feeds future briefs."""
+    import dispatch
     import rules
     sid = int(req.path_params["sid"])
     s = store.get_rule_suggestion(sid)
@@ -1211,9 +1268,46 @@ async def api_suggestion_approve(req: Request) -> JSONResponse:
         return JSONResponse({"error": "unknown suggestion"}, status_code=404)
     if s["status"] != "pending":
         return JSONResponse({"error": f"already {s['status']}"}, status_code=400)
+    if store.suggestion_sessions(s["repo"], s["text"]) < MIN_RULE_SESSIONS:
+        return JSONResponse({"error": f"needs evidence from {MIN_RULE_SESSIONS}+ sessions"},
+                            status_code=400)
+    path = _repo_path_for(s["repo"])
+    if not path:
+        return JSONResponse({"error": f"no clone found for repo {s['repo']!r}"}, status_code=400)
+    try:
+        tid = dispatch.dispatch(path, agents_md_brief(s["text"]), title="Add learned rule to AGENTS.md")
+    except Exception as e:  # noqa: BLE001 - surface dispatch failures to the UI
+        return JSONResponse({"error": f"{type(e).__name__}: {e}"}, status_code=400)
     added = rules.add_rule(s["repo"], s["text"])
     store.decide_rule_suggestion(sid, "approved")
-    return JSONResponse({"ok": True, "added": added})
+    return JSONResponse({"ok": True, "added": added, "task": tid})
+
+
+async def api_rule_retire(req: Request) -> JSONResponse:
+    """Retire a loaded rule (evidence it caused harm or is stale). A reason is
+    required. Also opens a normal task removing it from the repo's AGENTS.md when a
+    clone is known."""
+    import dispatch
+    import rules
+    body = await req.json()
+    repo = str(body.get("repo") or "").strip()
+    rule = str(body.get("rule") or "").strip()
+    reason = str(body.get("reason") or "").strip()
+    if not repo or not rule:
+        return JSONResponse({"error": "repo and rule are required"}, status_code=400)
+    if not reason:
+        return JSONResponse({"error": "a retire reason is required"}, status_code=400)
+    if not rules.retire_rule(repo, rule, reason):
+        return JSONResponse({"error": "no such loaded rule"}, status_code=404)
+    tid = None
+    path = _repo_path_for(repo)
+    if path:
+        try:
+            tid = dispatch.dispatch(path, agents_md_brief(rule, remove=True, reason=reason),
+                                    title="Retire learned rule from AGENTS.md")
+        except Exception:  # noqa: BLE001 - registry retire already took effect
+            tid = None
+    return JSONResponse({"ok": True, "task": tid})
 
 
 async def api_suggestion_reject(req: Request) -> JSONResponse:
@@ -1418,6 +1512,7 @@ app = Starlette(middleware=[Middleware(_GuardMiddleware)], routes=[
     Route("/api/suggestions", api_suggestions),
     Route("/api/suggestion/{sid}/approve", api_suggestion_approve, methods=["POST"]),
     Route("/api/suggestion/{sid}/reject", api_suggestion_reject, methods=["POST"]),
+    Route("/api/rule/retire", api_rule_retire, methods=["POST"]),
     Route("/events", sse),
 ])
 
@@ -1809,17 +1904,21 @@ function renderFilters(C,F,s){const n=s.archived||0,ls=document.getElementById('
 document.getElementById('lseg').onclick=e=>{const b=e.target.closest('button[data-lane]');if(b)setLane(b.dataset.lane)};document.getElementById('rchips').onclick=e=>{const b=e.target.closest('button');if(!b)return;if(b.dataset.arch)toggleArchived();else if(b.dataset.repo!=null)toggleRepo(b.dataset.repo)};document.getElementById('fclr').onclick=clearFilters;
 window.addEventListener('popstate',()=>{const f=parseFilters(location.search),a=showArchived;LANE=f.lane;REPOS=new Set(f.repos);showArchived=f.archived;sig=null;if(a!==showArchived)connect();else if(LAST)render(LAST)});
 // --- session-mined rule suggestions (issue #7) — captain approves/rejects, never auto-applied ---
-async function loadSuggestions(){try{const d=await(await fetch('/api/suggestions')).json();const list=d.suggestions||[];const sec=document.getElementById('sug'),ul=document.getElementById('suglist');
-if(!list.length){sec.hidden=true;return}sec.hidden=false;
+async function loadSuggestions(){try{const d=await(await fetch('/api/suggestions')).json();const list=d.suggestions||[],rr=d.rules||{};const sec=document.getElementById('sug'),ul=document.getElementById('suglist');
+const rrepos=Object.keys(rr).filter(r=>(rr[r].rules||[]).length);
+if(!list.length&&!rrepos.length){sec.hidden=true;return}sec.hidden=false;
 const byRepo={};for(const s of list){(byRepo[s.repo]=byRepo[s.repo]||[]).push(s)}
-let h='';for(const repo of Object.keys(byRepo).sort()){h+='<div class=meta style="margin-top:8px"><b>'+esc(repo)+'</b></div>';
-for(const s of byRepo[repo]){h+='<div class=card style="padding:10px;margin-top:6px"><div>'+esc(s.text)+'</div>'+
-(s.evidence?'<div class=last style="opacity:.7">"'+esc(s.evidence)+'"</div>':'')+
-'<div class=meta>'+esc(s.source||'')+'</div>'+
-'<div class=retryrow><button class=sug-ok data-id="'+s.id+'">Approve</button><button class=sug-no data-id="'+s.id+'">Reject</button></div></div>'}}
+let h='';for(const repo of [...new Set([...Object.keys(byRepo),...rrepos])].sort()){const b=rr[repo];h+='<div class=meta style="margin-top:8px"><b>'+esc(repo)+'</b>'+(b?' · rules ~'+b.tokens+'/'+b.budget+' tokens'+(b.over_budget?' <b style="color:#f85149">OVER BUDGET</b>':''):'')+'</div>';
+for(const s of (byRepo[repo]||[])){h+='<div class=card style="padding:10px;margin-top:6px"><div>'+esc(s.text)+'</div>'+
+(s.quotes||[]).map(q=>'<div class=last style="opacity:.7">"'+esc(q)+'"</div>').join('')+
+'<div class=meta>'+s.sessions+' sessions · ~'+s.tokens+' tokens · '+esc(s.source||'')+'</div>'+
+'<div class=retryrow><button class=sug-ok data-id="'+s.id+'">Approve</button><button class=sug-no data-id="'+s.id+'">Reject</button></div></div>'}
+for(const r of (b?b.rules:[])){h+='<div class=card style="padding:10px;margin-top:6px"><div>'+esc(r.rule)+'</div><div class=meta>loaded · ~'+r.tokens+' tokens</div>'+
+'<div class=retryrow><button class=rule-retire data-repo="'+esc(repo)+'" data-rule="'+esc(r.rule)+'">Retire</button></div></div>'}}
 ul.innerHTML=h;
 ul.querySelectorAll('.sug-ok').forEach(b=>b.onclick=async()=>{b.disabled=true;try{const r=await(await fetch('/api/suggestion/'+b.dataset.id+'/approve',{method:'POST'})).json();if(r.error){alert(r.error);b.disabled=false}else{loadSuggestions()}}catch(e){alert(e);b.disabled=false}});
 ul.querySelectorAll('.sug-no').forEach(b=>b.onclick=async()=>{b.disabled=true;try{const r=await(await fetch('/api/suggestion/'+b.dataset.id+'/reject',{method:'POST'})).json();if(r.error){alert(r.error);b.disabled=false}else{loadSuggestions()}}catch(e){alert(e);b.disabled=false}});
+ul.querySelectorAll('.rule-retire').forEach(b=>b.onclick=async()=>{const reason=prompt('Why retire this rule? (evidence it caused harm or is stale)');if(!reason||!reason.trim())return;b.disabled=true;try{const r=await(await fetch('/api/rule/retire',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({repo:b.dataset.repo,rule:b.dataset.rule,reason})})).json();if(r.error){alert(r.error);b.disabled=false}else{loadSuggestions()}}catch(e){alert(e);b.disabled=false}});
 }catch(e){}}
 document.getElementById('sugtoggle').onclick=()=>{const l=document.getElementById('suglist');l.hidden=!l.hidden;document.getElementById('sugtoggle').textContent=l.hidden?'Show':'Hide'};
 loadSuggestions();setInterval(loadSuggestions,15000);
