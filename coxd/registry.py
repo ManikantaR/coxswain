@@ -135,6 +135,11 @@ def task_budget(repo_name: str) -> float:
     return float(raw)
 
 
+# Optional per-repo key `evidence` (live-evidence gate, see evidence.py): a command string or
+# {"command", "timeout_s", "artifacts"} that starts the app on DEMO data and smoke-checks it.
+# Deliberately NOT defaulted in scout(): a repo without it behaves exactly as before.
+
+
 def autofix_cmds(entry: dict | None) -> list[str]:
     """Pre-gate fixer commands (formatters/linters in fix mode; see autofix.py). Opt-in:
     a registry entry without a list of strings under `autofix` runs nothing."""

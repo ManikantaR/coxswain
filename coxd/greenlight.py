@@ -26,6 +26,7 @@ def _sev(f: dict) -> str:
 
 
 SIZE_REASON_PREFIX = "large diff"
+NO_EVIDENCE_REASON_PREFIX = "live evidence"
 
 
 def is_size_only(tier_: str | None, reasons: list[str] | None) -> bool:
@@ -36,8 +37,25 @@ def is_size_only(tier_: str | None, reasons: list[str] | None) -> bool:
 
 
 def tier(findings: list[dict], verdict: str | None, changed_files: list[str],
-         added: int, deleted: int, sacred_globs: list[str] | None) -> tuple[str, list[str]]:
-    """Classify a pr_ready PR. Returns (GREEN|AMBER|RED, reasons)."""
+         added: int, deleted: int, sacred_globs: list[str] | None,
+         evidence: str | None = None) -> tuple[str, list[str]]:
+    """Classify a pr_ready PR. Returns (GREEN|AMBER|RED, reasons).
+
+    `evidence` is the live-evidence verdict for a repo that configured one (None = not
+    configured → no effect). `no-go` makes it RED; `no-surface`/`inconclusive` keep a
+    would-be GREEN from GREEN (→ AMBER); `go` changes nothing."""
+    t, reasons = _tier(findings, verdict, changed_files, added, deleted, sacred_globs)
+    if evidence == "no-go":
+        return "RED", reasons + [f"{NO_EVIDENCE_REASON_PREFIX}: no-go (smoke check failed)"]
+    if evidence in ("no-surface", "inconclusive") and t == "GREEN":
+        return "AMBER", [f"{NO_EVIDENCE_REASON_PREFIX}: {evidence}"]
+    if evidence in ("no-surface", "inconclusive"):
+        return t, reasons + [f"{NO_EVIDENCE_REASON_PREFIX}: {evidence}"]
+    return t, reasons
+
+
+def _tier(findings: list[dict], verdict: str | None, changed_files: list[str],
+          added: int, deleted: int, sacred_globs: list[str] | None) -> tuple[str, list[str]]:
     reasons: list[str] = []
     sacred_hit = sorted({f for f in changed_files
                          if any(fnmatch.fnmatch(f, g) for g in (sacred_globs or []))})

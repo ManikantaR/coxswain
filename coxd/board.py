@@ -32,11 +32,13 @@ import grade as grade_mod
 import intake
 import pii_health
 import registry
+import review_actions
 import scorecard
 import spend
 import stepspend
 import store
 import timeline
+import timing as timing_mod
 
 # Every dispatch brief in this project includes a line like
 # "GitHub issue: https://github.com/<owner>/<repo>/issues/<n>" by convention —
@@ -65,9 +67,9 @@ _ARCHIVABLE = store.ARCHIVABLE
 # human has already decided the task is dead (e.g. superseded, or its
 # underlying issue closed via another path), so hiding it is a deliberate
 # choice, not silent cleanup. pr_ready is excluded: close the PR instead.
-# A queued task may be archived too: it never started, so archiving just takes it
-# out of the queue (a duplicate card otherwise couldn't be removed until it ran).
-_MANUAL_ARCHIVABLE = _ARCHIVABLE | {"needs_human", "queued"}
+# A queued or waiting_agy task may be archived too: it has not run on a worker yet
+# (or is waiting for manual agy pickup), so archiving takes it out of play.
+_MANUAL_ARCHIVABLE = _ARCHIVABLE | {"needs_human", "queued", "waiting_agy"}
 _ARCHIVE_DAYS = store.ARCHIVE_DAYS
 
 
@@ -212,6 +214,7 @@ _STATUS_SENTENCES: dict[str, str] = {
     "greenlight": "Greenlight check finished",
     "pii-block": "Blocked by privacy check",
     "streak": "Merge streak updated",
+    "post-landing-grade": "Post-landing grade recorded",
     "automerge-scheduled": "Auto-merge scheduled",
     "automerge-cancelled": "Auto-merge cancelled",
     "automerge-aborted": "Auto-merge aborted",
@@ -271,6 +274,8 @@ REASON_SENTENCES: dict[str, str] = {
     "superseded": "Not planned again: its issue is closed or a newer task covers it.",
     "archived-while-queued": "Removed from the queue by you before it started.",
     "stopped-while-queued": "Removed from the queue by you before it started.",
+    "archived-while-waiting": "Removed by you while waiting for handoff.",
+    "stopped-while-waiting": "Stopped by you while waiting for handoff.",
     "auto-rebase": "Rebasing onto the latest main branch.",
 }
 
@@ -320,11 +325,27 @@ def task_title(t: dict) -> str:
     return str(t["id"])
 
 
-def _status_text(t: dict, last: str) -> str:
+def _superseded_by_pr(evs: list[dict] | None) -> str | None:
+    if not evs:
+        return None
+    for e in reversed(evs):
+        if e.get("kind") == "superseded" and isinstance(e.get("data"), dict):
+            d = e["data"]
+            by = d.get("by")
+            if d.get("reason") == "issue-closed" and isinstance(by, str) and by.startswith("PR#"):
+                return by
+    return None
+
+
+def _status_text(t: dict, last: str, evs: list[dict] | None = None) -> str:
     state = t.get("state")
     reason = t.get("reason")
     if state == "waiting_quota" and last.startswith("Paused:"):
         return last
+    if state == "failed" and reason == "superseded":
+        pr = _superseded_by_pr(evs)
+        if pr:
+            return f"Not planned again: its issue was closed by {pr}."
     if state in ("needs_human", "failed", "pr_ready", "waiting_agy", "needs_choice",
                  "waiting_quota", "landed"):
         return reason_sentence(reason, state)
@@ -559,12 +580,24 @@ def _last_claude_fix_cost(evs: list[dict]) -> float | None:
     return None
 
 
+def auto_fixed_count(evs: list[dict]) -> int:
+    """Review findings the loop sent to the worker without paging the owner."""
+    n = 0
+    for e in evs:
+        if e.get("kind") == "auto-fix":
+            c = (e.get("data") or {}).get("count")
+            n += c if isinstance(c, int) and c > 0 else 0
+    return n
+
+
 def _choice_payload(t: dict, evs: list[dict]) -> dict:
     used = sum(1 for e in evs if e["kind"] == "fix-round")
     capped = used >= agy_handoff.MAX_FIX_ROUNDS
     findings = [{"severity": _SEV_CHIP.get(str(f.get("severity")), "minor"),
                  "summary": str(f.get("summary") or ""), "file": f.get("file"),
-                 "line": f.get("line")}
+                 "line": f.get("line"),
+                 "action": f.get("action") if f.get("action") in review_actions.VALID
+                 else review_actions.ASK_USER}
                 for f in store.findings_of(t)]
     order = ("critical", "major", "minor")
     findings.sort(key=lambda f: order.index(f["severity"]))
@@ -584,10 +617,10 @@ def _agy_status_view(t: dict, info: dict | None) -> dict | None:
     return st
 
 
-_AGY_QUEUE_TTL_S = 12.0
-_AGY_QUEUE_LOCK = threading.Lock()  # guards _AGY_QUEUE_CACHE (held only briefly)
-_AGY_QUEUE_FETCH_LOCK = threading.Lock()  # single-flights the slow gh fan-out
-_AGY_QUEUE_CACHE: dict[str, object] = {}
+# The agy queue rows live in agy_handoff (filled by the supervisor's refresh loop, which is
+# the only place that calls GitHub); GET handlers only ever read this cache.
+_AGY_QUEUE_LOCK = agy_handoff.QUEUE_LOCK
+_AGY_QUEUE_CACHE = agy_handoff.QUEUE_CACHE
 
 
 def _reset_agy_queue_cache() -> None:
@@ -595,54 +628,10 @@ def _reset_agy_queue_cache() -> None:
         _AGY_QUEUE_CACHE.clear()
 
 
-def _agy_queue_cached(*, fresh_only: bool = False) -> list[dict] | None:
-    """Cache read only — never calls gh, so it is safe on the event loop.
-
-    Returns None when `fresh_only` and the entry is missing/expired; otherwise
-    returns the (possibly stale) rows, [] if nothing was ever cached."""
-    with _AGY_QUEUE_LOCK:
-        ts = _AGY_QUEUE_CACHE.get("ts")
-        cached = _AGY_QUEUE_CACHE.get("rows")
-        fresh = (
-            isinstance(ts, (int, float))
-            and isinstance(cached, list)
-            and time.time() - ts < _AGY_QUEUE_TTL_S
-        )
-        if fresh or (not fresh_only and isinstance(cached, list)):
-            return list(cached)  # type: ignore[arg-type]
-        return None if fresh_only else []
-
-
-def _agy_queue_rows() -> list[dict]:
-    """TTL-cached agy-handoff queue rows (never raises). BLOCKING on a cache miss
-    (gh subprocesses): call from a thread (asyncio.to_thread) on the event loop.
-    A failed lookup is cached as empty for the TTL so a failing gh is not hammered."""
-    rows = _agy_queue_cached(fresh_only=True)
-    if rows is not None:
-        return rows
-    with _AGY_QUEUE_FETCH_LOCK:
-        rows = _agy_queue_cached(fresh_only=True)  # another thread may have refilled it
-        if rows is not None:
-            return rows
-        try:
-            tasks, events, open_pr_files, issue_labels = agy_handoff.queue_inputs()
-            if not any(
-                t.get("lane") == "agy-handoff" and t.get("state") == "waiting_agy"
-                for t in tasks
-            ):
-                rows = []
-            else:
-                rows = [
-                    r
-                    for r in agy_handoff.queue(tasks, events, open_pr_files, issue_labels)
-                    if r.get("files")
-                ]
-        except Exception:  # noqa: BLE001
-            rows = []
-        with _AGY_QUEUE_LOCK:
-            _AGY_QUEUE_CACHE["ts"] = time.time()
-            _AGY_QUEUE_CACHE["rows"] = list(rows)
-        return list(rows)
+def _agy_queue_cached() -> list[dict]:
+    """Cache read only — never calls gh or the store, so it is safe on the event loop.
+    [] until the supervisor's first refresh."""
+    return agy_handoff.cached_queue()[1]
 
 
 def _agy_wait_text(blocked_by: list[str] | tuple[str, ...] | None) -> str:
@@ -676,13 +665,14 @@ def _agy_queue_view(rows: list[dict]) -> dict:
     return {"ready": ready, "waiting": waiting}
 
 
-def _tasks_payload(show_archived: bool = False, *, fetch_queue: bool = True) -> dict:
-    """Board payload. Async callers must pass fetch_queue=False after awaiting
-    `asyncio.to_thread(_agy_queue_rows)`, so no gh call runs on the event loop."""
+def _tasks_payload(show_archived: bool = False) -> dict:
+    """Board payload: read-only (store + local files + the cached agy queue), never gh.
+    Sync and CPU/disk heavy: async callers run it via asyncio.to_thread."""
     rows = []
     archived_count = 0
     now = time.time()
-    all_tasks = store.list_tasks()
+    with timing_mod.timed("payload.list_tasks", quiet=True):
+        all_tasks = store.list_tasks()
     all_evs: list[list[dict]] = []
     all_lanes: list[str] = []
     evs_by_id: dict[str, list[dict]] = {}
@@ -690,16 +680,22 @@ def _tasks_payload(show_archived: bool = False, *, fetch_queue: bool = True) -> 
     levels: dict[str, str] = {}  # one registry read per repo per poll
     budgets: dict[str, float] = {}  # one registry read per repo per poll
     parity: dict[str, dict | None] = {}  # gate-vs-CI check, once per repo per poll
-    q_rows = _agy_queue_rows() if fetch_queue else _agy_queue_cached()
+    q_rows = [r for r in _agy_queue_cached() if r.get("files")]
     q_by_id = {r["id"]: r for r in q_rows}
+    with timing_mod.timed("payload.events", quiet=True):
+        bulk_evs = store.events_for([t["id"] for t in all_tasks])
+    t_rows = time.perf_counter()
     for t in all_tasks:
-        evs = store.events(t["id"])
+        evs = bulk_evs[t["id"]]
         all_evs.append(evs)  # month spend + scorecard count every task, archived or not
         all_lanes.append(stepspend.normalize_lane(t.get("lane")))
         evs_by_id[t["id"]] = evs
         for ts_val in _deploy_commit_times(evs):
             if t["repo"] not in last_deploy or ts_val > last_deploy[t["repo"]]:
                 last_deploy[t["repo"]] = ts_val
+    timing_mod.record("step", "payload.deploy_times", (time.perf_counter() - t_rows) * 1000.0,
+                      quiet=True)
+    t_rows = time.perf_counter()
     for t in all_tasks:
         evs = evs_by_id[t["id"]]
         arch = _is_archived(t)
@@ -716,8 +712,9 @@ def _tasks_payload(show_archived: bool = False, *, fetch_queue: bool = True) -> 
         budget = budgets[t["repo"]]
         if t["repo"] not in parity:
             try:  # cached on workflow mtimes; a broken workflow must never break the board
-                parity[t["repo"]] = ci_parity.cached(t["repo"], t.get("repo_path"),
-                                                     registry.load(t["repo"]))
+                with timing_mod.timed("payload.ci_parity", quiet=True):
+                    parity[t["repo"]] = ci_parity.cached(t["repo"], t.get("repo_path"),
+                                                         registry.load(t["repo"]))
             except Exception:
                 parity[t["repo"]] = None
         agy_cmd: str | None = None
@@ -759,7 +756,7 @@ def _tasks_payload(show_archived: bool = False, *, fetch_queue: bool = True) -> 
         rows.append({
             "id": t["id"], "title": task_title(t), "repo": t["repo"],
             "state": t["state"], "reason": t["reason"],
-            "status_text": _status_text(t, last_status),
+            "status_text": _status_text(t, last_status, evs),
             "cost": t["cost"], "budget": budget,
             "ci_parity": (lambda p: None if not p or p["ok"] else p)(parity[t["repo"]]),
             "over_budget": scorecard.over_budget(t["cost"], budget),
@@ -793,6 +790,7 @@ def _tasks_payload(show_archived: bool = False, *, fetch_queue: bool = True) -> 
             "agy_status": _agy_status_view(t, info),
             **({"agy_usage": agyusage.latest(evs)} if is_agy else {}),
             "choice": _choice_payload(t, evs) if t["state"] == "needs_choice" else None,
+            "auto_fixed": auto_fixed_count(evs),
             "quota_wait_at": agy_handoff.quota_wait_at(t) if t.get("lane") == "agy-handoff" else None,
             # Deploy shows on a landed task with a deploy command not yet deployed after merge.
             "approve_auto": levels.setdefault(
@@ -815,9 +813,12 @@ def _tasks_payload(show_archived: bool = False, *, fetch_queue: bool = True) -> 
     rows.sort(key=lambda r: (not r["needs_you"], not r["active"], -r["_updated"]))
     for r in rows:
         del r["_updated"]
+    timing_mod.record("step", "payload.rows", (time.perf_counter() - t_rows) * 1000.0, quiet=True)
     tz = os.environ.get("COXD_TZ", "America/New_York")
-    spend_now = spend.status()  # cost_ledger: the one authoritative month total
-    return {"tasks": rows, "stages": STAGES,
+    with timing_mod.timed("payload.spend", quiet=True):
+        spend_now = spend.status()  # cost_ledger: the one authoritative month total
+    t_agg = time.perf_counter()
+    out = {"tasks": rows, "stages": STAGES,
             "agy_queue": _agy_queue_view(q_rows),
             "tz": tz,
             "needs_you": sum(r["needs_you"] for r in rows),
@@ -834,16 +835,60 @@ def _tasks_payload(show_archived: bool = False, *, fetch_queue: bool = True) -> 
             "agy_compare": agycompare.build(all_tasks, evs_by_id),
             "cost_trend": scorecard.weekly_cost_per_landed(all_tasks, evs_by_id, now, tz, weeks=8),
             "factory": factory.status(), "intake": intake.status(), "pii": pii_health.pill(), "spend": spend_now}
+    timing_mod.record("step", "payload.aggregates", (time.perf_counter() - t_agg) * 1000.0,
+                      quiet=True)
+    return out
 
 
 async def index(_: Request) -> HTMLResponse:
     return HTMLResponse(_HTML)
 
 
+_PAYLOAD_TTL_S = 2.0
+_PAYLOAD_LOCK = threading.Lock()  # single-flights the (slow) rebuild; waiters reuse its result
+_PAYLOAD_MEMO: dict[bool, tuple[float, tuple, dict]] = {}  # show_archived -> (ts, stamp, payload)
+
+
+def _memo_stamp() -> tuple:
+    """Change marker for everything the payload reads from disk: the db (+WAL) and the
+    small state files under the coxd home (registry entries, factory flag, pii, ...)."""
+    parts: list = [store.data_stamp()]
+    home = registry.home()
+    for d in (home, home / "repos", home / "pii"):
+        try:
+            with os.scandir(d) as it:
+                parts.append(sorted((e.name, e.stat().st_mtime_ns) for e in it if e.is_file()))
+        except OSError:
+            parts.append(None)
+    return tuple(parts)
+
+
+def _tasks_payload_memo(show_archived: bool = False) -> dict:
+    """`_tasks_payload` memoized for a couple of seconds, so SSE clients and polling
+    scripts share one build; any store write (db/WAL stamp) or the TTL invalidates.
+    BLOCKING: call via asyncio.to_thread."""
+    def fresh() -> dict | None:
+        hit = _PAYLOAD_MEMO.get(show_archived)
+        if hit and time.time() - hit[0] < _PAYLOAD_TTL_S and hit[1] == _memo_stamp():
+            return hit[2]
+        return None
+
+    got = fresh()
+    if got is not None:
+        return got
+    with _PAYLOAD_LOCK:
+        got = fresh()
+        if got is not None:
+            return got
+        stamp = _memo_stamp()  # taken BEFORE the build: a write mid-build re-invalidates
+        payload = _tasks_payload(show_archived=show_archived)
+        _PAYLOAD_MEMO[show_archived] = (time.time(), stamp, payload)
+        return payload
+
+
 async def api_tasks(req: Request) -> JSONResponse:
-    await asyncio.to_thread(_agy_queue_rows)
-    return JSONResponse(_tasks_payload(show_archived=req.query_params.get("all") == "1",
-                                       fetch_queue=False))
+    return JSONResponse(await asyncio.to_thread(
+        _tasks_payload_memo, req.query_params.get("all") == "1"))
 
 
 async def api_events(req: Request) -> JSONResponse:
@@ -866,13 +911,14 @@ async def api_task_plan(req: Request) -> JSONResponse:
 
 
 async def api_agy_queue(_: Request) -> JSONResponse:
-    """Read-only: ordered agy-handoff queue with file-overlap blocking status."""
-    tasks, events, open_pr_files, issue_labels = await asyncio.to_thread(
-        agy_handoff.queue_inputs)
-    rows = agy_handoff.queue(tasks, events, open_pr_files, issue_labels)
+    """Ordered agy-handoff queue with file-overlap blocking status. Cache read only:
+    the supervisor's refresh loop does the GitHub work (see agy_handoff.refresh_queue_cache)."""
+    ts, rows = agy_handoff.cached_queue()
     n_ready = sum(1 for r in rows if r["status"] == "ready")
     n_blocked = len(rows) - n_ready
-    return JSONResponse({"queue": rows, "ready": n_ready, "blocked": n_blocked})
+    return JSONResponse({"queue": rows, "ready": n_ready, "blocked": n_blocked,
+                         "as_of": ts,
+                         "stale": ts is None or time.time() - ts > agy_handoff.QUEUE_STALE_S})
 
 
 # Live agy progress, posted by the human's own `agy-next` script. Display only: held in
@@ -994,8 +1040,9 @@ async def api_task_stop(req: Request) -> JSONResponse:
     t = store.get_task(tid)
     if not t:
         return JSONResponse({"error": "unknown task"}, status_code=404)
-    if t["state"] == "queued":  # not started: just leave the queue, nothing to cancel
-        if not store.dequeue_task(tid, "stopped-while-queued"):
+    if t["state"] in ("queued", "waiting_agy"):  # not running on a worker: just dequeue
+        reason = "stopped-while-queued" if t["state"] == "queued" else "stopped-while-waiting"
+        if not store.dequeue_task(tid, reason):
             return JSONResponse({"error": "task already started"}, status_code=409)
         await _cleanup_handoff_branch(t)
         return JSONResponse({"ok": True})
@@ -1103,8 +1150,9 @@ async def api_task_archive(req: Request) -> JSONResponse:
             else f"cannot archive from state '{t['state']}'"
         )
         return JSONResponse({"error": msg}, status_code=400)
-    if t["state"] == "queued":  # leave the queue for good so it can never start
-        if not store.dequeue_task(tid, "archived-while-queued"):
+    if t["state"] in ("queued", "waiting_agy"):  # leave play so it can never start
+        reason = "archived-while-queued" if t["state"] == "queued" else "archived-while-waiting"
+        if not store.dequeue_task(tid, reason):
             return JSONResponse({"error": "task already started"}, status_code=409)
         await _cleanup_handoff_branch(t)
         return JSONResponse({"ok": True})
@@ -1150,8 +1198,7 @@ async def api_restart(_: Request) -> JSONResponse:
     and fresh credentials from disk). Refuses while any task is active: an
     in-flight SDK session would be orphaned mid-call, exactly what happened
     tonight requiring a manual worktree inspection + re-queue afterward."""
-    await asyncio.to_thread(_agy_queue_rows)
-    payload = _tasks_payload(fetch_queue=False)
+    payload = await asyncio.to_thread(_tasks_payload)
     if payload["active"] > 0:
         return JSONResponse(
             {"error": f"{payload['active']} task(s) still active — wait for them "
@@ -1168,11 +1215,15 @@ async def sse(req: Request) -> EventSourceResponse:
 
     async def gen():
         while True:
-            await asyncio.to_thread(_agy_queue_rows)
-            yield {"data": json.dumps(_tasks_payload(show_archived=show_archived,
-                                                     fetch_queue=False))}
+            payload = await asyncio.to_thread(_tasks_payload_memo, show_archived)
+            yield {"data": json.dumps(payload)}
             await asyncio.sleep(2)
     return EventSourceResponse(gen())
+
+
+async def api_timing(_: Request) -> JSONResponse:
+    """Read-only: {label: {count, p50_ms, max_ms}} for requests (path:) and steps (step:)."""
+    return JSONResponse(timing_mod.summary())
 
 
 async def api_repos(_: Request) -> JSONResponse:
@@ -1221,14 +1272,71 @@ async def api_dispatch(req: Request) -> JSONResponse:
     return JSONResponse({"id": tid})
 
 
+MIN_RULE_SESSIONS = 2  # a suggestion needs evidence from >=2 distinct sessions
+
+
+def _repo_path_for(name: str) -> str | None:
+    """Clone path for a repo *name*: the clone-root listing, else the repo_path of
+    its most recent task."""
+    from pathlib import Path
+
+    import repos
+    for r in repos.list_repos():
+        if r["name"] == name:
+            return r["path"]
+    for t in store.list_tasks():
+        if t.get("repo") == name and t.get("repo_path") and Path(t["repo_path"]).is_dir():
+            return t["repo_path"]
+    return None
+
+
+def agents_md_brief(rule: str, remove: bool = False, reason: str = "") -> str:
+    import rules
+    line = rules.agents_line(rule)
+    if remove:
+        return (
+            "Edit `AGENTS.md` at the repo root: remove this retired rule and nothing else.\n\n"
+            f"Remove the bullet `{line}` from the `{rules.AGENTS_HEADING}` section. If that "
+            f"leaves the section empty, remove the heading too.\nReason it was retired: "
+            f"{reason}\n\nOnly `AGENTS.md` may change."
+        )
+    return (
+        "Edit `AGENTS.md` at the repo root (create it if missing) to add one captain-approved "
+        "learned rule, and nothing else.\n\n"
+        f"Under the `{rules.AGENTS_HEADING}` section (append the section at the end of the file "
+        f"if it does not exist), add exactly this bullet if it is not already present:\n\n"
+        f"{line}\n\nKeep the change idempotent and leave every other line untouched. "
+        "Only `AGENTS.md` may change."
+    )
+
+
+def _rules_view(repos_: set[str]) -> dict:
+    import rules
+    return {r: rules.budget_status(r) for r in sorted(repos_) if r}
+
+
 async def api_suggestions(_: Request) -> JSONResponse:
     """Pending machine-discovered candidate rules (issue #7) — session_miner.py
     writes these; the board is the only path that turns one into a durable rule
-    (captain-gated, same trust boundary as the old manual promote_rule)."""
-    return JSONResponse({"suggestions": store.list_rule_suggestions(status="pending")})
+    (captain-gated, same trust boundary as the old manual promote_rule). A candidate
+    is surfaced only with evidence from >=2 distinct sessions; each carries its token
+    cost, and `rules` lists every repo's loaded rules with cost + over-budget flag."""
+    import rules
+    out = []
+    for g in store.list_rule_suggestions(status="pending", min_sessions=MIN_RULE_SESSIONS):
+        if rules.is_retired(g["repo"], g["text"]):
+            continue
+        g["tokens"] = rules.estimate_tokens(g["text"])
+        out.append(g)
+    repos_ = {g["repo"] for g in out} | set(rules.known_repos())
+    return JSONResponse({"suggestions": out, "min_sessions": MIN_RULE_SESSIONS,
+                         "rules": _rules_view(repos_)})
 
 
 async def api_suggestion_approve(req: Request) -> JSONResponse:
+    """Approve = a normal coxd task that edits the target repo's AGENTS.md (so the
+    gate and review apply), plus the registry record that feeds future briefs."""
+    import dispatch
     import rules
     sid = int(req.path_params["sid"])
     s = store.get_rule_suggestion(sid)
@@ -1236,9 +1344,46 @@ async def api_suggestion_approve(req: Request) -> JSONResponse:
         return JSONResponse({"error": "unknown suggestion"}, status_code=404)
     if s["status"] != "pending":
         return JSONResponse({"error": f"already {s['status']}"}, status_code=400)
+    if store.suggestion_sessions(s["repo"], s["text"]) < MIN_RULE_SESSIONS:
+        return JSONResponse({"error": f"needs evidence from {MIN_RULE_SESSIONS}+ sessions"},
+                            status_code=400)
+    path = _repo_path_for(s["repo"])
+    if not path:
+        return JSONResponse({"error": f"no clone found for repo {s['repo']!r}"}, status_code=400)
+    try:
+        tid = dispatch.dispatch(path, agents_md_brief(s["text"]), title="Add learned rule to AGENTS.md")
+    except Exception as e:  # noqa: BLE001 - surface dispatch failures to the UI
+        return JSONResponse({"error": f"{type(e).__name__}: {e}"}, status_code=400)
     added = rules.add_rule(s["repo"], s["text"])
     store.decide_rule_suggestion(sid, "approved")
-    return JSONResponse({"ok": True, "added": added})
+    return JSONResponse({"ok": True, "added": added, "task": tid})
+
+
+async def api_rule_retire(req: Request) -> JSONResponse:
+    """Retire a loaded rule (evidence it caused harm or is stale). A reason is
+    required. Also opens a normal task removing it from the repo's AGENTS.md when a
+    clone is known."""
+    import dispatch
+    import rules
+    body = await req.json()
+    repo = str(body.get("repo") or "").strip()
+    rule = str(body.get("rule") or "").strip()
+    reason = str(body.get("reason") or "").strip()
+    if not repo or not rule:
+        return JSONResponse({"error": "repo and rule are required"}, status_code=400)
+    if not reason:
+        return JSONResponse({"error": "a retire reason is required"}, status_code=400)
+    if not rules.retire_rule(repo, rule, reason):
+        return JSONResponse({"error": "no such loaded rule"}, status_code=404)
+    tid = None
+    path = _repo_path_for(repo)
+    if path:
+        try:
+            tid = dispatch.dispatch(path, agents_md_brief(rule, remove=True, reason=reason),
+                                    title="Retire learned rule from AGENTS.md")
+        except Exception:  # noqa: BLE001 - registry retire already took effect
+            tid = None
+    return JSONResponse({"ok": True, "task": tid})
 
 
 async def api_suggestion_reject(req: Request) -> JSONResponse:
@@ -1414,7 +1559,38 @@ class _GuardMiddleware:
         return await self.app(scope, receive, send)
 
 
-app = Starlette(middleware=[Middleware(_GuardMiddleware)], routes=[
+_TASK_PATH_RE = re.compile(r"^/api/task/[^/]+(?=/|$)")
+_REPO_PATH_RE = re.compile(r"^/api/repo/[^/]+(?=/|$)")
+_SUGGESTION_PATH_RE = re.compile(r"^/api/suggestion/[^/]+(?=/|$)")
+
+
+def _path_label(path: str) -> str:
+    """Bounded label for a request path: ids collapsed so the timing summary can't grow."""
+    path = _TASK_PATH_RE.sub("/api/task/{tid}", path)
+    path = _REPO_PATH_RE.sub("/api/repo/{repo}", path)
+    path = _SUGGESTION_PATH_RE.sub("/api/suggestion/{sid}", path)
+    return path if path in _KNOWN_PATHS else "other"
+
+
+class _TimingMiddleware:
+    """One `timing path=<p> ms=<n>` log line + summary sample per HTTP request.
+    Pure ASGI (no body buffering). /events is skipped: an SSE stream is open for hours."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope.get("path") == "/events":
+            return await self.app(scope, receive, send)
+        t0 = time.perf_counter()
+        try:
+            return await self.app(scope, receive, send)
+        finally:
+            path = scope.get("path", "")
+            timing_mod.record("path", _path_label(path), (time.perf_counter() - t0) * 1000.0)
+
+
+app = Starlette(middleware=[Middleware(_TimingMiddleware), Middleware(_GuardMiddleware)], routes=[
     Route("/", index),
     Route("/manifest.webmanifest", manifest),
     Route("/sw.js", service_worker),
@@ -1444,8 +1620,11 @@ app = Starlette(middleware=[Middleware(_GuardMiddleware)], routes=[
     Route("/api/suggestions", api_suggestions),
     Route("/api/suggestion/{sid}/approve", api_suggestion_approve, methods=["POST"]),
     Route("/api/suggestion/{sid}/reject", api_suggestion_reject, methods=["POST"]),
+    Route("/api/rule/retire", api_rule_retire, methods=["POST"]),
+    Route("/api/timing", api_timing),
     Route("/events", sse),
 ])
+_KNOWN_PATHS = {getattr(r, "path", "") for r in app.routes}
 
 _HTML = """<!doctype html><html><head><meta charset=utf-8><title>coxd</title>
 <meta name=viewport content="width=device-width,initial-scale=1">
@@ -1623,7 +1802,7 @@ function applyFilters(tasks,f){return tasks.filter(t=>(f.archived||!t.archived)&
 function filterCounts(tasks,f){const vis=tasks.filter(t=>f.archived||!t.archived),ln=t=>t.lane==='agy'?'agy':'claude',inR=t=>!f.repos.length||f.repos.includes(t.repo),inL=t=>f.lane==='all'||ln(t)===f.lane;const lane={all:0,claude:0,agy:0},repos={};for(const t of vis){if(inR(t)){lane.all++;lane[ln(t)]++}if(inL(t)&&t.repo)repos[t.repo]=(repos[t.repo]||0)+1}return{total:vis.length,shown:vis.filter(t=>inR(t)&&inL(t)).length,lane,repos,needs_you:vis.filter(t=>t.needs_you).length,active:vis.filter(t=>t.active).length}}
 function parseFilters(search){const p=new URLSearchParams(search||''),l=p.get('lane');return{lane:l==='claude'||l==='agy'?l:'all',repos:Array.from(new Set((p.get('repo')||'').split(',').map(x=>x.trim()).filter(Boolean))),archived:p.get('archived')==='1'}}
 function buildQuery(f){const q=[];if(f.lane&&f.lane!=='all')q.push('lane='+encodeURIComponent(f.lane));if(f.repos&&f.repos.length)q.push('repo='+f.repos.map(encodeURIComponent).join(','));if(f.archived)q.push('archived=1');return q.length?'?'+q.join('&'):''}
-function cardKey(t){return JSON.stringify([t.title,t.status_text,t.issue_num,(typeof expanded!=='undefined'&&expanded.has(t.id)),t.lane,t.agy_pickup,t.claude_split,t.claude_total,t.waiting_since&&Math.floor(Date.now()/60000),t.agy_status&&[t.agy_status.ts,Math.floor(Date.now()/10000)],t.state,t.reason,t.archived,t.archived_at,t.archive_kind,t.cost,t.over_budget,t.outcome,t.plan_cost,t.plan_md&&t.plan_md.length,t.models,t.last,t.issue_url,t.resume_at,t.agy_round,t.quota_wait_at,t.timing&&[t.timing.started_at,t.timing.queued_at,t.timing.finished_at,t.timing.in_progress,t.timing.review_rounds,Math.floor((t.timing.paused_quota_s||0)/60)],t.agy_cmd,t.agy_wait,t.agy_usage,t.needs_you,t.choice,t.pr_url,t.deployable,t.merged_at,t.deployed_at,t.last_deploy_at,t.approve_auto,t.automerge_at,t.archivable,t.resumable,t.stage,t.stages,t.active,t.budget,t.repo])}
+function cardKey(t){return JSON.stringify([t.title,t.status_text,t.issue_num,(typeof expanded!=='undefined'&&expanded.has(t.id)),t.lane,t.agy_pickup,t.claude_split,t.claude_total,t.auto_fixed,t.waiting_since&&Math.floor(Date.now()/60000),t.agy_status&&[t.agy_status.ts,Math.floor(Date.now()/10000)],t.state,t.reason,t.archived,t.archived_at,t.archive_kind,t.cost,t.over_budget,t.outcome,t.plan_cost,t.plan_md&&t.plan_md.length,t.models,t.last,t.issue_url,t.resume_at,t.agy_round,t.quota_wait_at,t.timing&&[t.timing.started_at,t.timing.queued_at,t.timing.finished_at,t.timing.in_progress,t.timing.review_rounds,Math.floor((t.timing.paused_quota_s||0)/60)],t.agy_cmd,t.agy_wait,t.agy_usage,t.needs_you,t.choice,t.pr_url,t.deployable,t.merged_at,t.deployed_at,t.last_deploy_at,t.approve_auto,t.automerge_at,t.archivable,t.resumable,t.stage,t.stages,t.active,t.budget,t.repo])}
 function cardBusy(el){const a=document.activeElement;if(a&&el.contains(a)){const n=String(a.tagName||'').toUpperCase();if(n==='INPUT'||n==='TEXTAREA'||n==='SELECT'||a.isContentEditable)return true}const rn=el.querySelector('.rsnote');if(rn&&String(rn.value||'')!=='')return true;const sc=el.querySelector('.spconf');if(sc&&!sc.hidden)return true;if(el.querySelector('.ovm:not([hidden])'))return true;return !!(el.querySelector('.agyb[data-copied]')||el.querySelector('.cidb[data-copied]'))}
 // Inbox view (issue #176): one first-match-wins group per task. pr_ready and waiting_agy are
 // needs_you states server-side but get their own labelled groups; the rest of needs_you is 'needs'.
@@ -1641,13 +1820,14 @@ function primHtml(t,prNum){if(t.archived)return '';if(t.state==='waiting_quota')
 function ovHtml(items){return items.length?'<div class=ovf><button type=button class=ovb aria-haspopup=menu aria-expanded=false aria-label="More actions">⋯</button><div class=ovm role=menu hidden>'+items.join('')+'</div></div>':''}
 function visArch(t){return !t.archived&&t.archivable&&(t.state==='landed'||t.state==='failed')}
 function archBtn(t,menu){return '<button type=button '+(menu?'role=menuitem class=arb':'class="gbtn arb"')+' data-mode=archive data-state="'+esc(t.state)+'" title="Hide this completed task from the board now — same as it aging out on its own, just immediate.">Archive</button>'}
-function actionRow(t){const prNum=prNumOf(t.pr_url),parts=[];const p=primHtml(t,prNum);if(p)parts.push(p);parts.push('<button type=button class="gbtn fb">'+(open.has(t.id)?'Hide':'Events')+'</button>');if(t.plan_md)parts.push('<button type=button class="gbtn planb">'+planL(t)+'</button>');const ov=[];if(!t.archived&&t.deployable)ov.push('<button type=button role=menuitem class=depb data-repo="'+esc(t.repo)+'" title="Build + recreate this repo\\'s containers on the NAS at current main, then run migrations. Human-gated — coxd does the work; watch Events for progress.">Deploy ▸</button>');if(!t.archived&&t.state==='needs_human')ov.push('<button type=button role=menuitem class=rtb data-pr="'+(t.pr_url?'1':'')+'" title="Starts over from the original brief in a fresh worker call — discards this session\\'s context.">Retry from scratch</button>');if(t.archived)ov.push('<button type=button role=menuitem class=arb data-mode=unarchive title="Bring this task back into the normal board view.">Unarchive</button>');else if(t.archivable&&!visArch(t))ov.push(archBtn(t,true));if(!t.archived&&t.active)ov.push('<button type=button role=menuitem class="spb danger" data-pr="'+(t.pr_url?'1':'')+'">Stop</button>');if(visArch(t))parts.push(archBtn(t));const m=ovHtml(ov);if(m)parts.push(m);return '<div class="crow cact">'+parts.join('')+'</div>'}
+function actionRow(t){const prNum=prNumOf(t.pr_url),parts=[];const p=primHtml(t,prNum);if(p)parts.push(p);parts.push('<button type=button class="gbtn fb">'+(open.has(t.id)?'Hide':'Events')+'</button>');if(t.plan_md)parts.push('<button type=button class="gbtn planb">'+planL(t)+'</button>');const ov=[];if(!t.archived&&t.deployable)ov.push('<button type=button role=menuitem class=depb data-repo="'+esc(t.repo)+'" title="Build + recreate this repo\\'s containers on the NAS at current main, then run migrations. Human-gated — coxd does the work; watch Events for progress.">Deploy ▸</button>');if(!t.archived&&t.state==='needs_human')ov.push('<button type=button role=menuitem class=rtb data-pr="'+(t.pr_url?'1':'')+'" title="Starts over from the original brief in a fresh worker call — discards this session\\'s context.">Retry from scratch</button>');if(t.archived)ov.push('<button type=button role=menuitem class=arb data-mode=unarchive title="Bring this task back into the normal board view.">Unarchive</button>');else if(t.archivable&&!visArch(t))ov.push(archBtn(t,true));if(!t.archived&&t.active||!t.archived&&t.state==='waiting_agy')ov.push('<button type=button role=menuitem class="spb danger" data-pr="'+(t.pr_url?'1':'')+'">Stop</button>');if(visArch(t))parts.push(archBtn(t));const m=ovHtml(ov);if(m)parts.push(m);return '<div class="crow cact">'+parts.join('')+'</div>'}
 function closeMenus(root,refocus){for(const ovf of (root||document).querySelectorAll('.ovf')){const b=ovf.querySelector('.ovb'),m=ovf.querySelector('.ovm');if(m&&!m.hidden){m.hidden=true;m.style.right='';m.style.left='';if(b){b.setAttribute('aria-expanded','false');if(refocus)b.focus()}}}}
 document.addEventListener('click',e=>{for(const m of document.querySelectorAll('.ovm:not([hidden])')){const ovf=m.closest('.ovf');if(ovf&&!ovf.contains(e.target))closeMenus(ovf,false)}});
 document.addEventListener('keydown',e=>{if(e.key==='Escape'){const m=document.querySelector('.ovm:not([hidden])');if(m){e.preventDefault();closeMenus(m.closest('.ovf'),true)}}});
 function agyCardHtml(t){let h='';
 if(t.state==='waiting_agy'&&t.agy_cmd){h+='<div class=agybox><code>'+esc(t.agy_cmd)+'</code><button type=button class="agyb pbtn" data-cmd="'+esc(t.agy_cmd)+'">Copy</button></div>'}
 else if(t.state==='waiting_agy'&&t.agy_wait){h+='<div class=agybox><div class=meta>'+esc(t.agy_wait)+'</div></div>'}
+if(t.state==='waiting_agy'&&t.archivable){h+='<div class="crow cact">'+archBtn(t)+'</div>'}
 return h}
 function agyDetailHtml(t){let h='';const sp=t.claude_split;
 if(t.state==='waiting_agy'&&t.agy_status)h+=agyLiveHtml(t.agy_status);
@@ -1657,14 +1837,14 @@ if(t.agy_usage){const u=t.agy_usage;h+='<div class=meta title="≈ API price (pa
 if(t.waiting_since&&t.state==='waiting_agy')h+='<div class=meta>waiting on you '+Math.max(0,Math.floor((Date.now()/1000-t.waiting_since)/60))+'m</div>';
 return h}
 function fmtTime(ts){if(!ts)return'--:--:--';return new Date(ts*1000).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit'})}
-function fmtFindings(fs){if(!fs||!fs.length)return'    (none)';return fs.map(f=>'    - ['+(f.severity||'?')+'/'+(f.pillar||'?')+'] '+(f.file?f.file+(f.line?':'+f.line:'')+' — ':'')+(f.summary||'')).join('\\n')}
+function fmtFindings(fs){if(!fs||!fs.length)return'    (none)';return fs.map(f=>'    - ['+(f.severity||'?')+'/'+(f.pillar||'?')+(f.action?'/'+f.action:'')+'] '+(f.file?f.file+(f.line?':'+f.line:'')+' — ':'')+(f.summary||'')).join('\\n')}
 function feedLine(e,t){
 if(e.kind==='state'){const st=String((e.data||{}).state||'').toUpperCase(),rs=(e.data||{}).reason;return'\\n'+t+'▸ '+st+(rs?' — '+rs:'')}
 if(e.kind==='gate'){const g=e.data||{};if(g.passed)return t+'  ✓ gate passed'+(g.steps?' ('+Object.entries(g.steps).map(([k,v])=>k+':'+v).join(', ')+')':'');
 return t+'  ✕ gate FAILED at '+g.failing+(g.reason?'\\n      reason: '+String(g.reason).slice(0,600).split('\\n').join('\\n      '):'')}
 if(e.kind==='review'){const r=e.data||{};return t+'  review — outcome:'+r.outcome+' verdict:'+r.verdict+'\\n'+fmtFindings(r.findings)}
 if(e.kind==='result'){const r=e.data||{};return t+'    ['+(r.model||'unknown')+'] $'+(typeof r.cost==='number'?r.cost.toFixed(3):'?')+' · '+(r.num_turns==null?'?':r.num_turns)+' turns'}
-if(e.kind==='fix-trigger'){const f=e.data||{};return t+'  → sending back to fix (source: '+f.source+(f['fix-mode']?', fix-mode: '+f['fix-mode']:'')+')\\n'+
+if(e.kind==='fix-trigger'){const f=e.data||{};return t+'  → sending back to fix'+(f.auto?' [AUTO-FIX, owner not paged]':'')+' (source: '+f.source+(f['fix-mode']?', fix-mode: '+f['fix-mode']:'')+')\\n'+
   (f.source==='gate'?'    '+f.failing+': '+String(f.reason||'').slice(0,400).split('\\n').join('\\n    '):fmtFindings(f.findings))}
 return t+'    '+e.kind+' '+JSON.stringify(e.data).slice(0,90)}
 const prevState=new Map();
@@ -1709,8 +1889,8 @@ function sparkHtml(tr){if(!Array.isArray(tr)||!tr.length)return '';const vals=tr
 function phaseBarsHtml(pb){if(!pb||typeof pb!=='object')return '';const PS=['plan','implement','fix','review'];const rows=[];for(const[plab,pd]of[['month',pb.month],['all-time',pb.all_time]]){if(!pd||typeof pd!=='object')continue;for(const ln of['claude','agy']){const d=pd[ln];if(!d||!(d.total>0))continue;const bp=d.by_phase||{};const tip=PS.map(p=>p+' $'+(bp[p]||0).toFixed(2)).join(' · ');const segs=PS.map(p=>{const v=bp[p]||0;return v>0?'<span class="pb-'+p+'" style="width:'+(v/d.total*100).toFixed(1)+'%"></span>':''}).join('');rows.push('<div class=pbar-row title="'+esc(plab+' · '+ln+': '+tip)+'"><span class=pbar-lbl>'+esc(plab+' · '+ln)+' ($'+d.total.toFixed(2)+')</span><span class=pbar>'+segs+'</span></div>')}}if(!rows.length)return '';return rows.join('')+'<div class=pbar-leg>'+PS.map(p=>'<span><i class="pb-'+p+'"></i>'+esc(p)+'</span>').join('')+'</div>'}
 function renderSpend(sp,pb,tr,ag){const el=document.getElementById('mspend'),hasAg=ag&&ag.runs>0;if(!sp&&!hasAg){el.hidden=true;spSig=null;return}el.hidden=false;const sk=JSON.stringify([sp,pb,tr,ag]);if(sk===spSig)return;spSig=sk;const tip=(sp&&sp.unknown_tip)||UNK_TIP;const fmod=o=>Object.entries(o||{}).map(([m,v])=>(m===UNK_LABEL?'<span class=unk-lbl title="'+esc(tip)+'">'+esc(m)+'</span>':esc(m))+' $'+v.toFixed(2)).join(' · ')||'—';const fm=o=>Object.entries(o||{}).map(([m,v])=>esc(m)+' $'+v.toFixed(2)).join(' · ')||'—';var laneSplit='';if(pb&&pb.month&&pb.month.claude&&pb.month.agy){var clTot=pb.month.claude.total||0;var agBp=pb.month.agy.by_phase||{};var agPR=(agBp.plan||0)+(agBp.review||0);laneSplit=' <span class=meta>· claude lane '+esc(usd(clTot))+' · agy lane (plan+review) '+esc(usd(agPR))+'</span>'}let h=sp?'<b>Spend this month</b> $'+(sp.total||0).toFixed(2)+laneSplit+sparkHtml(tr)+'<div class=meta>by model: '+fmod(sp.by_model)+'</div><div class=meta>by phase: '+fm(sp.by_phase)+'</div>'+phaseBarsHtml(pb):'<b>Spend this month</b>'+laneSplit;if(hasAg)h+='<div class=meta title="≈ API price (paid by subscription)">agy (subscription): '+esc(String(ag.runs))+' runs · '+esc(((ag.tokens||0)/1e6).toFixed(2))+' M tokens · ≈'+esc(usd(ag.est_usd))+'</div>';document.getElementById('spendbody').innerHTML=h}
 const OUTCOMES=['success','flawed','blocked','manual'];let ocSig=null;
-function renderOutcomes(oc){const body=document.getElementById('ocbody');if(!body)return;if(!oc||typeof oc!=='object'){body.innerHTML='';ocSig=null;return}const sk=JSON.stringify(oc);if(sk===ocSig)return;ocSig=sk;const usd2=v=>'$'+Number(v).toFixed(2);const cell=c=>{if(!c||!c.count)return'0';let x=String(c.count);if(c.total_cost!=null)x+=' · '+usd2(c.total_cost);if(c.cost_unknown)x+=(c.total_cost!=null?' + ':' · ')+c.cost_unknown+' unknown';return x};const sec=(label,rows)=>{if(!Array.isArray(rows)||!rows.length)return'<h4>'+esc(label)+'</h4><div class=meta>no graded tasks</div>';const trs=rows.map(r=>{const cl=r.classes||{};const cpm=r.cost_per_merged==null?(r.landed&&!r.landed_known?'unknown':'-'):usd2(r.cost_per_merged);return'<tr><td>'+esc(r.repo)+'</td>'+OUTCOMES.map(k=>'<td>'+esc(cell(cl[k]))+'</td>').join('')+'<td>'+esc(String(r.landed||0))+'</td><td>'+esc(cpm)+'</td></tr>'}).join('');return'<h4>'+esc(label)+'</h4><table class="sctbl octbl"><thead><tr><th>Repo</th><th>Success</th><th>Flawed</th><th>Blocked</th><th>Manual</th><th>Landed</th><th>$ / merged PR</th></tr></thead><tbody>'+trs+'</tbody></table>'};body.innerHTML=sec('Outcomes: this month',oc.current)+sec('Outcomes: last month',oc.previous)}
-function renderScorecard(rows){const wrap=document.getElementById('scwrap'),body=document.getElementById('scbody');if(!Array.isArray(rows)||!rows.length){wrap.hidden=true;scSig=null;return}wrap.hidden=false;const sk=JSON.stringify(rows);if(sk===scSig)return;scSig=sk;const pct=(v,p,t)=>v==null?'—':v.toFixed(0)+'%'+(t!=null?' ('+p+'/'+t+')':'');const mon=v=>v==null?'—':'$'+v.toFixed(2);const strk=r=>r.streak_current==null?'—':r.streak_current+'/'+r.streak_best;const trs=rows.map(r=>'<tr'+(r.is_total?' class=sctot':'')+'><td>'+esc(r.repo)+'</td><td>'+esc(r.lane)+'</td><td>'+r.landed+'</td><td>'+r.needs_you+'</td><td>'+esc(pct(r.first_review_pct,r.first_review_passed,r.first_review_total))+'</td><td>'+esc(pct(r.first_gate_pct,r.first_gate_passed,r.first_gate_total))+'</td><td>'+esc(mon(r.median_cost))+'</td><td>'+esc(mon(r.total_cost))+'</td><td>'+esc(strk(r))+'</td></tr>').join('');body.innerHTML='<table class=sctbl><thead><tr><th>Repo</th><th>Lane</th><th>Landed</th><th>Needs you</th><th>1st review</th><th>1st gate</th><th>Median $</th><th>Total $</th><th>Streak</th></tr></thead><tbody>'+trs+'</tbody></table>'}
+function renderOutcomes(oc){const body=document.getElementById('ocbody');if(!body)return;if(!oc||typeof oc!=='object'){body.innerHTML='';ocSig=null;return}const sk=JSON.stringify(oc);if(sk===ocSig)return;ocSig=sk;const usd2=v=>'$'+Number(v).toFixed(2);const cell=c=>{if(!c||!c.count)return'0';let x=String(c.count);if(c.total_cost!=null)x+=' · '+usd2(c.total_cost);if(c.cost_unknown)x+=(c.total_cost!=null?' + ':' · ')+c.cost_unknown+' unknown';return x};const sec=(label,rows)=>{if(!Array.isArray(rows)||!rows.length)return'<h4>'+esc(label)+'</h4><div class=meta>no graded tasks</div>';const trs=rows.map(r=>{const cl=r.classes||{};const pl=r.post_landing||{};const plc=pl.pct==null?'-':Number(pl.pct).toFixed(0)+'% ('+(pl.clean||0)+'/'+(pl.graded||0)+')';const cpm=r.cost_per_merged==null?(r.landed&&!r.landed_known?'unknown':'-'):usd2(r.cost_per_merged);return'<tr><td>'+esc(r.repo)+'</td>'+OUTCOMES.map(k=>'<td>'+esc(cell(cl[k]))+'</td>').join('')+'<td>'+esc(String(r.landed||0))+'</td><td>'+esc(cpm)+'</td><td>'+esc(plc)+'</td></tr>'}).join('');return'<h4>'+esc(label)+'</h4><table class="sctbl octbl"><thead><tr><th>Repo</th><th>Success</th><th>Flawed</th><th>Blocked</th><th>Manual</th><th>Landed</th><th>$ / merged PR</th><th>Clean after 7d</th></tr></thead><tbody>'+trs+'</tbody></table>'};body.innerHTML=sec('Outcomes: this month',oc.current)+sec('Outcomes: last month',oc.previous)}
+function renderScorecard(rows){const wrap=document.getElementById('scwrap'),body=document.getElementById('scbody');if(!Array.isArray(rows)||!rows.length){wrap.hidden=true;scSig=null;return}wrap.hidden=false;const sk=JSON.stringify(rows);if(sk===scSig)return;scSig=sk;const pct=(v,p,t)=>v==null?'—':v.toFixed(0)+'%'+(t!=null?' ('+p+'/'+t+')':'');const mon=v=>v==null?'—':'$'+v.toFixed(2);const strk=r=>r.streak_current==null?'—':r.streak_current+'/'+r.streak_best;const trs=rows.map(r=>'<tr'+(r.is_total?' class=sctot':'')+'><td>'+esc(r.repo)+'</td><td>'+esc(r.lane)+'</td><td>'+r.landed+'</td><td>'+r.needs_you+'</td><td>'+esc(pct(r.first_review_pct,r.first_review_passed,r.first_review_total))+'</td><td>'+esc(pct(r.first_gate_pct,r.first_gate_passed,r.first_gate_total))+'</td><td>'+esc(mon(r.median_cost))+'</td><td>'+esc(mon(r.total_cost))+'</td><td>'+esc(strk(r))+'</td><td>'+esc(pct(r.post_clean_pct,r.post_clean,r.post_graded))+'</td></tr>').join('');body.innerHTML='<table class=sctbl><thead><tr><th>Repo</th><th>Lane</th><th>Landed</th><th>Needs you</th><th>1st review</th><th>1st gate</th><th>Median $</th><th>Total $</th><th>Streak</th><th>Clean after 7d</th></tr></thead><tbody>'+trs+'</tbody></table>'}
 var acSig=null;
 function renderAgyCompare(ac){var sec=document.getElementById('agycmp'),body=document.getElementById('agycmpbody'),hp=document.getElementById('agyhint');if(!sec||!body||!hp)return;if(!ac||typeof ac!=='object'){sec.hidden=true;acSig=null;return}sec.hidden=false;var sk=JSON.stringify(ac);if(sk===acSig)return;acSig=sk;var hint=ac.hint||{};var hText='',hCls='achint-dim';if(hint.state==='ready'){hText=hint.text||('small: '+(hint.approved||0)+'/'+(hint.of||5)+' approved within 1 round, ready for medium');hCls='achint-ok'}else if(hint.state==='not_yet'){hText=hint.text||('small: '+(hint.approved||0)+'/'+(hint.of||5)+' approved within 1 round');hCls='achint-warn'}else{var hn=hint.n!=null?hint.n:0,hneed=hint.need!=null?hint.need:5;hText=hint.text||('small: '+hn+'/'+hneed+' collecting');hCls='achint-dim'}hp.className='pill '+hCls;hp.textContent=hText;var groups=ac.groups||[],byKey={};for(var i=0;i<groups.length;i++){var g=groups[i];if(g)byKey[g.size+':'+g.lane]=g}function fmtPct(v){return v==null?'—':Number(v).toFixed(0)+'%'}function fmtNum1(v){return v==null?'—':Number(v).toFixed(1)}function fmtNum2(v){return v==null?'—':Number(v).toFixed(2)}function fmtUsd(v){return v==null?'—':'$'+Number(v).toFixed(2)}function fmtMin(v){return v==null?'—':Number(v).toFixed(1)+'m'}function fmtSpark(sp){if(!sp||!sp.length)return '—';var out='<span class=acspark>';for(var j=0;j<sp.length;j++){var r=sp[j];var c=r==='approved'?'ac-ok':(r==='needed_fixes'?'ac-fix':'ac-bad');out+='<span class="acdot '+c+'" title="'+esc(r)+'"></span>'}return out+'</span>'}function col(g,v,fn){var fin=g.finished||0;if(v==null)return fin<5?'collecting ('+fin+'/5)':'—';return fn(v)}function colSpark(g){var sp=g.spark;if(sp&&sp.length)return fmtSpark(sp);var fin=g.finished||0;return esc(fin<5?'collecting ('+fin+'/5)':'—')}var sizes=['small','medium'],h='<div class=acgrid>';for(var si=0;si<sizes.length;si++){var sz=sizes[si],cg=byKey[sz+':claude']||{},ag=byKey[sz+':agy']||{};var cCnt=cg.tasks?String(cg.tasks):'—',aCnt=ag.tasks?String(ag.tasks):'—';h+='<div class=acblk><h4>size: '+esc(sz)+'</h4><table class=actbl><thead><tr><th>Metric</th><th>claude</th><th>agy</th></tr></thead><tbody><tr><td>tasks</td><td>'+esc(cCnt)+'</td><td>'+esc(aCnt)+'</td></tr><tr><td>first-pass %</td><td>'+esc(col(cg,cg.first_pass_pct,fmtPct))+'</td><td>'+esc(col(ag,ag.first_pass_pct,fmtPct))+'</td></tr><tr><td>median fix rounds</td><td>'+esc(col(cg,cg.median_fix_rounds,fmtNum1))+'</td><td>'+esc(col(ag,ag.median_fix_rounds,fmtNum1))+'</td></tr><tr><td>crit+major / task</td><td>'+esc(col(cg,cg.crit_major_per_task,fmtNum2))+'</td><td>'+esc(col(ag,ag.crit_major_per_task,fmtNum2))+'</td></tr><tr><td>median Claude $</td><td>'+esc(col(cg,cg.median_claude_usd,fmtUsd))+'</td><td>'+esc(col(ag,ag.median_claude_usd,fmtUsd))+'</td></tr><tr><td>median your minutes</td><td>'+esc(col(cg,cg.median_human_min,fmtMin))+'</td><td>'+esc(col(ag,ag.median_human_min,fmtMin))+'</td></tr><tr><td>recent (last 10)</td><td>'+colSpark(cg)+'</td><td>'+colSpark(ag)+'</td></tr></tbody></table></div>'}h+='</div>';if(ac.unsized){h+='<div class=meta style="margin-top:6px">'+esc(String(ac.unsized))+' unsized task'+(ac.unsized===1?'':'s')+' excluded</div>'}body.innerHTML=h}
 function renderFactory(f){if(!f)return;FACTORY_PAUSED=!!f.paused;document.getElementById('foff').hidden=!f.paused;document.getElementById('pcap').textContent=f.concurrency?' of '+f.concurrency:'';if(f.host)setHost(f.host);document.getElementById('fsw').setAttribute('aria-checked',f.paused?'false':'true');document.getElementById('ftxt').textContent=(f.paused?'OFF — nothing new starts; running tasks finish':'ON — picks up queued work')+(num(f.quota_blocked_until)?' · usage-limit wait until '+clock(f.quota_blocked_until):'')}
@@ -1746,6 +1926,7 @@ const metaParts=[esc(t.repo),issueNum!=null?(t.issue_url?'<a href="'+esc(t.issue
 const prim=!t.archived&&t.state==='waiting_agy'?agyCardHtml(t):!t.archived&&t.choice?agyChoiceHtml(t.choice):(!isExp&&(primHtml(t,prNum)||visArch(t))?'<div class="crow cact">'+primHtml(t,prNum)+(visArch(t)?archBtn(t):'')+'</div>':'');
 h+='<div class="card'+(t.needs_you?' needs':'')+(changed.has(t.id)?' flash':'')+'" id="task-'+esc(t.id)+'" data-id="'+esc(t.id)+'" data-state="'+esc(t.state)+'"><div class=ctop>'+badgeHtml(t)+'<span class="lane '+(t.lane==='agy'?'agy':'')+'">'+(t.lane==='agy'?'AGY':'CLAUDE')+'</span>'+
 (t.outcome&&OUTCOMES.indexOf(t.outcome)>=0?'<span class="pill oc oc-'+t.outcome+'" title="Outcome: '+t.outcome+'">'+t.outcome+'</span>':'')+
+(t.auto_fixed?'<span class="chip" title="review findings the worker fixed without paging you">'+esc(t.auto_fixed+' auto-fixed')+'</span>':'')+
 (t.over_budget?'<span class="chip budget" title="'+esc('Claude cost $'+(t.cost||0).toFixed(2)+' exceeds $'+(t.budget||3).toFixed(2)+' budget')+'">over budget</span>':'')+
 (t.cost?'<span class=cost>'+esc(usd(t.cost))+'</span>':'')+'</div>'+
 '<button type=button class=ctitle aria-expanded="'+(isExp?'true':'false')+'"><span>'+esc(t.title||t.id)+'</span><span class=chev aria-hidden=true>'+(isExp?'▾':'▸')+'</span></button>'+
@@ -1765,7 +1946,7 @@ timingLine(t)+
 (t.pr_url&&(t.archived||t.state!=='pr_ready')?'<div class=meta><a class=cilnk href="'+esc(t.pr_url)+'" target=_blank rel=noopener>Open PR'+(prNum?' #'+esc(prNum):'')+' ↗</a></div>':'')+
 planCardHtml(t)+
 actionRow(t)+
-(!t.archived&&t.active?'<div class="sconf spconf" hidden><span>Stop this task now? Committed work is kept and you can resume with a note later.</span><button type=button class=spno>Cancel</button><button type=button class="spyes danger">Stop task</button></div><span class=spmsg></span>':'')+
+(!t.archived&&t.active||!t.archived&&t.state==='waiting_agy'?'<div class="sconf spconf" hidden><span>Stop this task now? Committed work is kept and you can resume with a note later.</span><button type=button class=spno>Cancel</button><button type=button class="spyes danger">Stop task</button></div><span class=spmsg></span>':'')+
 (!t.archived&&t.deployable?'<span class=depmsg></span>':'')+
 (!t.archived&&t.state==='pr_ready'&&t.resumable?'<div class=retryrow><button type=button class=rsb title="Review found something? Sends your note to the same session; the fix is gated, re-reviewed and pushed to this same PR.">Send fixes with a note</button><input class=rsnote hidden placeholder="what needs fixing?"><button type=button class=rsgo hidden>Go</button><span class=rsmsg></span></div>':'')+
 (!t.archived&&t.approve_auto?'<div class=retryrow><button type=button class=aab data-repo="'+esc(t.repo)+'" title="This repo earned a clean-merge streak. Approving lets coxd merge its PRs without you — only this button enables it.">Approve auto-merge</button><span class=aamsg></span></div>':'')+
@@ -1839,17 +2020,21 @@ function renderFilters(C,F,s){const n=s.archived||0,ls=document.getElementById('
 document.getElementById('lseg').onclick=e=>{const b=e.target.closest('button[data-lane]');if(b)setLane(b.dataset.lane)};document.getElementById('rchips').onclick=e=>{const b=e.target.closest('button');if(!b)return;if(b.dataset.arch)toggleArchived();else if(b.dataset.repo!=null)toggleRepo(b.dataset.repo)};document.getElementById('fclr').onclick=clearFilters;
 window.addEventListener('popstate',()=>{const f=parseFilters(location.search),a=showArchived;LANE=f.lane;REPOS=new Set(f.repos);showArchived=f.archived;sig=null;if(a!==showArchived)connect();else if(LAST)render(LAST)});
 // --- session-mined rule suggestions (issue #7) — captain approves/rejects, never auto-applied ---
-async function loadSuggestions(){try{const d=await(await fetch('/api/suggestions')).json();const list=d.suggestions||[];const sec=document.getElementById('sug'),ul=document.getElementById('suglist');
-if(!list.length){sec.hidden=true;return}sec.hidden=false;
+async function loadSuggestions(){try{const d=await(await fetch('/api/suggestions')).json();const list=d.suggestions||[],rr=d.rules||{};const sec=document.getElementById('sug'),ul=document.getElementById('suglist');
+const rrepos=Object.keys(rr).filter(r=>(rr[r].rules||[]).length);
+if(!list.length&&!rrepos.length){sec.hidden=true;return}sec.hidden=false;
 const byRepo={};for(const s of list){(byRepo[s.repo]=byRepo[s.repo]||[]).push(s)}
-let h='';for(const repo of Object.keys(byRepo).sort()){h+='<div class=meta style="margin-top:8px"><b>'+esc(repo)+'</b></div>';
-for(const s of byRepo[repo]){h+='<div class=card style="padding:10px;margin-top:6px"><div>'+esc(s.text)+'</div>'+
-(s.evidence?'<div class=last style="opacity:.7">"'+esc(s.evidence)+'"</div>':'')+
-'<div class=meta>'+esc(s.source||'')+'</div>'+
-'<div class=retryrow><button class=sug-ok data-id="'+s.id+'">Approve</button><button class=sug-no data-id="'+s.id+'">Reject</button></div></div>'}}
+let h='';for(const repo of [...new Set([...Object.keys(byRepo),...rrepos])].sort()){const b=rr[repo];h+='<div class=meta style="margin-top:8px"><b>'+esc(repo)+'</b>'+(b?' · rules ~'+b.tokens+'/'+b.budget+' tokens'+(b.over_budget?' <b style="color:#f85149">OVER BUDGET</b>':''):'')+'</div>';
+for(const s of (byRepo[repo]||[])){h+='<div class=card style="padding:10px;margin-top:6px"><div>'+esc(s.text)+'</div>'+
+(s.quotes||[]).map(q=>'<div class=last style="opacity:.7">"'+esc(q)+'"</div>').join('')+
+'<div class=meta>'+s.sessions+' sessions · ~'+s.tokens+' tokens · '+esc(s.source||'')+'</div>'+
+'<div class=retryrow><button class=sug-ok data-id="'+s.id+'">Approve</button><button class=sug-no data-id="'+s.id+'">Reject</button></div></div>'}
+for(const r of (b?b.rules:[])){h+='<div class=card style="padding:10px;margin-top:6px"><div>'+esc(r.rule)+'</div><div class=meta>loaded · ~'+r.tokens+' tokens</div>'+
+'<div class=retryrow><button class=rule-retire data-repo="'+esc(repo)+'" data-rule="'+esc(r.rule)+'">Retire</button></div></div>'}}
 ul.innerHTML=h;
 ul.querySelectorAll('.sug-ok').forEach(b=>b.onclick=async()=>{b.disabled=true;try{const r=await(await fetch('/api/suggestion/'+b.dataset.id+'/approve',{method:'POST'})).json();if(r.error){alert(r.error);b.disabled=false}else{loadSuggestions()}}catch(e){alert(e);b.disabled=false}});
 ul.querySelectorAll('.sug-no').forEach(b=>b.onclick=async()=>{b.disabled=true;try{const r=await(await fetch('/api/suggestion/'+b.dataset.id+'/reject',{method:'POST'})).json();if(r.error){alert(r.error);b.disabled=false}else{loadSuggestions()}}catch(e){alert(e);b.disabled=false}});
+ul.querySelectorAll('.rule-retire').forEach(b=>b.onclick=async()=>{const reason=prompt('Why retire this rule? (evidence it caused harm or is stale)');if(!reason||!reason.trim())return;b.disabled=true;try{const r=await(await fetch('/api/rule/retire',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({repo:b.dataset.repo,rule:b.dataset.rule,reason})})).json();if(r.error){alert(r.error);b.disabled=false}else{loadSuggestions()}}catch(e){alert(e);b.disabled=false}});
 }catch(e){}}
 document.getElementById('sugtoggle').onclick=()=>{const l=document.getElementById('suglist');l.hidden=!l.hidden;document.getElementById('sugtoggle').textContent=l.hidden?'Show':'Hide'};
 loadSuggestions();setInterval(loadSuggestions,15000);

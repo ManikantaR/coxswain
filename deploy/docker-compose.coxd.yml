@@ -33,6 +33,7 @@ services:
       COXD_REVIEW_MODEL: ${COXD_REVIEW_MODEL:-}
       COXD_REVIEW_EFFORT: ${COXD_REVIEW_EFFORT:-}
       COXD_CONCURRENCY: ${COXD_CONCURRENCY:-1}   # global cap; one Claude subscription
+      COXD_REPO_PRIORITY: ${COXD_REPO_PRIORITY:-}   # e.g. coxswain,MoneyPulse,aura-tutor (see README); unset = round-robin
       # Declares this isolated, LAN-only container as a sandbox so the claude CLI will
       # run headless as the container's root user. Without it, worker dispatch fails at
       # startup with "Fatal error in message reader". Safe here: the container is isolated.

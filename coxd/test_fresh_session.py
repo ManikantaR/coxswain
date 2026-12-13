@@ -22,7 +22,7 @@ import quota  # noqa: E402
 import store  # noqa: E402
 
 notify.notify_async = lambda *a, **k: None
-gate.diff = lambda wt: "diff"
+gate.diff = lambda wt, base=None, entry=None: "diff"
 gate._base_ref = lambda wt, entry=None: "origin/main"
 sys.modules["ship"] = SimpleNamespace(ship=lambda tid: ("local", None))
 

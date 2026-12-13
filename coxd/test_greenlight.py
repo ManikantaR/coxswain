@@ -55,5 +55,17 @@ h = greenlight.header("RED", ["touches sacred path"],
                        {"severity": "high", "file": "b", "line": 2, "summary": "hi"}])
 check("header ranks high first", h.index("hi") < h.index("lo") and "RED" in h)
 
+# live evidence: None = unchanged; go = unchanged; no-surface/inconclusive keep it off GREEN
+base = greenlight.tier([], "approve", ["backend/x.py"], 10, 2, SACRED)
+check("evidence None unchanged", greenlight.tier([], "approve", ["backend/x.py"], 10, 2, SACRED,
+                                                 evidence=None) == base)
+check("evidence go → GREEN", greenlight.tier([], "approve", ["backend/x.py"], 10, 2, SACRED,
+                                             evidence="go")[0] == "GREEN")
+for _v in ("no-surface", "inconclusive"):
+    t, r = greenlight.tier([], "approve", ["backend/x.py"], 10, 2, SACRED, evidence=_v)
+    check(f"evidence {_v} → AMBER", t == "AMBER" and r == [f"live evidence: {_v}"])
+check("evidence no-go → RED", greenlight.tier([], "approve", ["backend/x.py"], 10, 2, SACRED,
+                                              evidence="no-go")[0] == "RED")
+
 print("\nALL PASS ✓" if all(res) else "\nSOME FAILED ✗")
 sys.exit(0 if all(res) else 1)

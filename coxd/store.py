@@ -23,11 +23,21 @@ def db_path() -> Path:
     return registry.home() / "coxd.sqlite"
 
 
+_SCHEMA_READY: set[tuple[str, int]] = set()  # (db path, inode) already set up in this process
+
+
 def _conn() -> sqlite3.Connection:
     p = db_path()
     p.parent.mkdir(parents=True, exist_ok=True)
     c = sqlite3.connect(p, timeout=30)
     c.row_factory = sqlite3.Row
+    try:  # schema/migrations run once per process per db file, not on every query
+        st = p.stat()
+        key = (str(p), st.st_ino) if st.st_size > 0 else None  # fresh/recreated file: set up
+    except OSError:
+        key = None
+    if key is not None and key in _SCHEMA_READY:
+        return c
     c.execute("PRAGMA journal_mode=WAL")
     c.executescript(
         """
@@ -41,7 +51,7 @@ def _conn() -> sqlite3.Connection:
         CREATE TABLE IF NOT EXISTS rule_suggestions(
             id INTEGER PRIMARY KEY AUTOINCREMENT, repo TEXT, text TEXT,
             source TEXT, evidence TEXT, status TEXT DEFAULT 'pending',
-            created REAL, decided REAL);
+            created REAL, decided REAL, session_id TEXT);
         CREATE TABLE IF NOT EXISTS repo_streaks(
             repo TEXT PRIMARY KEY, clean_streak INTEGER NOT NULL DEFAULT 0,
             best_streak INTEGER NOT NULL DEFAULT 0, updated REAL);
@@ -61,14 +71,23 @@ def _conn() -> sqlite3.Connection:
                      ("intent", "TEXT"), ("resume_at", "REAL"),
                      ("greenlight_tier", "TEXT"), ("greenlight_reasons", "TEXT"),
                      ("lane", "TEXT"), ("plan_md", "TEXT"), ("base_sha", "TEXT"),
-                     ("size", "TEXT"), ("title", "TEXT")):
+                     ("size", "TEXT"), ("title", "TEXT"),
+                     ("post_grade", "TEXT"), ("post_grade_reason", "TEXT"),
+                     ("post_graded_at", "REAL")):
         if col not in have:
             c.execute(f"ALTER TABLE tasks ADD COLUMN {col} {ddl}")
+    have_sugg = {r[1] for r in c.execute("PRAGMA table_info(rule_suggestions)")}
+    if "session_id" not in have_sugg:
+        c.execute("ALTER TABLE rule_suggestions ADD COLUMN session_id TEXT")
     have_streaks = {r[1] for r in c.execute("PRAGMA table_info(repo_streaks)")}
     if "best_streak" not in have_streaks:
         c.execute("ALTER TABLE repo_streaks ADD COLUMN best_streak INTEGER NOT NULL DEFAULT 0")
     backfill_ledger(c)
     backfill_best_streaks(c)
+    try:
+        _SCHEMA_READY.add((str(p), p.stat().st_ino))
+    except OSError:
+        pass
     return c
 
 
@@ -358,6 +377,31 @@ def approve_auto_merge(repo: str) -> bool:
     return registry.approve_auto_merge(repo)
 
 
+def set_post_grade(task_id: str, grade: str, reason: str, ts: float | None = None,
+                   reset_repo: str | None = None) -> bool:
+    """Record the 7-day post-landing grade (reverted / follow-up-fix / clean) on the task
+    plus a `post-landing-grade` event, in one transaction. Idempotent: returns False and
+    changes nothing if the task is already graded (or does not exist). With `reset_repo`
+    the repo's clean streak is zeroed in the same transaction (best_streak is kept)."""
+    ts = time.time() if ts is None else ts
+    with _conn() as c:
+        cur = c.execute(
+            "UPDATE tasks SET post_grade=?, post_grade_reason=?, post_graded_at=? "
+            "WHERE id=? AND post_grade IS NULL", (grade, reason, ts, task_id))
+        if cur.rowcount != 1:
+            return False
+        c.execute("INSERT INTO events(task_id,ts,kind,data) VALUES(?,?,?,?)",
+                  (task_id, ts, "post-landing-grade",
+                   json.dumps({"grade": grade, "reason": reason,
+                               "streak_reset": reset_repo is not None})))
+        if reset_repo is not None:
+            c.execute(
+                "INSERT INTO repo_streaks(repo,clean_streak,best_streak,updated) "
+                "VALUES(?,0,0,?) ON CONFLICT(repo) DO UPDATE SET clean_streak=0, "
+                "updated=excluded.updated", (reset_repo, ts))
+    return True
+
+
 def reset_streak(repo: str) -> None:
     """Zero the repo's current clean streak; best_streak is history and is kept."""
     with _conn() as c:
@@ -513,11 +557,30 @@ def list_tasks() -> list[dict]:
         return [dict(r) for r in c.execute("SELECT * FROM tasks ORDER BY created DESC")]
 
 
+def repo_priority() -> list[str]:
+    """Repo names from COXD_REPO_PRIORITY (comma-separated, highest priority first).
+    Read on every call; blanks are ignored and duplicates keep their first position."""
+    seen: dict[str, None] = {}
+    for p in os.environ.get("COXD_REPO_PRIORITY", "").split(","):
+        if p.strip():
+            seen.setdefault(p.strip(), None)
+    return list(seen)
+
+
 def queued_tasks() -> list[dict]:
+    """Return unarchived queued tasks ordered by COXD_REPO_PRIORITY, then age.
+
+    Unlisted repos follow listed ones in created order; empty/unset keeps created
+    order. The scheduler's `supervisor.fair_order` honours the same priority.
+    """
     with _conn() as c:
-        return [dict(r) for r in
+        rows = [dict(r) for r in
                 c.execute("SELECT * FROM tasks WHERE state='queued' "
                           "AND archived_at IS NULL ORDER BY created")]
+    rank = {name: i for i, name in enumerate(repo_priority())}
+    if not rank:
+        return rows
+    return sorted(rows, key=lambda t: (rank.get(t["repo"], len(rank)), t["created"]))
 
 
 def issue_ref(brief: str | None) -> tuple[str, int] | None:
@@ -563,9 +626,11 @@ def supersede_task(task_id: str, reason: str, by: str | None = None) -> bool:
 
 
 def dequeue_task(task_id: str, reason: str) -> bool:
-    """Remove a still-queued task from the queue (it never started): state
-    failed/`reason`, archived. Returns False if it is no longer queued."""
-    if not cas_state(task_id, "queued", "failed", reason):
+    """Remove a queued or waiting_agy task from play: state failed/`reason`,
+    archived. Returns False if it is no longer queued or waiting_agy."""
+    ok = (cas_state(task_id, "queued", "failed", reason)
+          or cas_state(task_id, "waiting_agy", "failed", reason))
+    if not ok:
         return False
     archive_task(task_id)
     return True
@@ -594,28 +659,106 @@ def events(task_id: str, after_seq: int = 0) -> list[dict]:
             for r in rows]
 
 
-def add_rule_suggestion(repo: str, text: str, source: str, evidence: str = "") -> int:
+def events_for(task_ids: list[str]) -> dict[str, list[dict]]:
+    """Bulk `events()`: {task_id: [event, ...]} in seq order, one query per 500 ids
+    instead of one connection per task. Every requested id is present (maybe [])."""
+    out: dict[str, list[dict]] = {tid: [] for tid in task_ids}
+    ids = list(out)
+    with _conn() as c:
+        for i in range(0, len(ids), 500):
+            chunk = ids[i:i + 500]
+            marks = ",".join("?" * len(chunk))
+            for r in c.execute(
+                f"SELECT seq,task_id,ts,kind,data FROM events WHERE task_id IN ({marks}) "
+                "ORDER BY seq", chunk):
+                out[r["task_id"]].append({"seq": r["seq"], "ts": r["ts"], "kind": r["kind"],
+                                          "data": json.loads(r["data"])})
+    return out
+
+
+def data_stamp() -> tuple:
+    """Cheap change marker for the db (mtime+size of the file and its WAL): differs
+    after any write. Used to memoize read-only board payloads. Never raises."""
+    p = db_path()
+    out: list[tuple[int, int]] = []
+    for f in (p, p.with_name(p.name + "-wal")):
+        try:
+            st = f.stat()
+            out.append((st.st_mtime_ns, st.st_size))
+        except OSError:
+            out.append((0, 0))
+    return tuple(out)
+
+
+def add_rule_suggestion(repo: str, text: str, source: str, evidence: str = "",
+                        session_id: str = "") -> int:
     """Record a machine-discovered candidate rule (pending captain review). Never
-    auto-applied — the board approves/rejects (see rules.py's add_rule)."""
+    auto-applied — the board approves/rejects (see rules.py's add_rule).
+    *session_id* names the transcript session the evidence came from; a suggestion
+    only reaches the captain once >=2 distinct sessions back the same rule text."""
     with _conn() as c:
         cur = c.execute(
-            "INSERT INTO rule_suggestions(repo,text,source,evidence,status,created) "
-            "VALUES(?,?,?,?,'pending',?)",
-            (repo, text, source, evidence, time.time()),
+            "INSERT INTO rule_suggestions(repo,text,source,evidence,status,created,session_id) "
+            "VALUES(?,?,?,?,'pending',?,?)",
+            (repo, text, source, evidence, time.time(), session_id or None),
         )
         return cur.lastrowid
 
 
-def list_rule_suggestions(status: str = "pending") -> list[dict]:
+def _norm_text(text: str) -> str:
+    return " ".join((text or "").split()).casefold()
+
+
+def _row_session(r: dict) -> str:
+    """The evidence row's session: the stored id, else derived from the legacy
+    `source` tag ('session:<file>#L12' / 'session-deep:<file>') so old rows count
+    once per transcript instead of being dropped."""
+    if r.get("session_id"):
+        return r["session_id"]
+    src = (r.get("source") or "").split("#", 1)[0]
+    name = src.split(":", 1)[1] if ":" in src else src
+    return name.rsplit(".", 1)[0] if name.endswith(".jsonl") else name
+
+
+def list_rule_suggestions(status: str = "pending", min_sessions: int = 1) -> list[dict]:
+    """Suggestions grouped by (repo, normalized text) — one entry per candidate rule,
+    newest first. Each carries `ids` (every evidence row), `sessions` (distinct session
+    count) and `quotes` (short evidence quotes, one per distinct quote). Groups backed
+    by fewer than *min_sessions* distinct sessions are held back."""
     with _conn() as c:
         if status:
             rows = c.execute(
-                "SELECT * FROM rule_suggestions WHERE status=? ORDER BY created DESC",
+                "SELECT * FROM rule_suggestions WHERE status=? ORDER BY created DESC, id DESC",
                 (status,),
             ).fetchall()
         else:
-            rows = c.execute("SELECT * FROM rule_suggestions ORDER BY created DESC").fetchall()
-    return [dict(r) for r in rows]
+            rows = c.execute(
+                "SELECT * FROM rule_suggestions ORDER BY created DESC, id DESC").fetchall()
+    groups: dict[tuple[str, str], dict] = {}
+    for r in map(dict, rows):
+        key = (r["repo"], _norm_text(r["text"]))
+        g = groups.get(key)
+        if g is None:
+            g = groups[key] = {**r, "ids": [], "_sessions": set(), "quotes": []}
+        g["ids"].append(r["id"])
+        g["_sessions"].add(_row_session(r))
+        q = (r.get("evidence") or "").strip()
+        if q and q not in g["quotes"]:
+            g["quotes"].append(q)
+    out = []
+    for g in groups.values():
+        sess = g.pop("_sessions")
+        g["sessions"] = len(sess)
+        if g["sessions"] >= min_sessions:
+            out.append(g)
+    return out
+
+
+def suggestion_sessions(repo: str, text: str) -> int:
+    """Distinct sessions backing the (repo, text) candidate across all statuses."""
+    key = _norm_text(text)
+    return max((g["sessions"] for g in list_rule_suggestions(status="")
+                if g["repo"] == repo and _norm_text(g["text"]) == key), default=0)
 
 
 def get_rule_suggestion(sid: int) -> dict | None:
@@ -626,10 +769,19 @@ def get_rule_suggestion(sid: int) -> dict | None:
 
 def decide_rule_suggestion(sid: int, status: str) -> None:
     """status is 'approved' or 'rejected' — rejected rows are kept for audit and
-    never resurfaced (status filter in list_rule_suggestions excludes them)."""
+    never resurfaced (status filter in list_rule_suggestions excludes them). The
+    decision covers every pending evidence row for the same (repo, text) candidate."""
     with _conn() as c:
-        c.execute("UPDATE rule_suggestions SET status=?, decided=? WHERE id=?",
-                  (status, time.time(), sid))
+        r = c.execute("SELECT repo,text FROM rule_suggestions WHERE id=?", (sid,)).fetchone()
+        ids = {sid}
+        if r:
+            key = _norm_text(r["text"])
+            for o in c.execute("SELECT id,text FROM rule_suggestions WHERE repo=? AND "
+                               "status='pending'", (r["repo"],)):
+                if _norm_text(o["text"]) == key:
+                    ids.add(o["id"])
+        c.executemany("UPDATE rule_suggestions SET status=?, decided=? WHERE id=?",
+                      [(status, time.time(), i) for i in ids])
 
 
 # Terminal, resolved states eligible for silent age-based archiving (see board.py).

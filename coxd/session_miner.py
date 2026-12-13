@@ -31,6 +31,7 @@ import re
 import time
 from pathlib import Path
 
+import pii
 import registry
 import store
 
@@ -45,6 +46,34 @@ _CORRECTION_RE = re.compile(
 
 _STATE_FILE_NAME = "session_miner_state.json"
 _MAX_EVIDENCE = 240
+
+
+_EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+_URL_RE = re.compile(r"https?://\S+")
+_DIGITS_RE = re.compile(r"(?<!\w)\d(?:[ -]?\d){5,}(?!\w)")  # 6+ digit runs (ids, cards, phones)
+
+
+def scrub_quote(text: str, limit: int = _MAX_EVIDENCE) -> str:
+    """Short, personal-data-free evidence quote: secrets, emails, URLs, long digit runs
+    and the operator's PII denylist terms are redacted, then the quote is capped."""
+    t = " ".join((text or "").split())
+    for rx in pii._SECRET_RES:
+        t = rx.sub("[redacted]", t)
+    t = _EMAIL_RE.sub("[email]", t)
+    t = _URL_RE.sub("[url]", t)
+    t = _DIGITS_RE.sub("[number]", t)
+    try:
+        terms, _ = pii.load_denylist()
+    except OSError:
+        terms = []
+    for term in terms:
+        t = re.sub(r"(?<!\w)" + re.escape(term) + r"(?!\w)", "[redacted]", t, flags=re.I)
+    return t[:limit]
+
+
+def session_id_of(path: Path) -> str:
+    """Stable id of a transcript session: the transcript file stem."""
+    return path.stem
 
 
 def state_path() -> Path:
@@ -122,12 +151,13 @@ def scan_lightweight(since_ts: float) -> list[dict]:
                     text = _user_text(entry)
                     if not text or not _CORRECTION_RE.search(text):
                         continue
-                    excerpt = " ".join(text.split())[:_MAX_EVIDENCE]
+                    excerpt = scrub_quote(text)
                     found.append({
                         "repo": repo,
                         "text": f"Candidate (unreviewed) — user corrected the model: {excerpt}",
                         "source": f"session:{path.name}#L{lineno}",
                         "evidence": excerpt,
+                        "session_id": session_id_of(path),
                     })
         except OSError:
             continue
@@ -143,7 +173,8 @@ def run_lightweight(since: float | None = None) -> int:
     now = time.time()
     suggestions = scan_lightweight(start)
     for s in suggestions:
-        store.add_rule_suggestion(s["repo"], s["text"], s["source"], s["evidence"])
+        store.add_rule_suggestion(s["repo"], s["text"], s["source"], s["evidence"],
+                                  session_id=s.get("session_id", ""))
     state["last_since"] = now
     _save_state(state)
     return len(suggestions)
@@ -247,11 +278,12 @@ async def run_deep(model: str | None = None, limit_files: int = 5) -> int:
             continue
         for r in data.get("rules") or []:
             repo = str(r.get("repo") or repo_guess).strip() or repo_guess
-            rtext = str(r.get("text") or "").strip()
-            quote = str(r.get("quote") or "")[:_MAX_EVIDENCE]
+            rtext = scrub_quote(str(r.get("text") or ""), limit=400)
+            quote = scrub_quote(str(r.get("quote") or ""))
             if not rtext:
                 continue
-            store.add_rule_suggestion(repo, rtext, f"session-deep:{path.name}", quote)
+            store.add_rule_suggestion(repo, rtext, f"session-deep:{path.name}", quote,
+                                      session_id=session_id_of(path))
             written += 1
     state["last_deep"] = now
     _save_state(state)

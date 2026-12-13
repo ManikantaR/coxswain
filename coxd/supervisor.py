@@ -21,6 +21,7 @@ import factory
 import intake
 import landed
 import loop
+import postgrade
 import prune
 import quota
 import rebase
@@ -34,6 +35,7 @@ import watchdog
 _CLEANUP_INTERVAL_S = 60
 _PRUNE_INTERVAL_S = 86400
 _AUTO_ARCHIVE_INTERVAL_S = 900
+_POST_GRADE_INTERVAL_S = 86400
 
 # Populated by `_runner`, read by `cancel()` — lets the board stop an in-flight
 # task (kill its asyncio.Task, which propagates a CancelledError into whatever
@@ -197,10 +199,29 @@ def _auto_retry_scan(worker_model: str, review_model: str, effort: str,
 _last_started_repo: str | None = None
 
 
-def fair_order(tasks: list[dict], after_repo: str | None = None) -> list[dict]:
+def fair_order(tasks: list[dict], after_repo: str | None = None,
+               priority: list[str] | None = None) -> list[dict]:
     """Round-robin across repos (oldest-first within a repo) instead of globally
     oldest-first, so one busy repo can't starve the others. Rotation starts at the
-    repo after `after_repo` (the one most recently started)."""
+    repo after `after_repo` (the one most recently started).
+
+    `priority` (default: COXD_REPO_PRIORITY) layers strict tiers on top: each listed
+    repo is its own tier, served before later-listed ones and before all unlisted
+    repos; the unlisted repos form the last tier and share the round-robin. So a
+    listed repo's backlog runs ahead of the rest, and fairness applies among peers."""
+    if priority is None:
+        priority = store.repo_priority()
+    rank = {name: i for i, name in enumerate(priority)}
+    tiers: dict[int, list[dict]] = {}
+    for t in tasks:
+        tiers.setdefault(rank.get(t.get("repo"), len(rank)), []).append(t)
+    out: list[dict] = []
+    for r in sorted(tiers):
+        out.extend(_round_robin(tiers[r], after_repo))
+    return out
+
+
+def _round_robin(tasks: list[dict], after_repo: str | None) -> list[dict]:
     groups: dict[str | None, list[dict]] = {}
     for t in tasks:
         groups.setdefault(t.get("repo"), []).append(t)
@@ -320,6 +341,21 @@ async def _cleanup_loop(concurrency: int = 2) -> None:
         await asyncio.sleep(_CLEANUP_INTERVAL_S)
 
 
+_AGY_QUEUE_INTERVAL_S = 10.0
+
+
+async def _agy_queue_loop() -> None:
+    """Keep the agy queue cache the board reads warm. All the GitHub calls behind
+    GET /api/agy/queue and the Next-Up strip happen here, off the request path.
+    A failing pass must not take down the supervisor."""
+    while True:
+        try:
+            await asyncio.to_thread(agy_handoff.refresh_queue_cache)
+        except Exception as e:  # noqa: BLE001 - log and keep polling, never die
+            print(f"agy queue refresh failed: {type(e).__name__}")
+        await asyncio.sleep(_AGY_QUEUE_INTERVAL_S)
+
+
 async def _prune_loop() -> None:
     """Prune worktrees of old terminal tasks on startup (non-blocking) and daily.
     First iteration runs immediately in the gather so the board API stays fast."""
@@ -329,6 +365,16 @@ async def _prune_loop() -> None:
         except Exception as e:  # noqa: BLE001 - log and keep polling, never die
             print(f"worktree prune pass failed: {e}")
         await asyncio.sleep(_PRUNE_INTERVAL_S)
+
+
+async def _post_grade_loop() -> None:
+    """Daily: grade tasks that landed 7+ days ago (reverted / follow-up-fix / clean)."""
+    while True:
+        try:
+            await asyncio.to_thread(postgrade.sweep)
+        except Exception as e:  # noqa: BLE001 - log and keep polling, never die
+            print(f"post-landing grade pass failed: {type(e).__name__}")
+        await asyncio.sleep(_POST_GRADE_INTERVAL_S)
 
 
 async def _auto_archive_loop() -> None:
@@ -372,7 +418,9 @@ async def serve(host: str | None = None, port: int = 8791, concurrency: int = 2,
     await asyncio.gather(server.serve(),
                          _runner(concurrency, worker_model, review_model, effort),
                          _cleanup_loop(concurrency),
+                         _agy_queue_loop(),
                          _prune_loop(),
                          _auto_archive_loop(),
+                         _post_grade_loop(),
                          watchdog.run(),
                          intake.run())

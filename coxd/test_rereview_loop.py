@@ -23,6 +23,7 @@ shipped: list[str] = []
 heads = iter(f"{i:040x}" for i in range(1, 100))
 gate.run_gate = lambda wt, entry: {"passed": True, "steps": {"test": "ok"}}  # type: ignore
 gate.head_sha = lambda wt: next(heads)  # type: ignore
+gate.changed_files = lambda wt, entry=None: {"x"}  # type: ignore
 gate.review_diff = lambda wt, entry=None, base=None, budget=0: "FULL_DIFF"  # type: ignore
 gate.rereview_input = lambda wt, entry, since, prev, budget=0: (  # type: ignore
     f"DELTA since={since} prev={prev[0]['message']}")
@@ -45,7 +46,9 @@ def run(tid, verdicts):
         calls.append((diff, model, effort))
         return SimpleNamespace(outcome="reviewed", verdict=next(seq), cost=0.0,
                                quota_reset_at=None,
-                               findings=[{"severity": "high", "message": f"F{len(calls)}"}])
+                               findings=[{"severity": "high", "pillar": "correctness",
+                                          "file": "x", "action": "auto-fix",
+                                          "message": f"F{len(calls)}"}])
 
     lane.review = fake_review  # type: ignore
     store.create_task(tid, "example", "brief", "/wt", repo_path="/repo/example")

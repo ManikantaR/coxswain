@@ -20,6 +20,7 @@ from pathlib import Path
 import envscrub
 import quota
 import sandbox
+import stophook
 from claude_agent_sdk import (
     AssistantMessage,
     ClaudeAgentOptions,
@@ -269,21 +270,34 @@ def result_payload(result, model: str, with_usage: bool = True) -> dict:
 # in the coxd process) pushes and opens PRs. A worker holding GH_TOKEN could `gh pr
 # merge` or push main, and the text-matching boundary hook is easy to route around.
 # See envscrub.py.
+def worker_hooks(worktree: Path, boundary, emit: Emit, stop_entry: dict | None) -> dict:
+    hooks: dict = {"PreToolUse": [
+        HookMatcher(matcher="Bash", hooks=[boundary]),
+        HookMatcher(matcher="Write", hooks=[boundary]),
+        HookMatcher(matcher="Edit", hooks=[boundary]),
+    ]}
+    if stophook.enabled(stop_entry):
+        hooks["Stop"] = [HookMatcher(
+            hooks=[stophook.make_stop_hook(worktree, stop_entry, emit)],
+            timeout=stophook.HOOK_TIMEOUT_S)]
+    return hooks
+
+
 async def run_worker(worktree: Path, prompt: str, model: str, emit: Emit,
                      resume: str | None = None, effort: str = "medium",
                      task_budget_tokens: int | None = _WORKER_TASK_BUDGET_TOKENS,
-                     max_budget_usd: float | None = _WORKER_MAX_BUDGET_USD) -> WorkerResult:
-    """Implement (or fix, if `resume` is set) in the worktree. No push allowed."""
+                     max_budget_usd: float | None = _WORKER_MAX_BUDGET_USD,
+                     stop_entry: dict | None = None) -> WorkerResult:
+    """Implement (or fix, if `resume` is set) in the worktree. No push allowed.
+
+    `stop_entry` (the repo's registry entry) enables the Stop-hook done-check (stophook.py)
+    unless the repo set `stop_hook: false`."""
     boundary = _make_boundary_hook(worktree)
     options = ClaudeAgentOptions(
         model=model, cwd=str(worktree), effort=effort,
         allowed_tools=["Bash", "Write", "Read", "Edit", "Glob", "Grep"],
         disallowed_tools=_WORKER_DENY,
-        hooks={"PreToolUse": [
-            HookMatcher(matcher="Bash", hooks=[boundary]),
-            HookMatcher(matcher="Write", hooks=[boundary]),
-            HookMatcher(matcher="Edit", hooks=[boundary]),
-        ]},
+        hooks=worker_hooks(worktree, boundary, emit, stop_entry),
         permission_mode="bypassPermissions",
         env=envscrub.sdk_blanking(), cli_path=sandbox.cli_path(),
         resume=resume, max_turns=100,
@@ -331,6 +345,14 @@ _CRITERIA = (
     "(removed/loosened assertions, skips, raised timeouts, deleted tests, rewritten "
     "snapshots); its `[green-but-wrong:...]` findings are authoritative — you cannot clear "
     "them, but do flag any other such weakening you see.\n"
+    "\nTriage EVERY finding with `action` (decides whether the owner is paged):\n"
+    "- `auto-fix`: ONLY a high-severity correctness defect in a file that is already in "
+    "this diff, with an unambiguous fix the worker can make without a product/design "
+    "decision.\n"
+    "- `ask-user`: anything else that needs a person's call (security, contract/migration, "
+    "design trade-offs, files outside the diff, med/low severity, unclear fix). When in "
+    "doubt use `ask-user`.\n"
+    "- `no-op`: advisory/informational; nothing to do.\n"
     "\nYou can Read/Grep/Glob the checked-out worktree (read-only; secrets and paths outside "
     "it are refused). Open the code before reporting:\n"
     "- A finding about anything outside the diff (dependency wiring, an enum or migration "
@@ -368,6 +390,8 @@ _REVIEW_SCHEMA = {
                     "summary": {"type": "string"},
                     "file": {"type": "string"},
                     "line": {"type": "integer"},
+                    # NOT required: a missing/invalid value is treated as ask-user.
+                    "action": {"type": "string", "enum": ["auto-fix", "ask-user", "no-op"]},
                 },
                 "required": ["severity", "summary"],
             },

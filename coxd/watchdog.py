@@ -78,13 +78,16 @@ def summary_text(now: float | None = None, since: float | None = None) -> str:
         running = [t for t in rt if t["state"] in _ACTIVE]
         waiting = [t for t in rt if t["state"] == "waiting_quota"]
         landed = [t for t in rt if t["state"] == "landed" and (t.get("updated") or 0) >= day_ago]
-        deploys, tiers = [], []
+        deploys, tiers, autofixed = [], [], 0
         for t in rt:
             for e in store.events(t["id"]):
                 if e["ts"] < since:
                     continue
                 if e["kind"] == "deployed":
                     deploys.append(e["ts"])
+                elif e["kind"] == "auto-fix":
+                    c = (e.get("data") or {}).get("count")
+                    autofixed += c if isinstance(c, int) and c > 0 else 0
                 elif e["kind"] == "greenlight":
                     tiers.append((e["ts"], t["id"], (e.get("data") or {}).get("tier")))
         sec = []
@@ -106,6 +109,9 @@ def summary_text(now: float | None = None, since: float | None = None) -> str:
         if deploys:
             sec.append(f"Deploys since last digest: {len(deploys)}, latest "
                        + time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(max(deploys))))
+        if autofixed:
+            sec.append(f"Review findings auto-fixed since last digest: {autofixed} "
+                       "(owner not paged)")
         if tiers:
             sec.append("Merge-level changes since last digest: "
                        + ", ".join(f"{i} → {tier or 'n/a'}" for _, i, tier in sorted(tiers)))

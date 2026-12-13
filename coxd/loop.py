@@ -15,11 +15,13 @@ from pathlib import Path
 
 import agy_handoff
 import autofix
+import evidence
 import gate
 import lane
 import notify
 import quota
 import registry
+import review_actions
 import roles
 import sandbox
 import store
@@ -209,7 +211,7 @@ async def run_task(task_id: str, worker_model: str | None = None,
         emit("config", cfg)
     wr = await lane.run_worker(wt, registry.data_guard_brief(reg, _with_plan(brief, plan_md)),
                                worker_model, emit,
-                               effort=cfg["worker_effort"])
+                               effort=cfg["worker_effort"], stop_entry=reg)
     store.set_session(task_id, wr.session_id)
     store.add_cost(task_id, wr.cost)
     store.set_summary(task_id, wr.summary)
@@ -275,6 +277,20 @@ def _review_cap_stop(task_id: str, emit, findings: list | None = None) -> str:
     return _terminal(task_id, "needs_human", "review-cap")
 
 
+async def _triage_findings(wt: Path, entry: dict | None, findings: list) -> list[dict]:
+    """Stamp each finding with a valid `action` (see review_actions); fails closed."""
+    files = await asyncio.to_thread(gate.changed_files, wt, entry)
+    return review_actions.normalize(findings, files)
+
+
+def _auto_feedback(emit, findings: list[dict]) -> tuple[list[dict], str]:
+    """The auto-fix subset + the worker feedback for it; marks them on the event log."""
+    fix_list = review_actions.autofix_list(findings)
+    emit("auto-fix", {"count": len(fix_list), "findings": fix_list})
+    return fix_list, ("Address these review findings, then re-run tests and commit "
+                      "(do not push):\n" + str(fix_list))
+
+
 async def _autofix(task_id: str, wt: Path, entry: dict, emit) -> None:
     """Free pre-gate formatter/linter fixes, committed before the gate so a format-only
     failure never costs a Claude round. Never counts as a fix round."""
@@ -305,7 +321,18 @@ async def _green_guard(task_id: str, wt: Path, r):
         t = store.get_task(task_id) or {}
         reg = registry.load(t.get("repo")) if t.get("repo") else None
         full = await asyncio.to_thread(gate.diff, wt, None, reg)
-        return weakened_tests.apply(r, full, t.get("intent") or t.get("brief") or "")
+        notes = [str((e.get("data") or {}).get("note") or "") for e in store.events(task_id)
+                 if e.get("kind") == "resume-request"]
+        waived: list[dict] = []
+        out = weakened_tests.apply(r, full, t.get("intent") or t.get("brief") or "",
+                                   waivers=weakened_tests.parse_waivers(notes),
+                                   waived_out=waived)
+        for w in waived:
+            rule = (weakened_tests._finding_key(w) or ("", "", 0))[0]
+            store.append_event(task_id, "green-waiver", {
+                "rule": rule, "file": w.get("file"), "line": w.get("line"),
+                "summary": str(w.get("summary", ""))[:200]})
+        return out
     except Exception as e:  # never let the guard take down a review
         store.append_event(task_id, "green-guard-error", {"err": str(e)[:200]})
         return r
@@ -370,6 +397,19 @@ async def _ensure_commits(task_id: str, wt: Path, worker_model: str, emit,
     return _terminal(task_id, "needs_human", "no-changes")
 
 
+async def _evidence(task_id: str, wt: Path, entry: dict, emit) -> None:
+    """Live-evidence step: drive the change on demo data and record the verdict. No-op for
+    a repo without an `evidence` entry; never fails the task (any error → inconclusive)."""
+    if evidence.evidence_cmd(entry) is None:
+        return
+    try:
+        ev = await asyncio.to_thread(evidence.run_evidence, wt, entry)
+    except Exception as e:  # noqa: BLE001
+        ev = {"verdict": "inconclusive", "artifacts": [], "command": evidence.evidence_cmd(entry),
+              "log_tail": f"[evidence step error: {type(e).__name__}]"}
+    emit("evidence", ev)
+
+
 async def _gate_review_ship(task_id: str, wt: Path, repo: str, entry: dict,
                             worker_model: str, review_model: str, effort: str,
                             emit, review_effort: str = "medium",
@@ -414,6 +454,8 @@ async def _gate_review_ship(task_id: str, wt: Path, repo: str, entry: dict,
             store.set_gate_steps(task_id, g.get("steps"), g.get("test_output"))
             break
 
+    await _evidence(task_id, wt, entry, emit)
+
     # --- one review pass ---------------------------------------------------
     if _review_capped(task_id):  # e.g. a human-resumed task that already used its rounds
         return _review_cap_stop(task_id, emit)
@@ -436,6 +478,8 @@ async def _gate_review_ship(task_id: str, wt: Path, repo: str, entry: dict,
     if r.quota_reset_at:
         raise quota.QuotaWait(r.quota_reset_at, "review")
     r = await _green_guard(task_id, wt, r)
+    if r.outcome == "reviewed":
+        r.findings = await _triage_findings(wt, entry, r.findings)
     emit("review", {"outcome": r.outcome, "verdict": r.verdict, "findings": r.findings,
                     "head": head, **({"pass": "re-review"} if prev else {})})
     if r.outcome == "reviewed":
@@ -448,12 +492,12 @@ async def _gate_review_ship(task_id: str, wt: Path, repo: str, entry: dict,
     if r.verdict == "reject":
         return _terminal(task_id, "needs_human", "review-findings")
     if r.verdict == "fix" and r.findings:
-        if fixes >= MAX_FIX:
+        if fixes >= MAX_FIX or not review_actions.can_auto_fix(r.findings):
+            # any ask-user finding (or nothing actionable) pages the owner
             return _terminal(task_id, "needs_human", "review-findings")
-        feedback = ("Address these review findings, then re-run tests and commit "
-                   "(do not push):\n" + str(r.findings))
-        emit("fix-trigger", {"source": "review", "findings": r.findings, "feedback": feedback,
-                             "fix-mode": mode})
+        fix_list, feedback = _auto_feedback(emit, r.findings)
+        emit("fix-trigger", {"source": "review", "findings": fix_list, "feedback": feedback,
+                             "fix-mode": mode, "auto": True})
         if await _resume_fix(task_id, wt, worker_model, emit, feedback, effort=effort,
                              fresh=fresh):
             return _terminal(task_id, "needs_human", "worker-stalled")
@@ -463,6 +507,8 @@ async def _gate_review_ship(task_id: str, wt: Path, repo: str, entry: dict,
         if not g["passed"]:
             return _terminal(task_id, "needs_human", "gate-red")
         store.set_gate_steps(task_id, g.get("steps"))
+        # The fix changed the code that ships: re-drive it so the PR's evidence is current.
+        await _evidence(task_id, wt, entry, emit)
         # Re-review the fixed diff. Shipping on "the worker said it fixed it"
         # let two PRs land with their own reviewer's blocking finding still
         # open (2026-10). Only a fresh `approve` ships; anything else stops.
@@ -479,6 +525,8 @@ async def _gate_review_ship(task_id: str, wt: Path, repo: str, entry: dict,
         if r.quota_reset_at:
             raise quota.QuotaWait(r.quota_reset_at, "re-review")
         r = await _green_guard(task_id, wt, r)
+        if r.outcome == "reviewed":
+            r.findings = await _triage_findings(wt, entry, r.findings)
         emit("review", {"outcome": r.outcome, "verdict": r.verdict, "findings": r.findings,
                         "pass": "re-review", "head": head})
         if r.outcome == "reviewed":
@@ -628,6 +676,8 @@ async def _agy_continue(task_id: str, t: dict, emit) -> str:
     if r.quota_reset_at:  # just wait for the reset (quota.park); never fall back
         raise quota.QuotaWait(r.quota_reset_at, "review")
     r = await _green_guard(task_id, wt, r)
+    if r.outcome == "reviewed":
+        r.findings = await _triage_findings(wt, entry, r.findings)
     emit("review", {"outcome": r.outcome, "verdict": r.verdict, "findings": r.findings,
                     "head": head, **({"pass": "re-review"} if prev else {})})
     if r.outcome == "reviewed":
@@ -642,6 +692,11 @@ async def _agy_continue(task_id: str, t: dict, emit) -> str:
     if r.verdict == "fix" and r.findings:
         if agy_handoff.rounds_used(task_id) >= agy_handoff.MAX_FIX_ROUNDS:
             return _terminal(task_id, "needs_human", "review-findings")
+        if review_actions.can_auto_fix(r.findings):  # nothing needs the owner: no stop
+            agy_handoff.record_claude_round(task_id, "review")
+            _, fb = _auto_feedback(emit, r.findings)
+            return await _agy_claude_fix(task_id, t, wt, cfg, emit, source="review",
+                                         feedback=fb)
         if not agy_handoff.send_enabled(repo):  # no needs_choice stop: straight to Claude
             agy_handoff.record_claude_round(task_id, "review")
             return await _agy_claude_fix(task_id, t, wt, cfg, emit, source="review")
@@ -667,7 +722,8 @@ async def _agy_claude_fix(task_id: str, t: dict, wt: Path, cfg: dict, emit,
                     "(do not push):\n" + str(store.findings_of(store.get_task(task_id))))
     emit("fix-trigger", {"source": source, "feedback": feedback})
     wr = await lane.run_worker(wt, feedback, cfg["worker_model"], emit, resume=None,
-                               effort=cfg["worker_effort"])
+                               effort=cfg["worker_effort"],
+                               stop_entry=registry.load(t["repo"]) or {})
     store.set_session(task_id, wr.session_id)
     store.add_cost(task_id, wr.cost)
     store.set_summary(task_id, wr.summary)
@@ -794,6 +850,14 @@ def _fix_brief(task_id: str, wt: Path, feedback: str) -> str:
             "Fix minimally, re-run the checks and commit. Do not push.")
 
 
+def _stop_entry(task_id: str) -> dict:
+    """The repo's registry entry for the Stop-hook done-check ({} = defaults, hook on)."""
+    try:
+        return registry.load(store.get_task(task_id)["repo"]) or {}
+    except Exception:
+        return {}
+
+
 async def _resume_fix(task_id: str, wt: Path, model: str, emit, feedback: str,
                       effort: str = "medium", stall_is_terminal: bool = True,
                       detect_stall: bool = True, fresh: bool = False) -> bool:
@@ -817,7 +881,8 @@ async def _resume_fix(task_id: str, wt: Path, model: str, emit, feedback: str,
     else:
         sid, prompt = store.get_task(task_id)["session_id"], feedback  # resume the SAME session
     before = _snapshot(wt)
-    wr = await lane.run_worker(wt, prompt, model, emit, resume=sid, effort=effort)
+    wr = await lane.run_worker(wt, prompt, model, emit, resume=sid, effort=effort,
+                               stop_entry=_stop_entry(task_id))
     store.add_cost(task_id, wr.cost)
     store.set_summary(task_id, wr.summary)
     if wr.session_id:
@@ -834,7 +899,8 @@ async def _resume_fix(task_id: str, wt: Path, model: str, emit, feedback: str,
                                      "tree clean); session likely out of budget"})
     before = _snapshot(wt)
     fresh_prompt = await asyncio.to_thread(_fresh_prompt, task_id, wt, feedback)
-    wr = await lane.run_worker(wt, fresh_prompt, model, emit, resume=None, effort=effort)
+    wr = await lane.run_worker(wt, fresh_prompt, model, emit, resume=None, effort=effort,
+                               stop_entry=_stop_entry(task_id))
     store.add_cost(task_id, wr.cost)
     store.set_summary(task_id, wr.summary)
     if wr.session_id:

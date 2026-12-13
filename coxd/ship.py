@@ -13,6 +13,7 @@ import re
 import subprocess
 from pathlib import Path
 
+import evidence
 import gate
 import greenlight
 import pii
@@ -160,8 +161,10 @@ def _greenlight(t: dict, wt: Path) -> tuple[str, str, list[str]]:
         entry = registry.load(t["repo"]) or {}
         files, added, deleted = _diff_stat(wt, f"origin/{entry.get('target_branch', 'main')}")
         findings = json.loads(t.get("review_findings") or "[]")
+        ev = evidence.latest(store.events(t["id"]))
         tier, reasons = greenlight.tier(findings, t.get("review_verdict"),
-                                        files, added, deleted, entry.get("sacred_globs") or [])
+                                        files, added, deleted, entry.get("sacred_globs") or [],
+                                        evidence=(ev or {}).get("verdict"))
         return tier, greenlight.header(tier, reasons, findings), list(reasons)
     except Exception:  # noqa: BLE001 — greenlight is advisory, never fail a ship over it
         return "", "", []
@@ -187,6 +190,13 @@ def _build_body(t: dict, wt: Path, gl_header: str = "", redact_findings: bool = 
         "\n### Gate results",
         _gate_checklist(gate_steps),
     ]
+    try:
+        ev_section = evidence.section(evidence.latest(store.events(t["id"])),
+                                      include_log=not redact_findings)
+    except Exception:  # noqa: BLE001 — evidence is advisory
+        ev_section = ""
+    if ev_section:
+        sections.append(ev_section)
     test_output = t.get("test_output")
     if test_output:
         sections += ["\n<details><summary>Test run output (tail)</summary>\n\n```\n"

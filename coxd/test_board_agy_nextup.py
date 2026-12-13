@@ -87,7 +87,7 @@ def test_empty_queue_and_claude_lane_unchanged() -> None:
         EXISTING_ROW_KEYS.issubset(set(crow.keys()))
         and set(crow.keys()) - EXISTING_ROW_KEYS <= {
             "agy_wait", "ci_parity", "title", "status_text", "issue_num", "automerge_at",
-            "archived_at", "archive_kind", "outcome",
+            "archived_at", "archive_kind", "outcome", "auto_fixed",
         },
     )
     check(
@@ -114,6 +114,7 @@ def test_empty_queue_and_claude_lane_unchanged() -> None:
         raise RuntimeError("gh failed")
 
     with _patch(agy_handoff, "queue_inputs", boom):
+        agy_handoff.refresh_queue_cache()
         p_err = board._tasks_payload()
     check(
         "queue_inputs exception yields empty queue and payload builds",
@@ -160,6 +161,7 @@ def test_payload_ready_waiting_and_cards() -> None:
         _patch(ci_triage, "repo_slug", lambda _p: "acme/widgets"),
         _patch(agy_handoff, "_gh", fake_gh),
     ):
+        agy_handoff.refresh_queue_cache()  # the supervisor loop's job, not the payload's
         payload = board._tasks_payload()
 
     q = payload["agy_queue"]
@@ -213,6 +215,7 @@ def test_payload_ready_waiting_and_cards() -> None:
     store.set_state("t-norow", "waiting_agy")
     board._AGY_QUEUE_CACHE.clear()
     with _patch(agy_handoff, "queue_inputs", lambda: ([], {}, {}, {})):
+        agy_handoff.refresh_queue_cache()
         p_fb = board._tasks_payload()
     fb_card = next(r for r in p_fb["tasks"] if r["id"] == "t-norow")
     check(
@@ -239,7 +242,7 @@ def test_payload_ready_waiting_and_cards() -> None:
     check("_agy_queue_view does not mutate input rows", raw_rows == snap)
 
 
-def test_cache_ttl() -> None:
+def test_refresh_populates_cache_and_payload_only_reads() -> None:
     _clear_tasks()
     store.create_task(
         "t-cache",
@@ -263,36 +266,45 @@ def test_cache_ttl() -> None:
 
     board._AGY_QUEUE_CACHE.clear()
     with _patch(agy_handoff, "queue_inputs", fake_inputs):
-        p1 = board._tasks_payload()
-        p2 = board._tasks_payload()
-        check("two _tasks_payload() calls within TTL invoke queue_inputs once", calls == 1)
-        check(
-            "cached result preserved across second call",
-            p1["agy_queue"] == p2["agy_queue"] and len(p1["agy_queue"]["ready"]) == 1,
-        )
-        board._AGY_QUEUE_CACHE.clear()
+        p0 = board._tasks_payload()
         board._tasks_payload()
-        check("cache clear hook triggers fresh queue_inputs call", calls == 2)
+        check("_tasks_payload never calls queue_inputs (cold cache -> empty queue)",
+              calls == 0 and p0["agy_queue"] == {"ready": [], "waiting": []})
+        agy_handoff.refresh_queue_cache()
+        p2 = board._tasks_payload()
+        p3 = board._tasks_payload()
+        check("refresh calls queue_inputs once; payloads then read the cache",
+              calls == 1 and p2["agy_queue"] == p3["agy_queue"]
+              and len(p2["agy_queue"]["ready"]) == 1)
 
 
-def test_failure_cached_and_cache_only_read() -> None:
+def test_failed_refresh_keeps_previous_rows() -> None:
     _clear_tasks()
-    calls = 0
+    store.create_task(
+        "t-keep",
+        "widgets",
+        "Keep test\n\nGitHub issue: https://github.com/acme/widgets/issues/78",
+        "/tmp/wt-keep",
+        repo_path="/tmp/widgets",
+        lane="agy-handoff",
+    )
+    store.set_state("t-keep", "waiting_agy")
+    store.append_event("t-keep", "plan", {"round": 1, "files": ["coxd/board.py"]})
+
+    def ok_inputs():
+        tasks = store.list_tasks()
+        return tasks, {t["id"]: store.events(t["id"]) for t in tasks}, {}, {"t-keep": {"size:S"}}
 
     def boom():
-        nonlocal calls
-        calls += 1
         raise RuntimeError("gh failed")
 
+    board._AGY_QUEUE_CACHE.clear()
+    with _patch(agy_handoff, "queue_inputs", ok_inputs):
+        agy_handoff.refresh_queue_cache()
     with _patch(agy_handoff, "queue_inputs", boom):
-        check("failed lookup yields []", board._agy_queue_rows() == [])
-        board._agy_queue_rows()
-        board._tasks_payload()
-        check("failure cached for the TTL (one queue_inputs call)", calls == 1)
-    _clear_tasks()
-    with _patch(agy_handoff, "queue_inputs", boom):
-        board._tasks_payload(fetch_queue=False)
-    check("fetch_queue=False never calls queue_inputs", calls == 1)
+        agy_handoff.refresh_queue_cache()
+    check("failed refresh keeps the previous rows",
+          [r["id"] for r in board._agy_queue_cached()] == ["t-keep"])
 
 
 def test_escaping_and_readonly() -> None:
@@ -315,6 +327,7 @@ def test_escaping_and_readonly() -> None:
         _patch(ci_triage, "repo_slug", lambda _p: None),
         _patch(agy_handoff, "_gh", lambda *_a, **_k: (1, "")),
     ):
+        agy_handoff.refresh_queue_cache()
         client = TestClient(board.app, base_url="http://localhost:8791")
         api_resp = client.get("/api/tasks")
         html_resp = client.get("/")
@@ -388,9 +401,9 @@ if __name__ == "__main__":
     for fn in (
         test_empty_queue_and_claude_lane_unchanged,
         test_payload_ready_waiting_and_cards,
-        test_cache_ttl,
-        test_failure_cached_and_cache_only_read,
-        test_escaping_and_readonly,
+        test_refresh_populates_cache_and_payload_only_reads,
+        test_failed_refresh_keeps_previous_rows,
+                test_escaping_and_readonly,
     ):
         fn()
     print("FAILED" if fails else "all passed")
