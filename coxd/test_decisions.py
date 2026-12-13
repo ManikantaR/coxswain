@@ -390,6 +390,18 @@ def test_status_render_and_sorting_oldest_first() -> None:
             assert "Quota blocked until:" in safe_md
 
 
+def test_status_render_never_shells_out_to_gh() -> None:
+    with _fresh_home():
+        decisions._reset_pii_cache()
+
+        def boom(*_a, **_k):
+            raise AssertionError("gh must not run from status.render")
+
+        with _patch(decisions.subprocess, "run", boom):
+            assert "## Decisions (0)" in status.render("repo-test-a")
+            assert decisions.collect(offline=True) == []
+
+
 def test_api_decisions() -> None:
     prev_owner = os.environ.pop("COXD_OWNER_USER", None)
     prev_secret = os.environ.pop("COXD_PROXY_SECRET", None)

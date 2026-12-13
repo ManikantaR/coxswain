@@ -217,6 +217,13 @@ def _cached_fetch_pii_issues(slug: str, now: float) -> list[dict]:
     return issues
 
 
+def _cache_only_fetch_pii_issues(slug: str) -> list[dict]:
+    """Last known PII issues for `slug` (any age); never shells out to `gh`."""
+    with _pii_cache_lock:
+        entry = _pii_cache.get((str(registry.home()), slug))
+        return list(entry[1]) if entry is not None else []
+
+
 def _reset_pii_cache() -> None:
     """Clear the module-level PII issue cache (intended for tests)."""
     with _pii_cache_lock:
@@ -248,8 +255,12 @@ def _issue_identity(
 def collect(
     now: float | None = None,
     gh_fetch: Callable[[str], list[dict]] | None = None,
+    offline: bool = False,
 ) -> list[dict]:
-    """Return open decisions across all repos, sorted oldest first."""
+    """Return open decisions across all repos, sorted oldest first.
+
+    `offline=True` never calls `gh`: PII-block issues come from the last cached
+    fetch only. Use it on synchronous hot paths (e.g. STATUS.md rendering)."""
     now_ts = time.time() if now is None else float(now)
     tasks = store.list_tasks()
     events_cache: dict[str, list[dict]] = {}
@@ -399,6 +410,8 @@ def collect(
                 if isinstance(raw_issues, list)
                 else []
             )
+        elif offline:
+            issues = _cache_only_fetch_pii_issues(slug)
         else:
             issues = _cached_fetch_pii_issues(slug, now_ts)
         for issue in issues:
