@@ -158,11 +158,11 @@ def _latest_resume_note(task_id: str) -> str | None:
     return None
 
 
-def _with_resume_note(brief: str, task: dict) -> str:
+def _with_resume_note(brief: str, task: dict, task_id: str) -> str:
     """Append the latest resume-request note to `brief` on a no-session fresh run."""
     if task.get("session_id"):
         return brief
-    note = _latest_resume_note(task["id"])
+    note = _latest_resume_note(task_id)
     return brief if not note else brief + RESUME_NOTE_BRIEF.format(note=note)
 
 
@@ -202,7 +202,7 @@ async def run_task(task_id: str, worker_model: str | None = None,
     if t is None:
         raise ValueError(f"unknown task {task_id}")
     wt, repo, brief = Path(t["worktree"]), t["repo"], t["brief"]
-    brief = _with_resume_note(brief, t)
+    brief = _with_resume_note(brief, t, task_id)
 
     def emit(kind: str, data: dict) -> None:
         store.append_event(task_id, kind, data)

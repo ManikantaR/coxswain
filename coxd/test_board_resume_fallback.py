@@ -142,7 +142,7 @@ check("plain fresh task brief is unchanged", p_plain == "plain task brief")
 
 # Task with session_id: _with_resume_note leaves brief unchanged
 check("with-session task brief unchanged by _with_resume_note",
-      loop._with_resume_note("orig", t2) == "orig")
+      loop._with_resume_note("orig", t2, t2["id"]) == "orig")
 
 # plan_first + data_guard_brief both receive the augmented brief
 plan_prompts: list[str] = []
