@@ -169,6 +169,13 @@ def _ownership_ready() -> bool:
     return not flag or os.path.exists(flag)
 
 
+async def _wait_ownership_ready() -> None:
+    """Block a background loop (cleanup, prune) until the entrypoint's repair is done:
+    they touch worktrees that the repair may still be re-owning."""
+    while not _ownership_ready():
+        await asyncio.sleep(1)
+
+
 def _auto_retry_scan(worker_model: str, review_model: str, effort: str,
                      now: float | None = None, concurrency: int = 2) -> list[str]:
     """Schedule the ONE automatic retry for transient needs_human reasons (see
@@ -313,6 +320,7 @@ async def _cleanup_loop(concurrency: int = 2) -> None:
     automatic/unattended (2026-07-21). A crashing pass must not take down the
     supervisor — same posture as _run_one."""
     while True:
+        await _wait_ownership_ready()
         try:
             await asyncio.to_thread(landed.check_and_cleanup_merged)
             try:
@@ -335,6 +343,7 @@ async def _prune_loop() -> None:
     """Prune worktrees of old terminal tasks on startup (non-blocking) and daily.
     First iteration runs immediately in the gather so the board API stays fast."""
     while True:
+        await _wait_ownership_ready()
         try:
             await asyncio.to_thread(prune.sweep)
         except Exception as e:  # noqa: BLE001 - log and keep polling, never die

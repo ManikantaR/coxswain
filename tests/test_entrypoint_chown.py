@@ -140,6 +140,17 @@ def test_entrypoint_repairs_root_owned_file_as_root(tmp_path: Path) -> None:
     assert st.st_gid == worker_gid
 
 
+def _force_mismatch(env: dict[str, str], bin_dir: Path, log_path: Path, slow_marker: str = "") -> None:
+    """Make every entry look wrongly owned (worker group differs from the real one) and
+    replace chown by a logging stub that changes nothing, so no second group or root is needed.
+    A chown touching a path containing slow_marker sleeps (stands in for a big tree)."""
+    env["COXD_WORKER_GROUP"] = str(os.getgid() + 1)
+    slow = f'case "$*" in *{slow_marker}*) sleep 4;; esac\n' if slow_marker else ""
+    stub = bin_dir / "chown"
+    stub.write_text(f'#!/bin/sh\n{slow}printf "%s\\n" "$*" >> "{log_path}"\n')
+    stub.chmod(0o755)
+
+
 def _run_bg(env: dict[str, str], tmp_path: Path) -> subprocess.Popen:
     # Output goes to files, not pipes, so the background repair cannot hold our pipes open.
     return subprocess.Popen(
@@ -148,7 +159,7 @@ def _run_bg(env: dict[str, str], tmp_path: Path) -> subprocess.Popen:
     )
 
 
-def _wait_for(path: Path, timeout: float = 20.0) -> bool:
+def _wait_for(path: Path, timeout: float = 60.0) -> bool:
     deadline = time.time() + timeout
     while time.time() < deadline:
         if path.exists():
@@ -160,23 +171,18 @@ def _wait_for(path: Path, timeout: float = 20.0) -> bool:
 def test_entrypoint_execs_before_slow_repair_finishes(tmp_path: Path) -> None:
     real_chown = shutil.which("chown")
     assert real_chown is not None
-    env, log_path, work_dir, _, coxd_home = _setup_env(tmp_path, real_chown)
-    wrong = work_dir / "task-test-2" / "wrong.txt"
-    wrong.write_text("x\n")
-    other_gids = [g for g in os.getgroups() if g != os.getgid()]
-    if not other_gids:
-        pytest.skip("needs a second group to create a wrong-owner file")
-    os.chown(wrong, os.getuid(), other_gids[0])
-    # Slow chown: the repair must not delay exec "$@".
-    stub = tmp_path / "bin" / "chown"
-    stub.write_text(f'#!/bin/sh\nsleep 2\nexec "{real_chown}" "$@"\n')
+    env, log_path, work_dir, _, _ = _setup_env(tmp_path, real_chown)
+    _force_mismatch(env, tmp_path / "bin", log_path, slow_marker="task-test-2")
     flag = tmp_path / "ready-flag"
     env["COXD_OWNERSHIP_READY_FILE"] = str(flag)
     flag.write_text("stale")
     p = _run_bg(env, tmp_path)
-    assert p.wait(timeout=1.5) == 0
-    assert not flag.exists()  # stale flag removed, repair not finished yet
-    assert _wait_for(flag)
+    try:
+        # exec returns while the (4 s per chown) repair is still running; generous bound for load.
+        assert p.wait(timeout=3.5) == 0
+        assert not flag.exists()  # stale flag removed, repair not finished yet
+    finally:
+        assert _wait_for(flag)  # also lets the background job finish before teardown
     assert "ownership repair fixed" in (tmp_path / "out.log").read_text()
 
 
@@ -192,19 +198,32 @@ def test_entrypoint_logs_count_and_sets_ready_flag(tmp_path: Path) -> None:
     assert "ownership repair fixed 0 entries in" in r.stdout
 
 
+def test_entrypoint_writes_ready_flag_even_when_repair_errors(tmp_path: Path) -> None:
+    real_chown = shutil.which("chown")
+    assert real_chown is not None
+    env, log_path, _, _, _ = _setup_env(tmp_path, real_chown)
+    _force_mismatch(env, tmp_path / "bin", log_path)
+    (tmp_path / "bin" / "chown").write_text(
+        '#!/bin/sh\ncase "$*" in *task-test-2*) exit 1;; esac\nexit 0\n')  # only the background scan fails
+    flag = tmp_path / "ready-flag"
+    env["COXD_OWNERSHIP_READY_FILE"] = str(flag)
+    r = subprocess.run(["sh", str(ENTRY_PATH), "true"], env=env, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert flag.exists()
+    assert "WITH ERRORS" in r.stderr
+
+
 def test_entrypoint_prunes_dependency_trees(tmp_path: Path) -> None:
     real_chown = shutil.which("chown")
     assert real_chown is not None
     env, log_path, work_dir, _, _ = _setup_env(tmp_path, real_chown)
-    other_gids = [g for g in os.getgroups() if g != os.getgid()]
-    if not other_gids:
-        pytest.skip("needs a second group to create wrong-owner files")
+    _force_mismatch(env, tmp_path / "bin", log_path)
     nm = work_dir / "task-test-2" / "node_modules"
-    inner = nm / "pkg.js"
-    os.chown(nm, os.getuid(), other_gids[0])
-    os.chown(inner, os.getuid(), other_gids[0])
+    src = work_dir / "task-test-2" / "src.txt"
+    src.write_text("x\n")
     r = subprocess.run(["sh", str(ENTRY_PATH), "true"], env=env, capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
     log = log_path.read_text()
-    assert str(nm) in log        # the directory itself is fixed
-    assert str(inner) not in log  # its contents are not scanned
+    assert str(src) in log                      # normal entries are fixed
+    assert str(nm) in log                       # the pruned directory itself is fixed
+    assert str(nm / "pkg.js") not in log        # its contents are not scanned

@@ -55,13 +55,14 @@ if [ -n "$u" ]; then
         (
             set +e
             start=$(date +%s)
-            list=$(mktemp "$h/.own-fixed.XXXXXX") || { echo "coxd-entrypoint: ownership repair FAILED (mktemp); tasks stay blocked" >&2; exit 1; }
+            list="$h/.own-fixed.$$"
+            : > "$list"
             rc=0
             for d in "$work_dir" "$claude_dir" "$h/worktrees"; do
                 [ -d "$d" ] || continue
                 # Prune dependency trees and the shared caches (the pruned directory itself is
                 # still fixed; -h never follows symlinks, no -L, -xdev stays on each mount).
-                find "$d" -xdev \
+                find "$d" -xdev -ignore_readdir_race \
                     \( -name node_modules -o -name .venv -o -name .turbo -o -name .next -o -path "$cache" \) -prune \
                     -a \( ! -user "$u" -o ! -group "$wg" \) -print -exec chown -h "$u:$wg" {} + \
                     -o \( ! -user "$u" -o ! -group "$wg" \) -print -exec chown -h "$u:$wg" {} + >> "$list" || rc=1
@@ -69,12 +70,15 @@ if [ -n "$u" ]; then
             n=$(wc -l < "$list" | tr -d ' ')
             rm -f "$list"
             secs=$(( $(date +%s) - start ))
+            # The flag is ALWAYS written once the pass ends: nothing else runs while the gate is
+            # closed, so a leftover error (e.g. a file vanishing mid-scan) must not wedge
+            # every task until the next restart. Failures are logged loudly instead.
             if [ "$rc" -eq 0 ]; then
                 echo "coxd-entrypoint: ownership repair fixed $n entries in ${secs}s"
-                : > "$ready" || echo "coxd-entrypoint: cannot write ready flag $ready; tasks stay blocked" >&2
             else
-                echo "coxd-entrypoint: ownership repair FAILED after ${secs}s ($n entries fixed); tasks stay blocked until next start" >&2
+                echo "coxd-entrypoint: WARNING ownership repair finished WITH ERRORS after ${secs}s ($n entries fixed); some paths may still have the wrong owner" >&2
             fi
+            : > "$ready" || echo "coxd-entrypoint: cannot write ready flag $ready; tasks stay blocked" >&2
         ) &
     }
     repair_ownership

@@ -185,7 +185,8 @@ venv, and test temp files fsync'd to the mirrored disks. Now:
   `coxd-entrypoint: ownership repair fixed N entries in Ts`. It prunes `node_modules`, `.venv`, `.turbo`,
   `.next` and the cache dir (the directories themselves are still fixed). coxd starts no task until the
   repair has created the ready flag (`COXD_OWNERSHIP_READY_FILE`, default `$COXD_HOME/.ownership-ready`,
-  removed at every start). If the repair fails, tasks stay blocked until the next start.
+  removed at every start). The flag is written even if the pass hit errors (logged as a WARNING), so a
+  vanished file can't wedge the queue. The cleanup and prune loops wait on the flag too.
 - `provision` events now carry `secs`; the second install of a repo should be much faster.
 - Not done: a per-repo base venv rebuilt on lockfile change; only the pip/uv cache is shared.
 - Measure: `docker stats --no-stream --format '{{.BlockIO}}' coxd` before and after a few tasks.
