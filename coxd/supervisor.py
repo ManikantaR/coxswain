@@ -199,10 +199,29 @@ def _auto_retry_scan(worker_model: str, review_model: str, effort: str,
 _last_started_repo: str | None = None
 
 
-def fair_order(tasks: list[dict], after_repo: str | None = None) -> list[dict]:
+def fair_order(tasks: list[dict], after_repo: str | None = None,
+               priority: list[str] | None = None) -> list[dict]:
     """Round-robin across repos (oldest-first within a repo) instead of globally
     oldest-first, so one busy repo can't starve the others. Rotation starts at the
-    repo after `after_repo` (the one most recently started)."""
+    repo after `after_repo` (the one most recently started).
+
+    `priority` (default: COXD_REPO_PRIORITY) layers strict tiers on top: each listed
+    repo is its own tier, served before later-listed ones and before all unlisted
+    repos; the unlisted repos form the last tier and share the round-robin. So a
+    listed repo's backlog runs ahead of the rest, and fairness applies among peers."""
+    if priority is None:
+        priority = store.repo_priority()
+    rank = {name: i for i, name in enumerate(priority)}
+    tiers: dict[int, list[dict]] = {}
+    for t in tasks:
+        tiers.setdefault(rank.get(t.get("repo"), len(rank)), []).append(t)
+    out: list[dict] = []
+    for r in sorted(tiers):
+        out.extend(_round_robin(tiers[r], after_repo))
+    return out
+
+
+def _round_robin(tasks: list[dict], after_repo: str | None) -> list[dict]:
     groups: dict[str | None, list[dict]] = {}
     for t in tasks:
         groups.setdefault(t.get("repo"), []).append(t)

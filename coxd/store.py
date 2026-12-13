@@ -543,11 +543,30 @@ def list_tasks() -> list[dict]:
         return [dict(r) for r in c.execute("SELECT * FROM tasks ORDER BY created DESC")]
 
 
+def repo_priority() -> list[str]:
+    """Repo names from COXD_REPO_PRIORITY (comma-separated, highest priority first).
+    Read on every call; blanks are ignored and duplicates keep their first position."""
+    seen: dict[str, None] = {}
+    for p in os.environ.get("COXD_REPO_PRIORITY", "").split(","):
+        if p.strip():
+            seen.setdefault(p.strip(), None)
+    return list(seen)
+
+
 def queued_tasks() -> list[dict]:
+    """Return unarchived queued tasks ordered by COXD_REPO_PRIORITY, then age.
+
+    Unlisted repos follow listed ones in created order; empty/unset keeps created
+    order. The scheduler's `supervisor.fair_order` honours the same priority.
+    """
     with _conn() as c:
-        return [dict(r) for r in
+        rows = [dict(r) for r in
                 c.execute("SELECT * FROM tasks WHERE state='queued' "
                           "AND archived_at IS NULL ORDER BY created")]
+    rank = {name: i for i, name in enumerate(repo_priority())}
+    if not rank:
+        return rows
+    return sorted(rows, key=lambda t: (rank.get(t["repo"], len(rank)), t["created"]))
 
 
 def issue_ref(brief: str | None) -> tuple[str, int] | None:
