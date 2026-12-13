@@ -6,7 +6,37 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "coxd"))
 
-import supervisor  # noqa: E402
+
+
+def _import_supervisor():
+    """CI's test env installs only the dev extras, so the web stack supervisor drags in via
+    board (uvicorn, sse_starlette, ...) may be absent. Stub just the modules that are
+    missing; the gate logic under test uses none of them."""
+    import importlib
+    import types
+    from unittest import mock
+
+    for _ in range(50):
+        try:
+            return importlib.import_module("supervisor")
+        except ImportError as e:
+            name = getattr(e, "name", None)
+            if not name or name in sys.modules or name == "supervisor":
+                raise
+            top = name.split(".")[0]
+            if top in {"board", "supervisor"} or (Path(__file__).resolve().parent.parent
+                                                  / "coxd" / f"{top}.py").exists():
+                raise  # a real in-repo module failing: do not mask it
+            stub = mock.MagicMock(name=name)
+            stub.__path__ = []
+            stub.__spec__ = None
+            sys.modules[name] = stub
+            if isinstance(e, ModuleNotFoundError) and "." in name:
+                sys.modules.setdefault(top, types.ModuleType(top))
+    raise ImportError("could not stub supervisor's third-party imports")
+
+
+supervisor = _import_supervisor()
 
 
 def test_gate_open_when_env_unset(monkeypatch):
