@@ -23,11 +23,21 @@ def db_path() -> Path:
     return registry.home() / "coxd.sqlite"
 
 
+_SCHEMA_READY: set[tuple[str, int]] = set()  # (db path, inode) already set up in this process
+
+
 def _conn() -> sqlite3.Connection:
     p = db_path()
     p.parent.mkdir(parents=True, exist_ok=True)
     c = sqlite3.connect(p, timeout=30)
     c.row_factory = sqlite3.Row
+    try:  # schema/migrations run once per process per db file, not on every query
+        st = p.stat()
+        key = (str(p), st.st_ino) if st.st_size > 0 else None  # fresh/recreated file: set up
+    except OSError:
+        key = None
+    if key is not None and key in _SCHEMA_READY:
+        return c
     c.execute("PRAGMA journal_mode=WAL")
     c.executescript(
         """
@@ -74,6 +84,10 @@ def _conn() -> sqlite3.Connection:
         c.execute("ALTER TABLE repo_streaks ADD COLUMN best_streak INTEGER NOT NULL DEFAULT 0")
     backfill_ledger(c)
     backfill_best_streaks(c)
+    try:
+        _SCHEMA_READY.add((str(p), p.stat().st_ino))
+    except OSError:
+        pass
     return c
 
 
@@ -543,11 +557,30 @@ def list_tasks() -> list[dict]:
         return [dict(r) for r in c.execute("SELECT * FROM tasks ORDER BY created DESC")]
 
 
+def repo_priority() -> list[str]:
+    """Repo names from COXD_REPO_PRIORITY (comma-separated, highest priority first).
+    Read on every call; blanks are ignored and duplicates keep their first position."""
+    seen: dict[str, None] = {}
+    for p in os.environ.get("COXD_REPO_PRIORITY", "").split(","):
+        if p.strip():
+            seen.setdefault(p.strip(), None)
+    return list(seen)
+
+
 def queued_tasks() -> list[dict]:
+    """Return unarchived queued tasks ordered by COXD_REPO_PRIORITY, then age.
+
+    Unlisted repos follow listed ones in created order; empty/unset keeps created
+    order. The scheduler's `supervisor.fair_order` honours the same priority.
+    """
     with _conn() as c:
-        return [dict(r) for r in
+        rows = [dict(r) for r in
                 c.execute("SELECT * FROM tasks WHERE state='queued' "
                           "AND archived_at IS NULL ORDER BY created")]
+    rank = {name: i for i, name in enumerate(repo_priority())}
+    if not rank:
+        return rows
+    return sorted(rows, key=lambda t: (rank.get(t["repo"], len(rank)), t["created"]))
 
 
 def issue_ref(brief: str | None) -> tuple[str, int] | None:
@@ -632,6 +665,37 @@ def last_event_ts(task_id: str) -> float | None:
         row = c.execute("SELECT MAX(ts) FROM events WHERE task_id=?", (task_id,)).fetchone()
     val = row[0] if row else None
     return float(val) if val is not None else None
+
+
+def events_for(task_ids: list[str]) -> dict[str, list[dict]]:
+    """Bulk `events()`: {task_id: [event, ...]} in seq order, one query per 500 ids
+    instead of one connection per task. Every requested id is present (maybe [])."""
+    out: dict[str, list[dict]] = {tid: [] for tid in task_ids}
+    ids = list(out)
+    with _conn() as c:
+        for i in range(0, len(ids), 500):
+            chunk = ids[i:i + 500]
+            marks = ",".join("?" * len(chunk))
+            for r in c.execute(
+                f"SELECT seq,task_id,ts,kind,data FROM events WHERE task_id IN ({marks}) "
+                "ORDER BY seq", chunk):
+                out[r["task_id"]].append({"seq": r["seq"], "ts": r["ts"], "kind": r["kind"],
+                                          "data": json.loads(r["data"])})
+    return out
+
+
+def data_stamp() -> tuple:
+    """Cheap change marker for the db (mtime+size of the file and its WAL): differs
+    after any write. Used to memoize read-only board payloads. Never raises."""
+    p = db_path()
+    out: list[tuple[int, int]] = []
+    for f in (p, p.with_name(p.name + "-wal")):
+        try:
+            st = f.stat()
+            out.append((st.st_mtime_ns, st.st_size))
+        except OSError:
+            out.append((0, 0))
+    return tuple(out)
 
 
 def add_rule_suggestion(repo: str, text: str, source: str, evidence: str = "",

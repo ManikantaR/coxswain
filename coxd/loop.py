@@ -142,6 +142,29 @@ PLAN_BRIEF_NOTE = (
     "\n\n# Plan\nA planner read the repo and wrote this plan. Follow this plan; deviate "
     "only if it is wrong, and say why.\n\n{plan}\n")
 
+RESUME_NOTE_BRIEF = "\n\n# Note from the lead\n{note}\n"
+
+
+def _latest_resume_note(task_id: str) -> str | None:
+    """Return the latest non-empty `resume-request` note for `task_id`, or None."""
+    try:
+        evs = store.events(task_id)
+    except Exception:
+        return None
+    for e in reversed(evs):
+        if e.get("kind") == "resume-request":
+            note = str((e.get("data") or {}).get("note") or "").strip()
+            return note or None
+    return None
+
+
+def _with_resume_note(brief: str, task: dict, task_id: str) -> str:
+    """Append the latest resume-request note to `brief` on a no-session fresh run."""
+    if task.get("session_id"):
+        return brief
+    note = _latest_resume_note(task_id)
+    return brief if not note else brief + RESUME_NOTE_BRIEF.format(note=note)
+
 
 def _with_plan(brief: str, plan_md: str | None) -> str:
     return brief if not plan_md else brief + PLAN_BRIEF_NOTE.format(plan=plan_md)
@@ -179,6 +202,7 @@ async def run_task(task_id: str, worker_model: str | None = None,
     if t is None:
         raise ValueError(f"unknown task {task_id}")
     wt, repo, brief = Path(t["worktree"]), t["repo"], t["brief"]
+    brief = _with_resume_note(brief, t, task_id)
 
     def emit(kind: str, data: dict) -> None:
         store.append_event(task_id, kind, data)
@@ -211,7 +235,7 @@ async def run_task(task_id: str, worker_model: str | None = None,
         emit("config", cfg)
     wr = await lane.run_worker(wt, registry.data_guard_brief(reg, _with_plan(brief, plan_md)),
                                worker_model, emit,
-                               effort=cfg["worker_effort"])
+                               effort=cfg["worker_effort"], stop_entry=reg)
     store.set_session(task_id, wr.session_id)
     store.add_cost(task_id, wr.cost)
     store.set_summary(task_id, wr.summary)
@@ -711,7 +735,8 @@ async def _agy_claude_fix(task_id: str, t: dict, wt: Path, cfg: dict, emit,
                     "(do not push):\n" + str(store.findings_of(store.get_task(task_id))))
     emit("fix-trigger", {"source": source, "feedback": feedback})
     wr = await lane.run_worker(wt, feedback, cfg["worker_model"], emit, resume=None,
-                               effort=cfg["worker_effort"])
+                               effort=cfg["worker_effort"],
+                               stop_entry=registry.load(t["repo"]) or {})
     store.set_session(task_id, wr.session_id)
     store.add_cost(task_id, wr.cost)
     store.set_summary(task_id, wr.summary)
@@ -838,6 +863,14 @@ def _fix_brief(task_id: str, wt: Path, feedback: str) -> str:
             "Fix minimally, re-run the checks and commit. Do not push.")
 
 
+def _stop_entry(task_id: str) -> dict:
+    """The repo's registry entry for the Stop-hook done-check ({} = defaults, hook on)."""
+    try:
+        return registry.load(store.get_task(task_id)["repo"]) or {}
+    except Exception:
+        return {}
+
+
 async def _resume_fix(task_id: str, wt: Path, model: str, emit, feedback: str,
                       effort: str = "medium", stall_is_terminal: bool = True,
                       detect_stall: bool = True, fresh: bool = False) -> bool:
@@ -861,7 +894,8 @@ async def _resume_fix(task_id: str, wt: Path, model: str, emit, feedback: str,
     else:
         sid, prompt = store.get_task(task_id)["session_id"], feedback  # resume the SAME session
     before = _snapshot(wt)
-    wr = await lane.run_worker(wt, prompt, model, emit, resume=sid, effort=effort)
+    wr = await lane.run_worker(wt, prompt, model, emit, resume=sid, effort=effort,
+                               stop_entry=_stop_entry(task_id))
     store.add_cost(task_id, wr.cost)
     store.set_summary(task_id, wr.summary)
     if wr.session_id:
@@ -878,7 +912,8 @@ async def _resume_fix(task_id: str, wt: Path, model: str, emit, feedback: str,
                                      "tree clean); session likely out of budget"})
     before = _snapshot(wt)
     wr = await lane.run_worker(wt, _fresh_prompt(task_id, wt, feedback), model, emit,
-                               resume=None, effort=effort)
+                               resume=None, effort=effort,
+                               stop_entry=_stop_entry(task_id))
     store.add_cost(task_id, wr.cost)
     store.set_summary(task_id, wr.summary)
     if wr.session_id:

@@ -38,6 +38,7 @@ import spend
 import stepspend
 import store
 import timeline
+import timing as timing_mod
 
 # Every dispatch brief in this project includes a line like
 # "GitHub issue: https://github.com/<owner>/<repo>/issues/<n>" by convention —
@@ -616,10 +617,10 @@ def _agy_status_view(t: dict, info: dict | None) -> dict | None:
     return st
 
 
-_AGY_QUEUE_TTL_S = 12.0
-_AGY_QUEUE_LOCK = threading.Lock()  # guards _AGY_QUEUE_CACHE (held only briefly)
-_AGY_QUEUE_FETCH_LOCK = threading.Lock()  # single-flights the slow gh fan-out
-_AGY_QUEUE_CACHE: dict[str, object] = {}
+# The agy queue rows live in agy_handoff (filled by the supervisor's refresh loop, which is
+# the only place that calls GitHub); GET handlers only ever read this cache.
+_AGY_QUEUE_LOCK = agy_handoff.QUEUE_LOCK
+_AGY_QUEUE_CACHE = agy_handoff.QUEUE_CACHE
 
 
 def _reset_agy_queue_cache() -> None:
@@ -627,54 +628,10 @@ def _reset_agy_queue_cache() -> None:
         _AGY_QUEUE_CACHE.clear()
 
 
-def _agy_queue_cached(*, fresh_only: bool = False) -> list[dict] | None:
-    """Cache read only — never calls gh, so it is safe on the event loop.
-
-    Returns None when `fresh_only` and the entry is missing/expired; otherwise
-    returns the (possibly stale) rows, [] if nothing was ever cached."""
-    with _AGY_QUEUE_LOCK:
-        ts = _AGY_QUEUE_CACHE.get("ts")
-        cached = _AGY_QUEUE_CACHE.get("rows")
-        fresh = (
-            isinstance(ts, (int, float))
-            and isinstance(cached, list)
-            and time.time() - ts < _AGY_QUEUE_TTL_S
-        )
-        if fresh or (not fresh_only and isinstance(cached, list)):
-            return list(cached)  # type: ignore[arg-type]
-        return None if fresh_only else []
-
-
-def _agy_queue_rows() -> list[dict]:
-    """TTL-cached agy-handoff queue rows (never raises). BLOCKING on a cache miss
-    (gh subprocesses): call from a thread (asyncio.to_thread) on the event loop.
-    A failed lookup is cached as empty for the TTL so a failing gh is not hammered."""
-    rows = _agy_queue_cached(fresh_only=True)
-    if rows is not None:
-        return rows
-    with _AGY_QUEUE_FETCH_LOCK:
-        rows = _agy_queue_cached(fresh_only=True)  # another thread may have refilled it
-        if rows is not None:
-            return rows
-        try:
-            tasks, events, open_pr_files, issue_labels = agy_handoff.queue_inputs()
-            if not any(
-                t.get("lane") == "agy-handoff" and t.get("state") == "waiting_agy"
-                for t in tasks
-            ):
-                rows = []
-            else:
-                rows = [
-                    r
-                    for r in agy_handoff.queue(tasks, events, open_pr_files, issue_labels)
-                    if r.get("files")
-                ]
-        except Exception:  # noqa: BLE001
-            rows = []
-        with _AGY_QUEUE_LOCK:
-            _AGY_QUEUE_CACHE["ts"] = time.time()
-            _AGY_QUEUE_CACHE["rows"] = list(rows)
-        return list(rows)
+def _agy_queue_cached() -> list[dict]:
+    """Cache read only — never calls gh or the store, so it is safe on the event loop.
+    [] until the supervisor's first refresh."""
+    return agy_handoff.cached_queue()[1]
 
 
 def _agy_wait_text(blocked_by: list[str] | tuple[str, ...] | None) -> str:
@@ -743,13 +700,14 @@ def _stall_info(t: dict, evs: list[dict], now: float, arch: bool) -> tuple[bool,
     return (False, None)
 
 
-def _tasks_payload(show_archived: bool = False, *, fetch_queue: bool = True) -> dict:
-    """Board payload. Async callers must pass fetch_queue=False after awaiting
-    `asyncio.to_thread(_agy_queue_rows)`, so no gh call runs on the event loop."""
+def _tasks_payload(show_archived: bool = False) -> dict:
+    """Board payload: read-only (store + local files + the cached agy queue), never gh.
+    Sync and CPU/disk heavy: async callers run it via asyncio.to_thread."""
     rows = []
     archived_count = 0
     now = time.time()
-    all_tasks = store.list_tasks()
+    with timing_mod.timed("payload.list_tasks", quiet=True):
+        all_tasks = store.list_tasks()
     all_evs: list[list[dict]] = []
     all_lanes: list[str] = []
     evs_by_id: dict[str, list[dict]] = {}
@@ -757,16 +715,22 @@ def _tasks_payload(show_archived: bool = False, *, fetch_queue: bool = True) -> 
     levels: dict[str, str] = {}  # one registry read per repo per poll
     budgets: dict[str, float] = {}  # one registry read per repo per poll
     parity: dict[str, dict | None] = {}  # gate-vs-CI check, once per repo per poll
-    q_rows = _agy_queue_rows() if fetch_queue else _agy_queue_cached()
+    q_rows = [r for r in _agy_queue_cached() if r.get("files")]
     q_by_id = {r["id"]: r for r in q_rows}
+    with timing_mod.timed("payload.events", quiet=True):
+        bulk_evs = store.events_for([t["id"] for t in all_tasks])
+    t_rows = time.perf_counter()
     for t in all_tasks:
-        evs = store.events(t["id"])
+        evs = bulk_evs[t["id"]]
         all_evs.append(evs)  # month spend + scorecard count every task, archived or not
         all_lanes.append(stepspend.normalize_lane(t.get("lane")))
         evs_by_id[t["id"]] = evs
         for ts_val in _deploy_commit_times(evs):
             if t["repo"] not in last_deploy or ts_val > last_deploy[t["repo"]]:
                 last_deploy[t["repo"]] = ts_val
+    timing_mod.record("step", "payload.deploy_times", (time.perf_counter() - t_rows) * 1000.0,
+                      quiet=True)
+    t_rows = time.perf_counter()
     for t in all_tasks:
         evs = evs_by_id[t["id"]]
         arch = _is_archived(t)
@@ -783,8 +747,9 @@ def _tasks_payload(show_archived: bool = False, *, fetch_queue: bool = True) -> 
         budget = budgets[t["repo"]]
         if t["repo"] not in parity:
             try:  # cached on workflow mtimes; a broken workflow must never break the board
-                parity[t["repo"]] = ci_parity.cached(t["repo"], t.get("repo_path"),
-                                                     registry.load(t["repo"]))
+                with timing_mod.timed("payload.ci_parity", quiet=True):
+                    parity[t["repo"]] = ci_parity.cached(t["repo"], t.get("repo_path"),
+                                                         registry.load(t["repo"]))
             except Exception:
                 parity[t["repo"]] = None
         agy_cmd: str | None = None
@@ -884,9 +849,12 @@ def _tasks_payload(show_archived: bool = False, *, fetch_queue: bool = True) -> 
     rows.sort(key=lambda r: (not r["needs_you"], not r["active"], -r["_updated"]))
     for r in rows:
         del r["_updated"]
+    timing_mod.record("step", "payload.rows", (time.perf_counter() - t_rows) * 1000.0, quiet=True)
     tz = os.environ.get("COXD_TZ", "America/New_York")
-    spend_now = spend.status()  # cost_ledger: the one authoritative month total
-    return {"tasks": rows, "stages": STAGES,
+    with timing_mod.timed("payload.spend", quiet=True):
+        spend_now = spend.status()  # cost_ledger: the one authoritative month total
+    t_agg = time.perf_counter()
+    out = {"tasks": rows, "stages": STAGES,
             "agy_queue": _agy_queue_view(q_rows),
             "tz": tz,
             "needs_you": sum(r["needs_you"] for r in rows),
@@ -904,16 +872,60 @@ def _tasks_payload(show_archived: bool = False, *, fetch_queue: bool = True) -> 
             "agy_compare": agycompare.build(all_tasks, evs_by_id),
             "cost_trend": scorecard.weekly_cost_per_landed(all_tasks, evs_by_id, now, tz, weeks=8),
             "factory": factory.status(), "intake": intake.status(), "pii": pii_health.pill(), "spend": spend_now}
+    timing_mod.record("step", "payload.aggregates", (time.perf_counter() - t_agg) * 1000.0,
+                      quiet=True)
+    return out
 
 
 async def index(_: Request) -> HTMLResponse:
     return HTMLResponse(_HTML)
 
 
+_PAYLOAD_TTL_S = 2.0
+_PAYLOAD_LOCK = threading.Lock()  # single-flights the (slow) rebuild; waiters reuse its result
+_PAYLOAD_MEMO: dict[bool, tuple[float, tuple, dict]] = {}  # show_archived -> (ts, stamp, payload)
+
+
+def _memo_stamp() -> tuple:
+    """Change marker for everything the payload reads from disk: the db (+WAL) and the
+    small state files under the coxd home (registry entries, factory flag, pii, ...)."""
+    parts: list = [store.data_stamp()]
+    home = registry.home()
+    for d in (home, home / "repos", home / "pii"):
+        try:
+            with os.scandir(d) as it:
+                parts.append(sorted((e.name, e.stat().st_mtime_ns) for e in it if e.is_file()))
+        except OSError:
+            parts.append(None)
+    return tuple(parts)
+
+
+def _tasks_payload_memo(show_archived: bool = False) -> dict:
+    """`_tasks_payload` memoized for a couple of seconds, so SSE clients and polling
+    scripts share one build; any store write (db/WAL stamp) or the TTL invalidates.
+    BLOCKING: call via asyncio.to_thread."""
+    def fresh() -> dict | None:
+        hit = _PAYLOAD_MEMO.get(show_archived)
+        if hit and time.time() - hit[0] < _PAYLOAD_TTL_S and hit[1] == _memo_stamp():
+            return hit[2]
+        return None
+
+    got = fresh()
+    if got is not None:
+        return got
+    with _PAYLOAD_LOCK:
+        got = fresh()
+        if got is not None:
+            return got
+        stamp = _memo_stamp()  # taken BEFORE the build: a write mid-build re-invalidates
+        payload = _tasks_payload(show_archived=show_archived)
+        _PAYLOAD_MEMO[show_archived] = (time.time(), stamp, payload)
+        return payload
+
+
 async def api_tasks(req: Request) -> JSONResponse:
-    await asyncio.to_thread(_agy_queue_rows)
-    return JSONResponse(_tasks_payload(show_archived=req.query_params.get("all") == "1",
-                                       fetch_queue=False))
+    return JSONResponse(await asyncio.to_thread(
+        _tasks_payload_memo, req.query_params.get("all") == "1"))
 
 
 async def api_events(req: Request) -> JSONResponse:
@@ -936,14 +948,14 @@ async def api_task_plan(req: Request) -> JSONResponse:
 
 
 async def api_agy_queue(_: Request) -> JSONResponse:
-    """Ordered agy-handoff queue with file-overlap blocking status."""
-    await asyncio.to_thread(agy_handoff.sweep_closed_waiting)
-    tasks, events, open_pr_files, issue_labels = await asyncio.to_thread(
-        agy_handoff.queue_inputs)
-    rows = agy_handoff.queue(tasks, events, open_pr_files, issue_labels)
+    """Ordered agy-handoff queue with file-overlap blocking status. Cache read only:
+    the supervisor's refresh loop does the GitHub work (see agy_handoff.refresh_queue_cache)."""
+    ts, rows = agy_handoff.cached_queue()
     n_ready = sum(1 for r in rows if r["status"] == "ready")
     n_blocked = len(rows) - n_ready
-    return JSONResponse({"queue": rows, "ready": n_ready, "blocked": n_blocked})
+    return JSONResponse({"queue": rows, "ready": n_ready, "blocked": n_blocked,
+                         "as_of": ts,
+                         "stale": ts is None or time.time() - ts > agy_handoff.QUEUE_STALE_S})
 
 
 # Live agy progress, posted by the human's own `agy-next` script. Display only: held in
@@ -1082,8 +1094,10 @@ async def api_task_stop(req: Request) -> JSONResponse:
 
 async def api_task_resume(req: Request) -> JSONResponse:
     """Resume the SAME worker session with a human-provided note, then re-run the
-    shared gate->review->ship tail. For a needs_human task that already has real
-    committed work — a targeted unstick, not a from-scratch retry."""
+    shared gate->review->ship tail. For a needs_human or pr_ready task that already
+    has real committed work — a targeted unstick, not a from-scratch retry. When the
+    task has no prior session_id, fall back to queueing a fresh run (reason=None)
+    while still recording the note so run_task includes it in the worker brief."""
     tid = req.path_params["tid"]
     body = await req.json()
     note = str(body.get("note") or "").strip()
@@ -1096,12 +1110,15 @@ async def api_task_resume(req: Request) -> JSONResponse:
     # approved — the fix goes back to the same session and onto the same open PR.
     if t["state"] not in ("needs_human", "pr_ready"):
         return JSONResponse({"error": f"cannot resume from state '{t['state']}'"}, status_code=400)
-    if not t["session_id"]:
-        return JSONResponse({"error": "no prior session — use retry instead"}, status_code=400)
     # Queue it for the supervisor instead of running it here: that way it respects
     # the concurrency cap, the factory switch and the usage-limit wait, Stop can cancel
     # it, and a crash lands at needs_human instead of leaving it stuck "active".
     store.append_event(tid, "resume-request", {"note": note})
+    if not t["session_id"]:
+        # No prior session to resume: queue a fresh run (same as /retry) so the
+        # supervisor dispatches _run_one, which reads the recorded note into the brief.
+        store.set_state(tid, "queued", None)
+        return JSONResponse({"ok": True, "queued": True, "fresh": True})
     store.set_state(tid, "queued", HUMAN_RESUME)
     return JSONResponse({"ok": True, "queued": True})
 
@@ -1223,8 +1240,7 @@ async def api_restart(_: Request) -> JSONResponse:
     and fresh credentials from disk). Refuses while any task is active: an
     in-flight SDK session would be orphaned mid-call, exactly what happened
     tonight requiring a manual worktree inspection + re-queue afterward."""
-    await asyncio.to_thread(_agy_queue_rows)
-    payload = _tasks_payload(fetch_queue=False)
+    payload = await asyncio.to_thread(_tasks_payload)
     if payload["active"] > 0:
         return JSONResponse(
             {"error": f"{payload['active']} task(s) still active — wait for them "
@@ -1241,11 +1257,15 @@ async def sse(req: Request) -> EventSourceResponse:
 
     async def gen():
         while True:
-            await asyncio.to_thread(_agy_queue_rows)
-            yield {"data": json.dumps(_tasks_payload(show_archived=show_archived,
-                                                     fetch_queue=False))}
+            payload = await asyncio.to_thread(_tasks_payload_memo, show_archived)
+            yield {"data": json.dumps(payload)}
             await asyncio.sleep(2)
     return EventSourceResponse(gen())
+
+
+async def api_timing(_: Request) -> JSONResponse:
+    """Read-only: {label: {count, p50_ms, max_ms}} for requests (path:) and steps (step:)."""
+    return JSONResponse(timing_mod.summary())
 
 
 async def api_repos(_: Request) -> JSONResponse:
@@ -1581,7 +1601,38 @@ class _GuardMiddleware:
         return await self.app(scope, receive, send)
 
 
-app = Starlette(middleware=[Middleware(_GuardMiddleware)], routes=[
+_TASK_PATH_RE = re.compile(r"^/api/task/[^/]+(?=/|$)")
+_REPO_PATH_RE = re.compile(r"^/api/repo/[^/]+(?=/|$)")
+_SUGGESTION_PATH_RE = re.compile(r"^/api/suggestion/[^/]+(?=/|$)")
+
+
+def _path_label(path: str) -> str:
+    """Bounded label for a request path: ids collapsed so the timing summary can't grow."""
+    path = _TASK_PATH_RE.sub("/api/task/{tid}", path)
+    path = _REPO_PATH_RE.sub("/api/repo/{repo}", path)
+    path = _SUGGESTION_PATH_RE.sub("/api/suggestion/{sid}", path)
+    return path if path in _KNOWN_PATHS else "other"
+
+
+class _TimingMiddleware:
+    """One `timing path=<p> ms=<n>` log line + summary sample per HTTP request.
+    Pure ASGI (no body buffering). /events is skipped: an SSE stream is open for hours."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope.get("path") == "/events":
+            return await self.app(scope, receive, send)
+        t0 = time.perf_counter()
+        try:
+            return await self.app(scope, receive, send)
+        finally:
+            path = scope.get("path", "")
+            timing_mod.record("path", _path_label(path), (time.perf_counter() - t0) * 1000.0)
+
+
+app = Starlette(middleware=[Middleware(_TimingMiddleware), Middleware(_GuardMiddleware)], routes=[
     Route("/", index),
     Route("/manifest.webmanifest", manifest),
     Route("/sw.js", service_worker),
@@ -1612,8 +1663,10 @@ app = Starlette(middleware=[Middleware(_GuardMiddleware)], routes=[
     Route("/api/suggestion/{sid}/approve", api_suggestion_approve, methods=["POST"]),
     Route("/api/suggestion/{sid}/reject", api_suggestion_reject, methods=["POST"]),
     Route("/api/rule/retire", api_rule_retire, methods=["POST"]),
+    Route("/api/timing", api_timing),
     Route("/events", sse),
 ])
+_KNOWN_PATHS = {getattr(r, "path", "") for r in app.routes}
 
 _HTML = """<!doctype html><html><head><meta charset=utf-8><title>coxd</title>
 <meta name=viewport content="width=device-width,initial-scale=1">

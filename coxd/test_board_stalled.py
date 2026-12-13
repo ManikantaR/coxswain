@@ -49,7 +49,7 @@ def _payload_at(now: float) -> dict:
     orig_time = time.time
     time.time = lambda: now
     try:
-        return board._tasks_payload(fetch_queue=False)
+        return board._tasks_payload()
     finally:
         time.time = orig_time
 

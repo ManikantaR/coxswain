@@ -20,6 +20,7 @@ from pathlib import Path
 import envscrub
 import quota
 import sandbox
+import stophook
 from claude_agent_sdk import (
     AssistantMessage,
     ClaudeAgentOptions,
@@ -269,21 +270,34 @@ def result_payload(result, model: str, with_usage: bool = True) -> dict:
 # in the coxd process) pushes and opens PRs. A worker holding GH_TOKEN could `gh pr
 # merge` or push main, and the text-matching boundary hook is easy to route around.
 # See envscrub.py.
+def worker_hooks(worktree: Path, boundary, emit: Emit, stop_entry: dict | None) -> dict:
+    hooks: dict = {"PreToolUse": [
+        HookMatcher(matcher="Bash", hooks=[boundary]),
+        HookMatcher(matcher="Write", hooks=[boundary]),
+        HookMatcher(matcher="Edit", hooks=[boundary]),
+    ]}
+    if stophook.enabled(stop_entry):
+        hooks["Stop"] = [HookMatcher(
+            hooks=[stophook.make_stop_hook(worktree, stop_entry, emit)],
+            timeout=stophook.HOOK_TIMEOUT_S)]
+    return hooks
+
+
 async def run_worker(worktree: Path, prompt: str, model: str, emit: Emit,
                      resume: str | None = None, effort: str = "medium",
                      task_budget_tokens: int | None = _WORKER_TASK_BUDGET_TOKENS,
-                     max_budget_usd: float | None = _WORKER_MAX_BUDGET_USD) -> WorkerResult:
-    """Implement (or fix, if `resume` is set) in the worktree. No push allowed."""
+                     max_budget_usd: float | None = _WORKER_MAX_BUDGET_USD,
+                     stop_entry: dict | None = None) -> WorkerResult:
+    """Implement (or fix, if `resume` is set) in the worktree. No push allowed.
+
+    `stop_entry` (the repo's registry entry) enables the Stop-hook done-check (stophook.py)
+    unless the repo set `stop_hook: false`."""
     boundary = _make_boundary_hook(worktree)
     options = ClaudeAgentOptions(
         model=model, cwd=str(worktree), effort=effort,
         allowed_tools=["Bash", "Write", "Read", "Edit", "Glob", "Grep"],
         disallowed_tools=_WORKER_DENY,
-        hooks={"PreToolUse": [
-            HookMatcher(matcher="Bash", hooks=[boundary]),
-            HookMatcher(matcher="Write", hooks=[boundary]),
-            HookMatcher(matcher="Edit", hooks=[boundary]),
-        ]},
+        hooks=worker_hooks(worktree, boundary, emit, stop_entry),
         permission_mode="bypassPermissions",
         env=envscrub.sdk_blanking(), cli_path=sandbox.cli_path(),
         resume=resume, max_turns=100,
