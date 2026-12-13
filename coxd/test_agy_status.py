@@ -45,6 +45,7 @@ def post(tid, body=None, **kw):
 
 
 def row(tid):
+    board._PAYLOAD_MEMO.clear()  # read-after-write: skip the board's 2s payload memo
     return next(x for x in c.get("/api/tasks").json()["tasks"] if x["id"] == tid)
 
 
