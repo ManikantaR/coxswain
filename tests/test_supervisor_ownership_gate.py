@@ -16,6 +16,17 @@ def _import_supervisor():
     import types
     from unittest import mock
 
+    before = dict(sys.modules)
+    try:
+        return _import_with_stubs(importlib, types, mock)
+    finally:
+        # Don't leak the stubs (or the modules imported against them: lane, dispatch, ...)
+        # into other test modules, which stub/import those themselves.
+        for k in [k for k in sys.modules if k not in before]:
+            del sys.modules[k]
+
+
+def _import_with_stubs(importlib, types, mock):
     for _ in range(50):
         try:
             return importlib.import_module("supervisor")
