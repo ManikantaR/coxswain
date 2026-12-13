@@ -119,14 +119,17 @@ wt = root / "wt"
 git(main, "checkout", "-q", "main")
 git(main, "worktree", "add", "-q", str(wt), "merged")
 stale_origin()
+d_stale = gate.diff(wt, entry={"target_branch": "main"})
+check("without a refresh the stale ref widens the diff (why the pass refreshes)",
+      "lib/other.txt" in d_stale)
+check("refresh_target updates origin/main from the main checkout",
+      gate.refresh_target(main, {"target_branch": "main"}))
 d = gate.diff(wt, entry={"target_branch": "main"})
 check("gate.diff: merged-in main file excluded, own file kept",
       "lib/other.txt" not in d and "src/own.txt" in d)
-stale_origin()
 rd = gate.review_diff(wt, {"target_branch": "main"})
 check("review_diff: merged-in main file excluded, own file kept",
       "lib/other.txt" not in rd and "src/own.txt" in rd)
-stale_origin()
 check("has_changes true for the branch's own change",
       gate.has_changes(wt, {"target_branch": "main"}))
 git(main, "worktree", "remove", "--force", str(wt))

@@ -24,7 +24,7 @@ import store  # noqa: E402
 
 notify.notify_async = lambda *a, **k: None
 gate.diff = lambda wt, base=None, entry=None: "DIFF-BODY +added line"
-gate._base_ref = lambda wt: "origin/main"
+gate._base_ref = lambda wt, entry=None: "origin/main"
 sys.modules["ship"] = SimpleNamespace(ship=lambda tid: ("local", None))
 loop.registry.load = lambda repo: None
 

@@ -288,6 +288,13 @@ async def _autofix(task_id: str, wt: Path, entry: dict, emit) -> None:
     emit("autofix", res)
 
 
+async def _refresh_base(task_id: str, entry: dict | None) -> None:
+    """Refresh origin/<target> from the main checkout; call once at the start of a
+    review pass (best effort, bounded by gate.FETCH_TIMEOUT)."""
+    t = store.get_task(task_id) or {}
+    await asyncio.to_thread(gate.refresh_target, t.get("repo_path"), entry)
+
+
 async def _green_guard(task_id: str, wt: Path, r):
     """Deterministic "green but wrong" check (weakened tests) on the FULL branch diff,
     merged into the review outcome so the findings reach the review event, the task record
@@ -410,6 +417,7 @@ async def _gate_review_ship(task_id: str, wt: Path, repo: str, entry: dict,
     # --- one review pass ---------------------------------------------------
     if _review_capped(task_id):  # e.g. a human-resumed task that already used its rounds
         return _review_cap_stop(task_id, emit)
+    await _refresh_base(task_id, entry)
     if not await asyncio.to_thread(gate.has_changes, wt, entry):
         return _terminal(task_id, "needs_human", "empty-diff")
     store.set_state(task_id, "reviewing")
@@ -420,7 +428,7 @@ async def _gate_review_ship(task_id: str, wt: Path, repo: str, entry: dict,
         rv_input = await asyncio.to_thread(gate.rereview_input, wt, entry, prev[0], prev[1])
         rv_model, rv_effort = rereview_model, rereview_effort
     else:
-        rv_input = gate.review_diff(wt, entry)
+        rv_input = await asyncio.to_thread(gate.review_diff, wt, entry)
         rv_model, rv_effort = review_model, review_effort
     r = await lane.review(rv_input, rv_model, emit, effort=rv_effort,
                           worktree=wt)
@@ -462,6 +470,7 @@ async def _gate_review_ship(task_id: str, wt: Path, repo: str, entry: dict,
             return _review_cap_stop(task_id, emit, r.findings)
         store.set_state(task_id, "reviewing")
         prev_findings = r.findings
+        await _refresh_base(task_id, entry)
         rv_input = await asyncio.to_thread(gate.rereview_input, wt, entry, head, prev_findings)
         head = await asyncio.to_thread(gate.head_sha, wt)
         r = await lane.review(rv_input, rereview_model, emit, effort=rereview_effort,
@@ -601,6 +610,7 @@ async def _agy_continue(task_id: str, t: dict, emit) -> str:
     store.set_gate_steps(task_id, g.get("steps"), g.get("test_output"))
     if _review_capped(task_id):
         return _review_cap_stop(task_id, emit)
+    await _refresh_base(task_id, entry)
     if not await asyncio.to_thread(gate.has_changes, wt, entry):
         return _terminal(task_id, "needs_human", "empty-diff")
     store.set_state(task_id, "reviewing")
@@ -610,7 +620,7 @@ async def _agy_continue(task_id: str, t: dict, emit) -> str:
         rv_input = await asyncio.to_thread(gate.rereview_input, wt, entry, prev[0], prev[1])
         rv_model, rv_effort = cfg["rereview_model"], cfg["rereview_effort"]
     else:
-        rv_input = gate.review_diff(wt, entry)
+        rv_input = await asyncio.to_thread(gate.review_diff, wt, entry)
         rv_model, rv_effort = cfg["review_model"], cfg["review_effort"]
     r = await lane.review(rv_input, rv_model, emit,
                           effort=rv_effort, worktree=wt)
@@ -750,7 +760,7 @@ def _fresh_prompt(task_id: str, wt: Path, feedback: str) -> str:
     return (f"Your earlier session ended without making any change, and its context is "
             f"gone. Task brief:\n{brief}\n\n"
             f"Feedback to address in this round:\n{feedback}\n\n"
-            f"FIRST read `git log` and `git diff {gate._base_ref(wt)}...HEAD` to see what "
+            f"FIRST read `git log` and `git diff {gate._base_ref(wt, reg)}...HEAD` to see what "
             "is already done, then make the fix, re-run the checks and commit. "
             "Do not push.")
 
@@ -764,7 +774,7 @@ def _fix_brief(task_id: str, wt: Path, feedback: str) -> str:
     t = store.get_task(task_id)
     reg = registry.load(t["repo"]) or {}
     intent = registry.data_guard_brief(reg, t["brief"])  # keep the synthetic-only rule
-    base = gate._base_ref(wt)
+    base = gate._base_ref(wt, reg)
     try:  # three-dot: changes on this branch since the merge-base, as gate.diff does
         stat = sandbox.run_in_worktree(["git", "diff", f"{base}...HEAD", "--stat"], wt).stdout
     except Exception:
@@ -803,7 +813,7 @@ async def _resume_fix(task_id: str, wt: Path, model: str, emit, feedback: str,
     (`_fix_brief`) instead of resuming the full implement history."""
     store.set_state(task_id, "fixing")
     if fresh:
-        sid, prompt = None, _fix_brief(task_id, wt, feedback)
+        sid, prompt = None, await asyncio.to_thread(_fix_brief, task_id, wt, feedback)
     else:
         sid, prompt = store.get_task(task_id)["session_id"], feedback  # resume the SAME session
     before = _snapshot(wt)
@@ -823,8 +833,8 @@ async def _resume_fix(task_id: str, wt: Path, model: str, emit, feedback: str,
     emit("fresh-session", {"reason": "fix round made no change (HEAD unchanged, "
                                      "tree clean); session likely out of budget"})
     before = _snapshot(wt)
-    wr = await lane.run_worker(wt, _fresh_prompt(task_id, wt, feedback), model, emit,
-                               resume=None, effort=effort)
+    fresh_prompt = await asyncio.to_thread(_fresh_prompt, task_id, wt, feedback)
+    wr = await lane.run_worker(wt, fresh_prompt, model, emit, resume=None, effort=effort)
     store.add_cost(task_id, wr.cost)
     store.set_summary(task_id, wr.summary)
     if wr.session_id:

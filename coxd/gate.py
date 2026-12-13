@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import glob
 import json
+import logging
 import os
 import posixpath
 import re
@@ -21,6 +22,8 @@ from urllib.parse import quote
 
 import envscrub
 import sandbox
+
+log = logging.getLogger("coxd.gate")
 
 
 def _check_migrations(worktree: Path) -> str | None:
@@ -271,17 +274,43 @@ def _target_name(entry: dict | None) -> str | None:
     return None
 
 
-def target_base(worktree: Path, entry: dict | None = None) -> str:
-    """`_base_ref`, after refreshing origin's target branch so main commits merged since
-    the task started are not mistaken for the branch's own change. The fetch is best
-    effort (no remote / no network in the sandbox → the existing local ref is used)."""
+FETCH_TIMEOUT = 20  # seconds; a hung remote must never stall a review/gate pass
+
+
+def refresh_target(repo_path: str | Path | None, entry: dict | None = None,
+                   timeout: float = FETCH_TIMEOUT) -> bool:
+    """Refresh origin/<target> from the MAIN checkout (never from the worker-owned
+    worktree: root must not run git against a config/hooks the worker controls), so main
+    commits merged since the task started are not mistaken for the branch's own change.
+    Worktrees share the repo's refs, so `_base_ref` then sees the fresh ref.
+
+    Call once per review pass, not per diff. Best effort: no path, no remote, no network,
+    a failure or a timeout is logged and the existing (possibly stale) ref is used —
+    a stale base only widens the diff. Returns True when the fetch succeeded."""
+    if not repo_path or not Path(repo_path).is_dir():
+        return False
     tb = _target_name(entry)
+    cmd = ["git", "fetch", "--quiet", "origin", *([tb] if tb else [])]
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}  # never block on a credential prompt
     try:
-        sandbox.run_in_worktree(
-            ["git", "fetch", "--quiet", "origin", *([tb] if tb else [])], worktree)
-    except Exception:  # noqa: BLE001 — fail open: a stale base only widens the diff
-        pass
-    return _base_ref(worktree, entry)
+        # own session + DEVNULL: on timeout the whole group (git + ssh/helpers) is killed
+        # and no inherited pipe can keep us waiting
+        p = subprocess.Popen(cmd, cwd=str(repo_path), env=env, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+    except Exception as e:  # noqa: BLE001
+        log.warning("target refresh not started: %s", e)
+        return False
+    try:
+        return p.wait(timeout=timeout) == 0
+    except subprocess.TimeoutExpired:
+        log.warning("target refresh timed out after %ss; using the existing base ref", timeout)
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except Exception:  # noqa: BLE001
+            p.kill()
+        p.wait()
+        return False
 
 
 def _base_ref(worktree: Path, entry: dict | None = None) -> str:
@@ -361,7 +390,7 @@ def diff(worktree: Path, base: str | None = None, entry: dict | None = None) -> 
     scoping, so review always sees everything since origin/main, regardless of how
     many commits (fix-rounds) are on the branch.
     """
-    base = base or target_base(worktree, entry)
+    base = base or _base_ref(worktree, entry)
     r = sandbox.run_in_worktree(["git", "diff", f"{base}...HEAD"], worktree)
     if r.returncode != 0:  # e.g. no common ancestor — fall back to the last commit's diff
         r = sandbox.run_in_worktree(["git", "show", "HEAD"], worktree)
@@ -371,7 +400,7 @@ def diff(worktree: Path, base: str | None = None, entry: dict | None = None) -> 
 def has_changes(worktree: Path, entry: dict | None = None) -> bool:
     """True when HEAD has a non-empty diff against the base ref; fails open on error."""
     try:
-        base = target_base(worktree, entry)
+        base = _base_ref(worktree, entry)
         r = sandbox.run_in_worktree(["git", "diff", "--quiet", f"{base}...HEAD"], worktree)
     except Exception:
         return True
@@ -594,7 +623,7 @@ def _hard_cap(text: str, budget: int) -> str:
 
 
 def _review_diff(worktree: Path, entry: dict | None, base: str | None, budget: int) -> str:
-    base = base or target_base(worktree, entry)
+    base = base or _base_ref(worktree, entry)
     pats = _review_patterns(entry)
     specs = [_pathspec(p) for p in pats]
     all_files = _numstat(worktree, base, [])
