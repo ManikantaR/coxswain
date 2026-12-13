@@ -505,19 +505,40 @@ def apply(outcome: Any, diff_text: str, brief: str = "",
 
     Only a `reviewed` outcome is touched. Blocking hits go first; an `approve` becomes
     `fix` (a `reject` stays `reject`); informational hits are appended and never change
-    the verdict. Waived findings (see `scan`) are dropped; if that leaves none, `outcome` is
-    returned unchanged."""
+    the verdict. Waived findings (see `scan`) are dropped from both deterministic hits and
+    model findings (matched by `_finding_key`); if waiving model findings leaves a `fix`
+    outcome with no `high` or `med` findings, the verdict downgrades to `approve` (a
+    `reject` never changes). If there are no hits and nothing was waived from the model
+    findings, `outcome` is returned unchanged."""
     if getattr(outcome, "outcome", None) != "reviewed":
         return outcome
     hits = scan(diff_text, brief, waivers, waived_out)
-    if not hits:
+    model_findings = list(outcome.findings or [])
+    model_waived = False
+    if waivers:
+        kept_model: list[Any] = []
+        for f in model_findings:
+            if isinstance(f, dict) and _finding_key(f) in waivers:
+                model_waived = True
+                if waived_out is not None:
+                    waived_out.append(f)
+            else:
+                kept_model.append(f)
+    else:
+        kept_model = model_findings
+    if not hits and not model_waived:
         return outcome
     blocking = [h for h in hits if h["severity"] == "high"]
     info = [h for h in hits if h["severity"] != "high"]
+    findings = blocking + kept_model + info
     verdict = outcome.verdict
     if blocking and verdict == "approve":
         verdict = "fix"
+    elif (model_waived and verdict == "fix"
+          and not any(isinstance(f, dict) and f.get("severity") in ("high", "med")
+                      for f in findings)):
+        verdict = "approve"
     merged = copy.copy(outcome)
     merged.verdict = verdict
-    merged.findings = blocking + list(outcome.findings) + info
+    merged.findings = findings
     return merged
