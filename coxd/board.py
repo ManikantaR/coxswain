@@ -78,7 +78,7 @@ _ARCHIVE_DAYS = store.ARCHIVE_DAYS
 # (a worker-error during implement looked identical to a real review rejection).
 _REASON_STAGE = {
     "worker-error": 0, "coxd-error": 0, "no-changes": 0, "merge-conflict": 3,
-    "gate-red": 1, "worker-stalled": 1,
+    "gate-red": 1, "gate-infra": 1, "worker-stalled": 1,
     "review-error": 2, "review-findings": 2, "review-cap": 2, "empty-diff": 2,
     "push-rejected": 3, "pr-error": 3,
     "pii-block": 3, "pii-scan-error": 3,
@@ -234,6 +234,10 @@ REASON_SENTENCES: dict[str, str] = {
     "review-error": "The review step hit an error. Resume to re-run the review.",
     "gate-red": (
         "One or more checks failed. Read the events and resume with a note on how to fix it."
+    ),
+    "gate-infra": (
+        "Checks hit a machine error (permission or disk). "
+        "It retries once automatically; if it repeats, check the host."
     ),
     "review-findings": (
         "The reviewer found issues to address. Read the findings and resume with a note."
@@ -425,6 +429,13 @@ def status_line(kind, data, state=None, *, fix_round: int | None = None) -> str:
         return "Skipped re-plan while agy is running"
     if kind == "agy-salvaged":
         return "Merged agy work onto latest main"
+    if kind == "gate-infra":
+        sig = data.get("signature")
+        return (
+            f"Gate hit a machine error ({sig})"
+            if isinstance(sig, str) and sig
+            else "Gate hit a machine error"
+        )
     if kind == "gate":
         passed = data.get("passed")
         if passed is True:

@@ -434,6 +434,12 @@ async def _evidence(task_id: str, wt: Path, entry: dict, emit) -> None:
     emit("evidence", ev)
 
 
+def _gate_infra_stop(task_id: str, g: dict, emit) -> str:
+    """Stop on a gate machine/infra error without starting a fix round."""
+    emit("gate-infra", {"signature": g["infra"], "failing": g.get("failing")})
+    return _terminal(task_id, "needs_human", "gate-infra")
+
+
 async def _gate_review_ship(task_id: str, wt: Path, repo: str, entry: dict,
                             worker_model: str, review_model: str, effort: str,
                             emit, review_effort: str = "medium",
@@ -457,6 +463,8 @@ async def _gate_review_ship(task_id: str, wt: Path, repo: str, entry: dict,
         if g["passed"]:
             store.set_gate_steps(task_id, g.get("steps"), g.get("test_output"))
             break
+        if g.get("infra"):
+            return _gate_infra_stop(task_id, g, emit)
         if fixes >= MAX_FIX:
             return _terminal(task_id, "needs_human", "gate-red")
         fixes += 1
@@ -474,6 +482,8 @@ async def _gate_review_ship(task_id: str, wt: Path, repo: str, entry: dict,
             g = await asyncio.to_thread(gate.run_gate, wt, entry)
             emit("gate", g)
             if not g["passed"]:
+                if g.get("infra"):
+                    return _gate_infra_stop(task_id, g, emit)
                 return _terminal(task_id, "needs_human", "worker-stalled")
             store.set_gate_steps(task_id, g.get("steps"), g.get("test_output"))
             break
@@ -529,6 +539,8 @@ async def _gate_review_ship(task_id: str, wt: Path, repo: str, entry: dict,
         g = await asyncio.to_thread(gate.run_gate, wt, entry)
         emit("gate", g)
         if not g["passed"]:
+            if g.get("infra"):
+                return _gate_infra_stop(task_id, g, emit)
             return _terminal(task_id, "needs_human", "gate-red")
         store.set_gate_steps(task_id, g.get("steps"))
         # The fix changed the code that ships: re-drive it so the PR's evidence is current.
@@ -668,6 +680,8 @@ async def _agy_continue(task_id: str, t: dict, emit) -> str:
     g = await asyncio.to_thread(gate.run_gate, wt, entry)
     emit("gate", g)
     if not g["passed"]:
+        if g.get("infra"):
+            return _gate_infra_stop(task_id, g, emit)
         if agy_handoff.rounds_used(task_id) >= agy_handoff.MAX_FIX_ROUNDS:
             return _terminal(task_id, "needs_human", "gate-red")
         plan = f"The gate failed at {g['failing']}:\n{g.get('reason', '')}\n"
