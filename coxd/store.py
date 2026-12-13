@@ -543,23 +543,29 @@ def list_tasks() -> list[dict]:
         return [dict(r) for r in c.execute("SELECT * FROM tasks ORDER BY created DESC")]
 
 
+def repo_priority() -> list[str]:
+    """Repo names from COXD_REPO_PRIORITY (comma-separated, highest priority first).
+    Read on every call; blanks are ignored and duplicates keep their first position."""
+    seen: dict[str, None] = {}
+    for p in os.environ.get("COXD_REPO_PRIORITY", "").split(","):
+        if p.strip():
+            seen.setdefault(p.strip(), None)
+    return list(seen)
+
+
 def queued_tasks() -> list[dict]:
     """Return unarchived queued tasks ordered by COXD_REPO_PRIORITY, then age.
 
-    Reads COXD_REPO_PRIORITY (comma-separated repo names) on every call; unlisted
-    repos follow listed ones in created order, and empty/unset keeps created order.
+    Unlisted repos follow listed ones in created order; empty/unset keeps created
+    order. The scheduler's `supervisor.fair_order` honours the same priority.
     """
     with _conn() as c:
         rows = [dict(r) for r in
                 c.execute("SELECT * FROM tasks WHERE state='queued' "
                           "AND archived_at IS NULL ORDER BY created")]
-    raw = os.environ.get("COXD_REPO_PRIORITY", "")
-    order = [p.strip() for p in raw.split(",") if p.strip()]
-    if not order:
+    rank = {name: i for i, name in enumerate(repo_priority())}
+    if not rank:
         return rows
-    rank: dict[str, int] = {}
-    for name in order:
-        rank.setdefault(name, len(rank))
     return sorted(rows, key=lambda t: (rank.get(t["repo"], len(rank)), t["created"]))
 
 

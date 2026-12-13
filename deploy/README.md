@@ -177,6 +177,10 @@ venv, and test temp files fsync'd to the mirrored disks. Now:
   caches (`PNPM_STORE_DIR`, `PIP_CACHE_DIR`, `UV_CACHE_DIR`, `UV_LINK_MODE=hardlink`). They sit
   inside the `/work` volume on purpose: hard-links only work within one filesystem, so a
   separate cache volume would copy again. Set by `sandbox.wrap()` and `deploy/coxd-claude`.
+- `COXD_REPO_PRIORITY` (optional, comma-separated repo names, highest priority first) makes
+  the scheduler start queued tasks of listed repos before later-listed ones and before all
+  unlisted repos. Listed repos are strict tiers; the unlisted repos share the usual
+  round-robin fairness. It is read on every scheduler tick; unset keeps pure round-robin.
 - `/tmp/coxd` is a 2 GB tmpfs (`COXD_WORKER_TMPDIR`) and is the worker's `TMPDIR` (and coxd's).
   It is mounted `exec` (docker's tmpfs default is `noexec`, which breaks tests that run stub scripts).
   Anything bigger than 2 GB of temp data fails with ENOSPC rather than hitting the disks.

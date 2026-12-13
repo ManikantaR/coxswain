@@ -12,6 +12,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 os.environ["COXD_HOME"] = tempfile.mkdtemp(prefix="coxd-priority-")
 
 import store  # noqa: E402
+import supervisor  # noqa: E402
 
 fails = 0
 
@@ -114,6 +115,33 @@ def _run_checks() -> int:
         _seed("t-beta-q", "repo-beta", 100.0)
         os.environ["COXD_REPO_PRIORITY"] = "repo-alpha,repo-beta"
         check("non-queued tasks stay excluded", _ids() == ["t-alpha-q", "t-beta-q"])
+
+        # 7. Scheduler path: fair_order keeps priority even after the rotation moved on.
+        _reset()
+        _seed("a1", "repo-alpha", 100.0)
+        _seed("a2", "repo-alpha", 110.0)
+        _seed("b1", "repo-beta", 120.0)
+        os.environ["COXD_REPO_PRIORITY"] = "repo-alpha"
+        fo = lambda after: [t["id"] for t in supervisor.fair_order(store.queued_tasks(), after)]  # noqa: E731
+        check("fair_order: priority repo first", fo(None) == ["a1", "a2", "b1"])
+        check("fair_order: rotation does not override priority",
+              fo("repo-alpha") == ["a1", "a2", "b1"])
+        # Unlisted repos still round-robin among themselves, behind listed ones.
+        _seed("c1", "repo-gamma", 130.0)
+        _seed("c2", "repo-gamma", 140.0)
+        _seed("d1", "repo-delta", 150.0)
+        check("fair_order: unlisted repos share the rotation",
+              fo(None) == ["a1", "a2", "b1", "c1", "d1", "c2"])
+        check("fair_order: rotation applies within unlisted tier",
+              fo("repo-beta") == ["a1", "a2", "c1", "d1", "b1", "c2"])
+        # Two listed repos: strict order by listing, not round-robin.
+        os.environ["COXD_REPO_PRIORITY"] = "repo-beta,repo-alpha"
+        check("fair_order: listed repos are strict tiers",
+              fo("repo-beta")[:3] == ["b1", "a1", "a2"])
+        # Unset keeps pure fair round-robin.
+        os.environ.pop("COXD_REPO_PRIORITY", None)
+        check("fair_order: unset priority is plain round-robin",
+              fo("repo-alpha")[0] == "b1")
     finally:
         if saved is None:
             os.environ.pop("COXD_REPO_PRIORITY", None)
