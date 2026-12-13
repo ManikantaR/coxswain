@@ -57,8 +57,12 @@ def _conn() -> sqlite3.Connection:
             best_streak INTEGER NOT NULL DEFAULT 0, updated REAL);
         CREATE TABLE IF NOT EXISTS cost_ledger(
             task_id TEXT, ts REAL, delta REAL);
+        CREATE TABLE IF NOT EXISTS notify_log(
+            ts REAL, task_id TEXT, title TEXT, priority TEXT,
+            reason TEXT, channels TEXT, silent INTEGER);
         CREATE INDEX IF NOT EXISTS cost_ts ON cost_ledger(ts);
         CREATE INDEX IF NOT EXISTS ev_task ON events(task_id, seq);
+        CREATE INDEX IF NOT EXISTS notify_ts ON notify_log(ts);
         """
     )
     # migrate older dbs: CREATE TABLE IF NOT EXISTS won't add columns to an
@@ -544,6 +548,41 @@ def append_event(task_id: str, kind: str, data: dict | None = None) -> None:
     if kind in _STATUS_KINDS:
         import status  # lazy: status imports store
         status.refresh_for_task(task_id)
+
+
+def log_notify(title: str, priority: str, reason: str | None, channels: list[str],
+               silent: bool, task_id: str | None = None) -> None:
+    """Record a notification send attempt (metadata only — never message body or copy_text).
+    When task_id is set, also appends a `notify-sent` event on that task."""
+    ch = list(channels)
+    is_silent = bool(silent)
+    with _conn() as c:
+        c.execute(
+            "INSERT INTO notify_log(ts,task_id,title,priority,reason,channels,silent) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (time.time(), task_id, title, priority, reason, json.dumps(ch),
+             1 if is_silent else 0),
+        )
+    if task_id:
+        append_event(task_id, "notify-sent", {
+            "title": title,
+            "priority": priority,
+            "reason": reason,
+            "channels": ch,
+            "silent": is_silent,
+        })
+
+
+def notify_counts(days: float = 7, now: float | None = None) -> list[dict]:
+    """Counts of logged notifications by title over the last `days` days."""
+    cutoff = (time.time() if now is None else now) - days * 86400
+    with _conn() as c:
+        rows = c.execute(
+            "SELECT title, COUNT(*) n FROM notify_log WHERE ts >= ? "
+            "GROUP BY title ORDER BY n DESC, title",
+            (cutoff,),
+        ).fetchall()
+    return [{"title": r["title"], "n": int(r["n"])} for r in rows]
 
 
 def get_task(task_id: str) -> dict | None:

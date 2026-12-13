@@ -10,6 +10,7 @@ is a typed retryable state, never cached as a verdict (the Run-B fix).
 from __future__ import annotations
 
 import asyncio
+import inspect
 import subprocess
 from pathlib import Path
 
@@ -725,9 +726,9 @@ async def _agy_continue(task_id: str, t: dict, emit) -> str:
             agy_handoff.record_claude_round(task_id, "review")
             return await _agy_claude_fix(task_id, t, wt, cfg, emit, source="review")
         store.set_state(task_id, "needs_choice", "review-findings")
-        notify.notify_async("coxd · needs your choice (agy)",
-                            f"{task_id}: review has findings — Send to agy or Let Claude fix",
-                            priority="high")
+        _notify_async("coxd · needs your choice (agy)",
+                      f"{task_id}: review has findings — Send to agy or Let Claude fix",
+                      "high", task_id=task_id, reason="review-findings")
         return "needs_choice"
     return _terminal(task_id, "needs_human", "review-findings")
 
@@ -937,16 +938,34 @@ async def _resume_fix(task_id: str, wt: Path, model: str, emit, feedback: str,
     return False
 
 
+def _notify_async(title: str, message: str, priority: str = "default", *,
+                  task_id: str | None = None, reason: str | None = None) -> None:
+    fn = notify.notify_async
+    try:
+        params = inspect.signature(fn).parameters
+        accepts_meta = (
+            "task_id" in params
+            or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+        )
+    except (TypeError, ValueError):
+        accepts_meta = True
+    if accepts_meta:
+        fn(title, message, priority, task_id=task_id, reason=reason)
+    else:
+        fn(title, message, priority)
+
+
 def _terminal(task_id: str, state: str, reason: str | None) -> str:
     store.set_state(task_id, state, reason)
     if state in ("pr_ready", "needs_human"):  # the AFK ping
         t = store.get_task(task_id)
         if state == "pr_ready":
             if t and t.get("lane") != AGY_LANE:
-                notify.notify_async("coxd · ready to merge", f"{task_id} ({t['repo']})")
+                _notify_async("coxd · ready to merge", f"{task_id} ({t['repo']})",
+                              task_id=task_id, reason=reason or "pr_ready")
         else:
             import triage
-            notify.notify_async(f"coxd · needs you ({reason})",
-                                f"{task_id} ({t['repo']})\n{triage.next_step_line(t)}",
-                                priority="high")
+            _notify_async(f"coxd · needs you ({reason})",
+                          f"{task_id} ({t['repo']})\n{triage.next_step_line(t)}",
+                          "high", task_id=task_id, reason=reason)
     return state

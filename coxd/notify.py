@@ -19,6 +19,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import registry
+import store
 
 
 def _config() -> dict:
@@ -50,7 +51,8 @@ def _safe_copy_text(copy_text: str | None) -> str | None:
 
 
 def notify(title: str, message: str, priority: str = "default",
-           copy_text: str | None = None) -> list[str]:
+           copy_text: str | None = None, *,
+           task_id: str | None = None, reason: str | None = None) -> list[str]:
     """Send to every configured channel. Returns which fired (for tests/logs).
 
     Low-priority messages, and anything inside the household quiet window, arrive
@@ -59,13 +61,23 @@ def notify(title: str, message: str, priority: str = "default",
     url = cfg.get("board_url")
     silent = priority == "low" or in_quiet_hours()
     safe_copy = _safe_copy_text(copy_text)
+    use_ntfy = bool(cfg.get("ntfy_topic"))
+    use_tg = bool(cfg.get("telegram_token") and cfg.get("telegram_chat"))
+    if not (use_ntfy or use_tg):
+        return []
     sent: list[str] = []
-    if cfg.get("ntfy_topic"):
-        _ntfy(cfg, title, message, url, "min" if silent else priority, copy_text=safe_copy)
-        sent.append("ntfy")
-    if cfg.get("telegram_token") and cfg.get("telegram_chat"):
-        _telegram(cfg, title, message, url, silent=silent, copy_text=safe_copy)
-        sent.append("telegram")
+    try:
+        if use_ntfy:
+            _ntfy(cfg, title, message, url, "min" if silent else priority, copy_text=safe_copy)
+            sent.append("ntfy")
+        if use_tg:
+            _telegram(cfg, title, message, url, silent=silent, copy_text=safe_copy)
+            sent.append("telegram")
+    finally:
+        try:
+            store.log_notify(title, priority, reason, sent, silent, task_id=task_id)
+        except Exception:
+            pass
     return sent
 
 
@@ -87,11 +99,13 @@ def in_quiet_hours(now: datetime | None = None) -> bool:
 
 
 def notify_async(title: str, message: str, priority: str = "default",
-                 copy_text: str | None = None) -> None:
+                 copy_text: str | None = None, *,
+                 task_id: str | None = None, reason: str | None = None) -> None:
     """Fire-and-forget on a daemon thread (never blocks the event loop)."""
     def _run() -> None:
         try:
-            notify(title, message, priority, copy_text=copy_text)
+            notify(title, message, priority, copy_text=copy_text,
+                   task_id=task_id, reason=reason)
         except Exception:  # a failed notification must never break a task
             pass
     threading.Thread(target=_run, daemon=True).start()

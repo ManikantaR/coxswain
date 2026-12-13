@@ -441,6 +441,8 @@ def sweep(now: float | None = None, window_s: int = DEFAULT_WINDOW_S) -> list[di
             f"{repo} PR #{pr_num} ({head_sha[:7]}) — auto-merging in {mins} min. "
             f"Cancel on the board if needed.\n{t['pr_url']}",
             "default",
+            task_id=tid,
+            reason="automerge-scheduled",
         )
         actions.append({"task_id": tid, "action": "scheduled", "sha": head_sha,
                         "deadline": deadline})
