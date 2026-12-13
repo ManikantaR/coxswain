@@ -27,7 +27,7 @@ shipped: list[str] = []
 reviews: list[str] = []
 
 gate.run_gate = lambda wt, entry: {"passed": True, "steps": {"test": "ok"}}  # type: ignore[assignment]
-gate.diff = lambda wt: "diff"  # type: ignore[assignment]
+gate.diff = lambda wt, base=None, entry=None: "diff"  # type: ignore[assignment]
 gate.changed_files = lambda wt, entry=None: {"x"}  # type: ignore[assignment]
 notify.notify_async = lambda *a, **k: None  # type: ignore[assignment]
 

@@ -329,7 +329,7 @@ lane.review = approve  # type: ignore[assignment]
 
 
 def run(tid: str, diff: str, brief: str) -> str:
-    gate.diff = lambda wt_, base=None: diff  # type: ignore[assignment]
+    gate.diff = lambda wt_, base=None, entry=None: diff  # type: ignore[assignment]
     events.clear()
     store.create_task(tid, "example", brief, "/wt", repo_path="/repo/example")
     store.set_session(tid, "s0")
@@ -350,7 +350,7 @@ WD = mod("a/pytest.ini", "-timeout = 30", "+timeout = 60", start=7)
 assert run("t-nowaive", WD, "fix the widget") == "needs_human"
 store.create_task("t-waive", "example", "fix the widget", "/wt", repo_path="/repo/example")
 store.append_event("t-waive", "resume-request", {"note": W})
-gate.diff = lambda wt_, base=None: WD  # type: ignore[assignment]
+gate.diff = lambda wt_, base=None, entry=None: WD  # type: ignore[assignment]
 store.set_session("t-waive", "s0")
 events.clear()
 asyncio.run(loop._gate_review_ship("t-waive", Path("/wt"), "example", {}, "w", "r", "low",

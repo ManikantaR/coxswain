@@ -143,6 +143,7 @@ ship._greenlight = lambda t, wt: ("t", "h", [])  # type: ignore
 ship._build_body = lambda t, wt, h: "b"  # type: ignore
 ship._git_text = lambda *a, **k: "abc123"  # type: ignore
 ship._resolve_base = lambda *a, **k: "main"  # type: ignore
+ship._fetch_target = lambda *a, **k: None  # type: ignore  # no real git fetch in a stubbed gate
 ship._pii_items = lambda *a, **k: {}  # type: ignore
 ship._added_paths = lambda *a, **k: []  # type: ignore
 store.append_event = lambda *a, **k: None  # type: ignore
