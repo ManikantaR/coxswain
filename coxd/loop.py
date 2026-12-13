@@ -142,6 +142,29 @@ PLAN_BRIEF_NOTE = (
     "\n\n# Plan\nA planner read the repo and wrote this plan. Follow this plan; deviate "
     "only if it is wrong, and say why.\n\n{plan}\n")
 
+RESUME_NOTE_BRIEF = "\n\n# Note from the lead\n{note}\n"
+
+
+def _latest_resume_note(task_id: str) -> str | None:
+    """Return the latest non-empty `resume-request` note for `task_id`, or None."""
+    try:
+        evs = store.events(task_id)
+    except Exception:
+        return None
+    for e in reversed(evs):
+        if e.get("kind") == "resume-request":
+            note = str((e.get("data") or {}).get("note") or "").strip()
+            return note or None
+    return None
+
+
+def _with_resume_note(brief: str, task: dict, task_id: str) -> str:
+    """Append the latest resume-request note to `brief` on a no-session fresh run."""
+    if task.get("session_id"):
+        return brief
+    note = _latest_resume_note(task_id)
+    return brief if not note else brief + RESUME_NOTE_BRIEF.format(note=note)
+
 
 def _with_plan(brief: str, plan_md: str | None) -> str:
     return brief if not plan_md else brief + PLAN_BRIEF_NOTE.format(plan=plan_md)
@@ -179,6 +202,7 @@ async def run_task(task_id: str, worker_model: str | None = None,
     if t is None:
         raise ValueError(f"unknown task {task_id}")
     wt, repo, brief = Path(t["worktree"]), t["repo"], t["brief"]
+    brief = _with_resume_note(brief, t, task_id)
 
     def emit(kind: str, data: dict) -> None:
         store.append_event(task_id, kind, data)

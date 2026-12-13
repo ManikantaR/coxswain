@@ -1057,8 +1057,10 @@ async def api_task_stop(req: Request) -> JSONResponse:
 
 async def api_task_resume(req: Request) -> JSONResponse:
     """Resume the SAME worker session with a human-provided note, then re-run the
-    shared gate->review->ship tail. For a needs_human task that already has real
-    committed work — a targeted unstick, not a from-scratch retry."""
+    shared gate->review->ship tail. For a needs_human or pr_ready task that already
+    has real committed work — a targeted unstick, not a from-scratch retry. When the
+    task has no prior session_id, fall back to queueing a fresh run (reason=None)
+    while still recording the note so run_task includes it in the worker brief."""
     tid = req.path_params["tid"]
     body = await req.json()
     note = str(body.get("note") or "").strip()
@@ -1071,12 +1073,15 @@ async def api_task_resume(req: Request) -> JSONResponse:
     # approved — the fix goes back to the same session and onto the same open PR.
     if t["state"] not in ("needs_human", "pr_ready"):
         return JSONResponse({"error": f"cannot resume from state '{t['state']}'"}, status_code=400)
-    if not t["session_id"]:
-        return JSONResponse({"error": "no prior session — use retry instead"}, status_code=400)
     # Queue it for the supervisor instead of running it here: that way it respects
     # the concurrency cap, the factory switch and the usage-limit wait, Stop can cancel
     # it, and a crash lands at needs_human instead of leaving it stuck "active".
     store.append_event(tid, "resume-request", {"note": note})
+    if not t["session_id"]:
+        # No prior session to resume: queue a fresh run (same as /retry) so the
+        # supervisor dispatches _run_one, which reads the recorded note into the brief.
+        store.set_state(tid, "queued", None)
+        return JSONResponse({"ok": True, "queued": True, "fresh": True})
     store.set_state(tid, "queued", HUMAN_RESUME)
     return JSONResponse({"ok": True, "queued": True})
 
