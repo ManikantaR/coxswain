@@ -216,10 +216,13 @@ def _zip(text: str) -> bytes:
 
 
 class FakePr:
-    """A PR whose checks are red until `green_after` extra attempts happened."""
+    """A PR whose checks are red until `green_after` reruns happened."""
 
-    def __init__(self, first_log, second_log, green_after=None, sha="a" * 40):
-        self.attempts: list[str] = []
+    def __init__(self, first_log, second_log, green_after=None, sha="a" * 40,
+                 requeue=True):
+        self.reruns: list[str] = []
+        self.requeue = requeue  # False: GitHub keeps showing the stale first-attempt fail
+        self.pending_polls = 0
         self.logs = [first_log, second_log]
         self.green_after = green_after
         self.sha = sha
@@ -231,18 +234,22 @@ class FakePr:
             stderr = ""
         r = R()
         if args[:3] == ["gh", "pr", "checks"]:
-            green = self.green_after is not None and len(self.attempts) >= self.green_after
+            green = self.green_after is not None and len(self.reruns) >= self.green_after
             bucket = "pass" if green else "fail"
+            if self.pending_polls:
+                self.pending_polls -= 1
+                bucket = "pending"
             r.stdout = json.dumps([{"name": "e2e", "state": "x", "bucket": bucket,
                                     "link": f"https://github.com/{SLUG}/actions/runs/101"}])
         elif args[:3] == ["gh", "pr", "view"]:
             r.stdout = json.dumps({"headRefOid": self.sha})
         elif args[:3] == ["gh", "run", "rerun"]:
-            self.attempts.append(args[3])
+            self.reruns.append(args[3])
+            self.pending_polls = 1 if self.requeue else 0
         return r
 
     def fetch(self, slug, run_id):
-        return _zip(self.logs[min(len(self.attempts), 1)])
+        return _zip(self.logs[1 if self.reruns else 0])
 
 
 def _patch_triage(monkeypatch, pr, gh):
@@ -256,16 +263,40 @@ def _patch_triage(monkeypatch, pr, gh):
     monkeypatch.setattr(q, "_gh", gh)
 
 
+COOKIE_FLAKE = 'Invalid value "undefined" for header "Cookie"'
+
+
 def test_never_a_second_rerun_for_the_same_sha(monkeypatch):
     gh = _fresh(monkeypatch)
-    log = f"FAIL  {TID}\nAssertionError: expected 1 got 2\n"
+    log = f"FAIL  {TID}\n{COOKIE_FLAKE}\n"
     pr = FakePr(log, log)
     _patch_triage(monkeypatch, pr, gh)
-    # an unrecognised failure with an identifiable test id is rerun exactly once
     out, detail = ci_triage.watch_and_triage(
         f"https://github.com/{SLUG}/pull/5", SLUG, Path("."))
-    assert out == "needs_human" and len(pr.attempts) == 1
+    assert out == "needs_human" and len(pr.reruns) == 1
     assert gh.count("issue", "create") == 0  # fails twice -> real, not quarantined
+
+
+def test_failure_without_known_signature_is_not_rerun(monkeypatch):
+    gh = _fresh(monkeypatch)
+    log = f"FAIL  {TID}\nAssertionError: expected 1 got 2\n"
+    pr = FakePr(log, "", green_after=1)
+    _patch_triage(monkeypatch, pr, gh)
+    out, detail = ci_triage.watch_and_triage(
+        f"https://github.com/{SLUG}/pull/5", SLUG, Path("."))
+    assert out == "needs_human" and "known flake signature" in detail
+    assert len(pr.reruns) == 0 and gh.count("issue", "create") == 0
+
+
+def test_rerun_not_started_is_reported_not_treated_as_second_red(monkeypatch):
+    gh = _fresh(monkeypatch)
+    log = f"FAIL  {TID}\nError: Hook timed out in 10000ms\n"
+    pr = FakePr(log, "", requeue=False)
+    _patch_triage(monkeypatch, pr, gh)
+    out, detail = ci_triage.watch_and_triage(
+        f"https://github.com/{SLUG}/pull/5", SLUG, Path("."))
+    assert out == "needs_human" and detail.startswith("rerun-not-started")
+    assert len(pr.reruns) == 1 and gh.count("issue", "create") == 0
 
 
 def test_timeout_twice_quarantines_but_stays_red(monkeypatch):
@@ -275,29 +306,30 @@ def test_timeout_twice_quarantines_but_stays_red(monkeypatch):
     _patch_triage(monkeypatch, pr, gh)
     out, detail = ci_triage.watch_and_triage(
         f"https://github.com/{SLUG}/pull/5", SLUG, Path("."))
-    assert out == "needs_human" and len(pr.attempts) == 1
+    assert out == "needs_human" and len(pr.reruns) == 1
     assert gh.count("issue", "create") == 1 and "quarantine proposed" in detail
 
 
 def test_pass_on_rerun_is_flaky_cleared_and_quarantined(monkeypatch):
     gh = _fresh(monkeypatch)
-    log = f"FAIL  {TID}\nAssertionError: expected 1 got 2\n"
+    log = f"FAIL  {TID}\n{COOKIE_FLAKE}\n"
     pr = FakePr(log, "", green_after=1)
     _patch_triage(monkeypatch, pr, gh)
     out, detail = ci_triage.watch_and_triage(
         f"https://github.com/{SLUG}/pull/5", SLUG, Path("."))
-    assert out == "flaky-cleared" and len(pr.attempts) == 1
+    assert out == "flaky-cleared" and len(pr.reruns) == 1
     assert gh.count("issue", "create") == 1
 
 
 def test_infra_failure_reruns_once_and_is_not_quarantined(monkeypatch):
     gh = _fresh(monkeypatch)
-    log = f"FAIL  {TID}\nThe runner has received a shutdown signal\n"
+    log = (f"FAIL  {TID}\n"
+           "error connecting to results-receiver.actions.githubusercontent.com\n")
     pr = FakePr(log, "", green_after=1)
     _patch_triage(monkeypatch, pr, gh)
     out, _ = ci_triage.watch_and_triage(
         f"https://github.com/{SLUG}/pull/5", SLUG, Path("."))
-    assert out == "green" and len(pr.attempts) == 1
+    assert out == "green" and len(pr.reruns) == 1
     assert gh.count("issue", "create") == 0
 
 
@@ -314,7 +346,7 @@ def test_new_sha_gets_a_fresh_allowance(monkeypatch):
         return orig(args, cwd)
     monkeypatch.setattr(ci_triage, "_run", run)
     ci_triage.watch_and_triage(f"https://github.com/{SLUG}/pull/5", SLUG, Path("."))
-    assert len(pr.attempts) == 2  # one per head SHA, never two for the same one
+    assert len(pr.reruns) == 2  # one per head SHA, never two for the same one
 
 
 def test_unknown_sha_after_rerun_never_reruns_again(monkeypatch):
@@ -326,12 +358,12 @@ def test_unknown_sha_after_rerun_never_reruns_again(monkeypatch):
 
     def run(args, cwd=None):
         r = orig(args, cwd)
-        if args[:3] == ["gh", "pr", "view"] and pr.attempts:
+        if args[:3] == ["gh", "pr", "view"] and pr.reruns:
             r.returncode = 1  # head lookup fails after the rerun
         return r
     monkeypatch.setattr(ci_triage, "_run", run)
     out, _ = ci_triage.watch_and_triage(f"https://github.com/{SLUG}/pull/5", SLUG, Path("."))
-    assert out == "needs_human" and len(pr.attempts) == 1
+    assert out == "needs_human" and len(pr.reruns) == 1
 
 
 def test_run_links_deduplicated_on_create(monkeypatch):

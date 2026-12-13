@@ -106,17 +106,20 @@ def _wait_for_resolution(pr_number: str, repo_slug: str,
 _RERUN_START_WAIT_S = 90
 
 
-def _wait_for_rerun_start(pr_number: str, repo_slug: str) -> None:
+def _wait_for_rerun_start(pr_number: str, repo_slug: str) -> bool:
     """After `gh run rerun`, GitHub takes a moment to re-queue the checks; polling
     straight away would see the stale all-fail result of the first attempt. Wait until
-    a check is pending (or nothing fails any more), bounded by _RERUN_START_WAIT_S."""
+    a check is pending (or nothing fails any more), bounded by _RERUN_START_WAIT_S.
+    Returns False when the deadline passes with the stale fail still showing: the rerun
+    never visibly started, so the next poll must not be read as the rerun's result."""
     deadline = time.time() + _RERUN_START_WAIT_S
     while time.time() < deadline:
         checks = _checks(pr_number, repo_slug)
         if checks and (any(c.get("bucket") == "pending" for c in checks)
                        or not any(c.get("bucket") == "fail" for c in checks)):
-            return
+            return True
         time.sleep(_POLL_INTERVAL_S)
+    return False
 
 
 def _run_id_from_link(link: str) -> str | None:
@@ -281,7 +284,9 @@ def watch_and_triage(pr_url: str, repo_slug: str, wt,
                                    "plausibly be a real regression in that area")
         text = "\n".join(_job_log_text(repo_slug, rid) or "" for rid in run_ids if rid)
         failures = ci_quarantine.extract_failures(text)
-        if not failures and not _text_matches_flake(text):
+        if not _text_matches_flake(text):
+            # only a known flake signature earns an automatic rerun; a failing test
+            # with an extractable id but no known signature is a real failure
             return ("needs_human", "ci-red, does not match a known flake signature: "
                                    + names)
         first = {"sha": sha, "text": text, "links": links,
@@ -290,4 +295,5 @@ def watch_and_triage(pr_url: str, repo_slug: str, wt,
             if rid:
                 _run(["gh", "run", "rerun", rid, "--failed", "-R", repo_slug])
         reruns[sha] = reruns.get(sha, 0) + 1
-        _wait_for_rerun_start(pr_number, repo_slug)
+        if not _wait_for_rerun_start(pr_number, repo_slug):
+            return ("needs_human", "rerun-not-started: " + names)
