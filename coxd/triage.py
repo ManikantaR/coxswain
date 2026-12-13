@@ -5,6 +5,8 @@ after entering needs_human. Everything else needs a person; the alert says what 
 """
 from __future__ import annotations
 
+import math
+
 import store
 
 RETRY_DELAY_S = 600
@@ -166,11 +168,22 @@ def next_step_line(task: dict) -> str:
     return line
 
 
+def _entered_ts(task: dict, now: float, events: list[dict] | None = None) -> float:
+    evs = store.events(task["id"]) if events is None else events
+    # measure from when it entered needs_human, not `updated` (other setters bump that)
+    return max((e["ts"] for e in evs if e["kind"] == "state"),
+               default=task.get("updated") or now)
+
+
+def retry_in_s(task: dict, now: float, events: list[dict] | None = None) -> int | None:
+    """Seconds until the one-shot auto-retry fires, or None if no retry is pending."""
+    if not retry_pending(task, events):
+        return None
+    entered = _entered_ts(task, now, events)
+    return max(1, math.ceil(RETRY_DELAY_S - (now - entered)))
+
+
 def due(task: dict, now: float, events: list[dict] | None = None) -> bool:
     if not retry_pending(task, events):
         return False
-    evs = store.events(task["id"]) if events is None else events
-    # measure from when it entered needs_human, not `updated` (other setters bump that)
-    entered = max((e["ts"] for e in evs if e["kind"] == "state"),
-                  default=task.get("updated") or now)
-    return now - entered >= RETRY_DELAY_S
+    return now - _entered_ts(task, now, events) >= RETRY_DELAY_S
