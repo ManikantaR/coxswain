@@ -140,7 +140,9 @@ def test_entrypoint_repairs_root_owned_file_as_root(tmp_path: Path) -> None:
     assert st.st_gid == worker_gid
 
 
-def _force_mismatch(env: dict[str, str], bin_dir: Path, log_path: Path, slow_marker: str = "") -> None:
+def _force_mismatch(
+    env: dict[str, str], bin_dir: Path, log_path: Path, slow_marker: str = ""
+) -> None:
     """Make every entry look wrongly owned (worker group differs from the real one) and
     replace chown by a logging stub that changes nothing, so no second group or root is needed.
     A chown touching a path containing slow_marker sleeps (stands in for a big tree)."""
@@ -203,8 +205,9 @@ def test_entrypoint_writes_ready_flag_even_when_repair_errors(tmp_path: Path) ->
     assert real_chown is not None
     env, log_path, _, _, _ = _setup_env(tmp_path, real_chown)
     _force_mismatch(env, tmp_path / "bin", log_path)
+    # Only the background scan's chown fails (the synchronous root fixes must succeed).
     (tmp_path / "bin" / "chown").write_text(
-        '#!/bin/sh\ncase "$*" in *task-test-2*) exit 1;; esac\nexit 0\n')  # only the background scan fails
+        '#!/bin/sh\ncase "$*" in *task-test-2*) exit 1;; esac\nexit 0\n')
     flag = tmp_path / "ready-flag"
     env["COXD_OWNERSHIP_READY_FILE"] = str(flag)
     r = subprocess.run(["sh", str(ENTRY_PATH), "true"], env=env, capture_output=True, text=True)
