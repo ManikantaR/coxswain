@@ -11,6 +11,7 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -19,6 +20,7 @@ import notify
 import registry
 import sandbox
 import store
+import timing
 
 BRANCH_PREFIX = "coxd-agy/"
 AGY_PICKUP = "agy-pickup"  # queued reason: a new head was found on the agy branch
@@ -236,13 +238,58 @@ def queue(
 
 def _gh(args: list[str], timeout: float = _GH_TIMEOUT_S) -> tuple[int, str]:
     try:
-        r = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=timeout)
+        with timing.timed("gh." + "_".join(a for a in args[:2] if a.isalpha())):
+            r = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=timeout)
         if r.returncode != 0:
             print(f"agy_handoff: gh {' '.join(args[:2])} exited {r.returncode}")
         return r.returncode, r.stdout
     except (OSError, subprocess.SubprocessError) as e:
         print(f"agy_handoff: gh {' '.join(args[:2])} failed: {type(e).__name__}")
         return 1, ""
+
+
+# The queue rows the board serves. GitHub is only ever called from refresh_queue_cache()
+# (run by the supervisor loop); every GET handler just reads this cache.
+QUEUE_LOCK = threading.Lock()  # guards QUEUE_CACHE (held only briefly)
+QUEUE_CACHE: dict[str, object] = {}  # {"ts": float, "rows": list[dict]}
+_REFRESH_LOCK = threading.Lock()  # one refresh at a time (the gh fan-out is slow)
+QUEUE_STALE_S = 60.0
+
+
+def cached_queue() -> tuple[float | None, list[dict]]:
+    """(timestamp of last refresh or None, rows). Cache read only: no gh, no store."""
+    with QUEUE_LOCK:
+        ts = QUEUE_CACHE.get("ts")
+        rows = QUEUE_CACHE.get("rows")
+        return (ts if isinstance(ts, (int, float)) else None,
+                list(rows) if isinstance(rows, list) else [])
+
+
+def refresh_queue_cache() -> list[dict]:
+    """Sweep closed issues, rebuild the queue from store + GitHub and cache it.
+    BLOCKING (gh subprocesses): the supervisor runs it in a thread, never a GET handler.
+    A failed stage keeps the previous rows (and timestamp, so the cache reads as stale)."""
+    with _REFRESH_LOCK:
+        try:
+            with timing.timed("agy.sweep_closed_waiting"):
+                sweep_closed_waiting()
+        except Exception as e:  # noqa: BLE001 - the sweep must not block the queue refresh
+            print(f"agy_handoff: sweep failed: {type(e).__name__}")
+        try:
+            with timing.timed("agy.queue_inputs"):
+                tasks, events, open_pr_files, issue_labels = queue_inputs()
+            if not any(t.get("lane") == "agy-handoff" and t.get("state") == "waiting_agy"
+                       for t in tasks):
+                rows: list[dict] = []
+            else:
+                rows = queue(tasks, events, open_pr_files, issue_labels)
+        except Exception as e:  # noqa: BLE001
+            print(f"agy_handoff: queue refresh failed: {type(e).__name__}")
+            return cached_queue()[1]
+        with QUEUE_LOCK:
+            QUEUE_CACHE["ts"] = time.time()
+            QUEUE_CACHE["rows"] = list(rows)
+        return list(rows)
 
 
 def _cache_put(cache: dict, key, value, max_size: int) -> None:
