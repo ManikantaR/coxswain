@@ -58,14 +58,34 @@ if [ -n "$u" ]; then
             list="$h/.own-fixed.$$"
             : > "$list"
             rc=0
+            # Full repair (no pruning) whenever the worker uid:gid differs from the one the last
+            # clean repair recorded, or nothing is recorded: pruned trees would otherwise keep
+            # the previous owner. The marker (on the data volume) is written only after a clean pass.
+            cur_uid=$(id -u "$u" 2>&1) || cur_uid="$u"
+            case "$wg" in
+                *[!0-9]*) cur_gid=$(getent group "$wg" | cut -d: -f3) ;;
+                *) cur_gid="$wg" ;;
+            esac
+            [ -n "${cur_gid:-}" ] || cur_gid="$wg"
+            cur_id="$cur_uid:$cur_gid"
+            marker="${COXD_OWNER_MARKER:-$h/.owner-repair-uidgid}"
+            last=""
+            [ -f "$marker" ] && last=$(cat "$marker")
+            if [ "$last" = "$cur_id" ]; then mode=pruned; else mode=full; fi
             for d in "$work_dir" "$claude_dir" "$h/worktrees"; do
                 [ -d "$d" ] || continue
-                # Prune dependency trees and the shared caches (the pruned directory itself is
-                # still fixed; -h never follows symlinks, no -L, -xdev stays on each mount).
-                find "$d" -xdev -ignore_readdir_race \
-                    \( -name node_modules -o -name .venv -o -name .turbo -o -name .next -o -path "$cache" \) -prune \
-                    -a \( ! -user "$u" -o ! -group "$wg" \) -print -exec chown -h "$u:$wg" {} + \
-                    -o \( ! -user "$u" -o ! -group "$wg" \) -print -exec chown -h "$u:$wg" {} + >> "$list" || rc=1
+                # -h never follows symlinks, no -L, -xdev stays on each mount.
+                if [ "$mode" = full ]; then
+                    find "$d" -xdev -ignore_readdir_race \
+                        \( ! -user "$u" -o ! -group "$wg" \) -print -exec chown -h "$u:$wg" {} + >> "$list" || rc=1
+                else
+                    # Prune dependency trees and the shared caches (the pruned directory itself
+                    # is still fixed).
+                    find "$d" -xdev -ignore_readdir_race \
+                        \( -name node_modules -o -name .venv -o -name .turbo -o -name .next -o -path "$cache" \) -prune \
+                        -a \( ! -user "$u" -o ! -group "$wg" \) -print -exec chown -h "$u:$wg" {} + \
+                        -o \( ! -user "$u" -o ! -group "$wg" \) -print -exec chown -h "$u:$wg" {} + >> "$list" || rc=1
+                fi
             done
             n=$(wc -l < "$list" | tr -d ' ')
             rm -f "$list"
@@ -74,7 +94,9 @@ if [ -n "$u" ]; then
             # closed, so a leftover error (e.g. a file vanishing mid-scan) must not wedge
             # every task until the next restart. Failures are logged loudly instead.
             if [ "$rc" -eq 0 ]; then
-                echo "coxd-entrypoint: ownership repair fixed $n entries in ${secs}s"
+                echo "coxd-entrypoint: ownership repair ($mode) fixed $n entries in ${secs}s"
+                printf '%s\n' "$cur_id" > "$marker" \
+                    || echo "coxd-entrypoint: cannot write $marker; next boot repeats the full repair" >&2
             else
                 echo "coxd-entrypoint: WARNING ownership repair finished WITH ERRORS after ${secs}s ($n entries fixed); some paths may still have the wrong owner" >&2
             fi
