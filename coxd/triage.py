@@ -83,6 +83,7 @@ TRIAGE: dict[str, dict] = {
     },
     "gate-infra": {
         "retry": True,
+        "owner_only": False,
         "next_step": (
             "machine problem during the checks (permission / disk); it retries once; "
             "if it repeats, check the host"
