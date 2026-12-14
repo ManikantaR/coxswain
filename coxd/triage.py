@@ -1,8 +1,8 @@
 """needs_human triage: reason -> {retry, next_step}, plus the one-shot auto-retry rules.
 
-Only transient failures (worker-error, review-error, and allow-listed transient
-coxd-errors) are retried, once, ~10 min after entering needs_human. Everything else
-needs a person; the alert says what to do.
+Only transient failures (worker-error, review-error, gate-infra, and allow-listed
+transient coxd-errors) are retried, once, ~10 min after entering needs_human.
+Everything else needs a person; the alert says what to do.
 """
 from __future__ import annotations
 
@@ -72,6 +72,13 @@ TRIAGE: dict[str, dict] = {
         "next_step": (
             "Read the failing gate step on the board, then resume with a "
             "note on how to fix it."
+        ),
+    },
+    "gate-infra": {
+        "retry": True,
+        "next_step": (
+            "machine problem during the checks (permission / disk); it retries once; "
+            "if it repeats, check the host"
         ),
     },
     "review-findings": {
