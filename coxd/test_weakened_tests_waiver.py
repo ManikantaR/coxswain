@@ -181,7 +181,7 @@ lane.review = fake_model_review  # type: ignore[assignment]
 store.create_task("t-waive-model", "example", "fix widget rendering", "/wt",
                   repo_path="/repo/example")
 store.append_event("t-waive-model", "resume-request", {"note": WAIVER_NOTE})
-gate.diff = lambda wt_, base=None: WEAK_DIFF  # type: ignore[assignment]
+gate.diff = lambda wt_, base=None, reg=None: WEAK_DIFF  # type: ignore[assignment]
 store.set_session("t-waive-model", "s0")
 events.clear()
 asyncio.run(loop._gate_review_ship("t-waive-model", Path("/wt"), "example", {}, "w", "r", "low",
