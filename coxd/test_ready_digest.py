@@ -477,7 +477,7 @@ def test_loop_terminal_wiring() -> None:
 
             # needs_human remains immediate with high priority
             store.create_task("task-test-nh", "repo-a", "Stuck brief", "/tmp/wt-nh")
-            loop._terminal("task-test-nh", "needs_human", "gate-red")
+            loop._terminal("task-test-nh", "needs_human", "merge-conflict")
             check(
                 "needs_human still pings immediately with high priority",
                 len(async_pings) == 1 and async_pings[0][2] == "high",
