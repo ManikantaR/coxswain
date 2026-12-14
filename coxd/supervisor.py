@@ -161,12 +161,27 @@ def _busy_repos() -> set[str]:
     return repos
 
 
+def _ownership_ready() -> bool:
+    """False while deploy/entrypoint.sh is still re-owning /work in the background.
+    The entrypoint exports COXD_OWNERSHIP_READY_FILE and creates it when the repair
+    finished; unset (dev, tests, no worker user) means nothing to wait for."""
+    flag = os.environ.get("COXD_OWNERSHIP_READY_FILE")
+    return not flag or os.path.exists(flag)
+
+
+async def _wait_ownership_ready() -> None:
+    """Block a background loop (cleanup, prune) until the entrypoint's repair is done:
+    they touch worktrees that the repair may still be re-owning."""
+    while not _ownership_ready():
+        await asyncio.sleep(1)
+
+
 def _auto_retry_scan(worker_model: str, review_model: str, effort: str,
                      now: float | None = None, concurrency: int = 2) -> list[str]:
     """Schedule the ONE automatic retry for transient needs_human reasons (see
     triage.py). Stateless: the delay is measured from the task's last update, so a
     paused factory / quota wait just defers it (it fires once conditions clear)."""
-    if factory.is_paused() or quota.blocked_until() is not None:
+    if factory.is_paused() or quota.blocked_until() is not None or not _ownership_ready():
         return []
     now = now or time.time()
     started = []
@@ -256,7 +271,8 @@ async def _runner(concurrency: int, worker_model: str, review_model: str,
         quota.release_due(_AUTO_RETRY)
         quota_blocked = quota.blocked_until() is not None
         # Factory OFF: start nothing new; whatever is already running finishes.
-        if len(_running) < concurrency and not factory.is_paused() and not quota_blocked:
+        if (len(_running) < concurrency and not factory.is_paused() and not quota_blocked
+                and _ownership_ready()):
             busy = _busy_repos()
             global _last_started_repo
             capped: dict[str | None, bool] = {}  # one cap check per repo per tick
@@ -323,6 +339,7 @@ async def _cleanup_loop(concurrency: int = 2) -> None:
     automatic/unattended (2026-07-21). A crashing pass must not take down the
     supervisor — same posture as _run_one."""
     while True:
+        await _wait_ownership_ready()
         try:
             await asyncio.to_thread(landed.check_and_cleanup_merged)
             try:
@@ -360,6 +377,7 @@ async def _prune_loop() -> None:
     """Prune worktrees of old terminal tasks on startup (non-blocking) and daily.
     First iteration runs immediately in the gather so the board API stays fast."""
     while True:
+        await _wait_ownership_ready()
         try:
             await asyncio.to_thread(prune.sweep)
         except Exception as e:  # noqa: BLE001 - log and keep polling, never die
