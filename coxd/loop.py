@@ -10,6 +10,7 @@ is a typed retryable state, never cached as a verdict (the Run-B fix).
 from __future__ import annotations
 
 import asyncio
+import os
 import subprocess
 from pathlib import Path
 
@@ -951,6 +952,12 @@ async def _resume_fix(task_id: str, wt: Path, model: str, emit, feedback: str,
     return False
 
 
+def _lead_mode() -> str:
+    """Routing mode for lead-handleable needs_human alerts: silent (default), off, or high."""
+    raw = (os.environ.get("COXD_NOTIFY_LEAD_REASONS") or "").strip().lower()
+    return raw if raw in ("silent", "off", "high") else "silent"
+
+
 def _terminal(task_id: str, state: str, reason: str | None) -> str:
     store.set_state(task_id, state, reason)
     if state in ("pr_ready", "needs_human"):  # the AFK ping
@@ -958,9 +965,16 @@ def _terminal(task_id: str, state: str, reason: str | None) -> str:
         if state == "pr_ready":
             if t and t.get("lane") != AGY_LANE:
                 notify.notify_async("coxd · ready to merge", f"{task_id} ({t['repo']})")
-        else:
+        elif t:
             import triage
-            notify.notify_async(f"coxd · needs you ({reason})",
-                                f"{task_id} ({t['repo']})\n{triage.next_step_line(t)}",
-                                priority="high")
+            title = f"coxd · needs you ({reason})"
+            msg = f"{task_id} ({t['repo']})\n{triage.next_step_line(t)}"
+            if triage.owner_only(reason):
+                notify.notify_async(title, msg, priority="high")
+            else:
+                mode = _lead_mode()
+                if mode == "high":
+                    notify.notify_async(title, msg, priority="high")
+                elif mode == "silent" and t.get("lane") != AGY_LANE:
+                    notify.notify_async(title, msg, priority="low")
     return state
