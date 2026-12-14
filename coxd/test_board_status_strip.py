@@ -14,8 +14,6 @@ import sys
 import tempfile
 from pathlib import Path
 
-import pytest
-
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 os.environ.setdefault("COXD_HOME", tempfile.mkdtemp(prefix="coxd-board-sstrip-"))
 os.environ.pop("COXD_OWNER_USER", None)
@@ -25,7 +23,6 @@ import board  # noqa: E402
 import store  # noqa: E402
 
 NODE = shutil.which("node")
-needs_node = pytest.mark.skipif(not NODE, reason="node not installed")
 
 
 def _fn(name: str) -> str:
@@ -35,6 +32,7 @@ def _fn(name: str) -> str:
 
 
 def _run(script: str):
+    assert NODE, "node is required to run the board JS helper tests"
     names = (
         "inboxGroup",
         "statusKey",
@@ -86,7 +84,6 @@ const F=(o)=>Object.assign({lane:'all',repos:[],archived:false,status:null},o||{
 """
 
 
-@needs_node
 def test_status_counts_all_states_including_stalled():
     r = _run(_TASKS + "console.log(JSON.stringify(filterCounts(T,F())))")
     assert r["status"] == {
@@ -103,7 +100,6 @@ def test_status_counts_all_states_including_stalled():
     assert r["stalled"] == 1
 
 
-@needs_node
 def test_needs_you_excludes_pr_ready_and_waiting_agy():
     r = _run(
         "const T=["
@@ -122,7 +118,6 @@ def test_needs_you_excludes_pr_ready_and_waiting_agy():
     assert r["agy"] == 2
 
 
-@needs_node
 def test_repo_and_lane_filters_affect_status_counts():
     r = _run(
         _TASKS
@@ -157,7 +152,6 @@ def test_repo_and_lane_filters_affect_status_counts():
     assert ready_f["shown"] == 1
 
 
-@needs_node
 def test_apply_filters_status_and_query_roundtrip():
     r = _run(
         _TASKS
@@ -197,7 +191,6 @@ def test_apply_filters_status_and_query_roundtrip():
     assert r["badQ"] == ""
 
 
-@needs_node
 def test_html_structure_and_strip_zero_hiding():
     h = board._HTML
     assert '<div id=sstrip role=group aria-label="Filter by status"></div>' in h
