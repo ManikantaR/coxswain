@@ -45,6 +45,7 @@ import agy_handoff  # noqa: E402
 import lane  # noqa: E402
 import loop  # noqa: E402
 import notify  # noqa: E402
+import ready_digest  # noqa: E402
 import store  # noqa: E402
 
 fails = 0
@@ -524,18 +525,23 @@ def test_regression_old_pings_removed_claude_preserved() -> None:
             res == "waiting_agy" and len(pings) == 0,
         )
 
-        # 3) loop._terminal pr_ready skipped for agy-handoff, preserved for Claude lane
+        # 3) loop._terminal pr_ready: skipped for agy-handoff, queued in ready_digest for Claude
         store.create_task("task-agy-pr", "widgets", "Brief", "/tmp/wt", lane="agy-handoff")
         store.create_task("task-claude-pr", "widgets", "Brief", "/tmp/wt", lane=None)
-        with _patch(notify, "notify_async", fake_async):
+        recorded: list[str] = []
+        with (
+            _patch(notify, "notify_async", fake_async),
+            _patch(ready_digest, "record", lambda tid: recorded.append(tid)),
+        ):
             loop._terminal("task-agy-pr", "pr_ready", None)
-            check("agy-handoff pr_ready skips per-task ping", len(pings) == 0)
+            check(
+                "agy-handoff pr_ready skips per-task ping and digest",
+                len(pings) == 0 and len(recorded) == 0,
+            )
             loop._terminal("task-claude-pr", "pr_ready", None)
             check(
-                "Claude-lane pr_ready still pings",
-                len(pings) == 1
-                and pings[0][0] == "coxd · ready to merge"
-                and "task-claude-pr" in pings[0][1],
+                "Claude-lane pr_ready queues into ready_digest without immediate ping",
+                len(pings) == 0 and recorded == ["task-claude-pr"],
             )
 
 
