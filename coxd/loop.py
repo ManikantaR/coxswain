@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import os
 import subprocess
 from pathlib import Path
 
@@ -435,6 +436,12 @@ async def _evidence(task_id: str, wt: Path, entry: dict, emit) -> None:
     emit("evidence", ev)
 
 
+def _gate_infra_stop(task_id: str, g: dict, emit) -> str:
+    """Stop on a gate machine/infra error without starting a fix round."""
+    emit("gate-infra", {"signature": g["infra"], "failing": g.get("failing")})
+    return _terminal(task_id, "needs_human", "gate-infra")
+
+
 async def _gate_review_ship(task_id: str, wt: Path, repo: str, entry: dict,
                             worker_model: str, review_model: str, effort: str,
                             emit, review_effort: str = "medium",
@@ -458,6 +465,8 @@ async def _gate_review_ship(task_id: str, wt: Path, repo: str, entry: dict,
         if g["passed"]:
             store.set_gate_steps(task_id, g.get("steps"), g.get("test_output"))
             break
+        if g.get("infra"):
+            return _gate_infra_stop(task_id, g, emit)
         if fixes >= MAX_FIX:
             return _terminal(task_id, "needs_human", "gate-red")
         fixes += 1
@@ -475,6 +484,8 @@ async def _gate_review_ship(task_id: str, wt: Path, repo: str, entry: dict,
             g = await asyncio.to_thread(gate.run_gate, wt, entry)
             emit("gate", g)
             if not g["passed"]:
+                if g.get("infra"):
+                    return _gate_infra_stop(task_id, g, emit)
                 return _terminal(task_id, "needs_human", "worker-stalled")
             store.set_gate_steps(task_id, g.get("steps"), g.get("test_output"))
             break
@@ -530,6 +541,8 @@ async def _gate_review_ship(task_id: str, wt: Path, repo: str, entry: dict,
         g = await asyncio.to_thread(gate.run_gate, wt, entry)
         emit("gate", g)
         if not g["passed"]:
+            if g.get("infra"):
+                return _gate_infra_stop(task_id, g, emit)
             return _terminal(task_id, "needs_human", "gate-red")
         store.set_gate_steps(task_id, g.get("steps"))
         # The fix changed the code that ships: re-drive it so the PR's evidence is current.
@@ -669,6 +682,8 @@ async def _agy_continue(task_id: str, t: dict, emit) -> str:
     g = await asyncio.to_thread(gate.run_gate, wt, entry)
     emit("gate", g)
     if not g["passed"]:
+        if g.get("infra"):
+            return _gate_infra_stop(task_id, g, emit)
         if agy_handoff.rounds_used(task_id) >= agy_handoff.MAX_FIX_ROUNDS:
             return _terminal(task_id, "needs_human", "gate-red")
         plan = f"The gate failed at {g['failing']}:\n{g.get('reason', '')}\n"
@@ -955,6 +970,12 @@ def _notify_async(title: str, message: str, priority: str = "default", *,
         fn(title, message, priority)
 
 
+def _lead_mode() -> str:
+    """Routing mode for lead-handleable needs_human alerts: silent (default), off, or high."""
+    raw = (os.environ.get("COXD_NOTIFY_LEAD_REASONS") or "").strip().lower()
+    return raw if raw in ("silent", "off", "high") else "silent"
+
+
 def _terminal(task_id: str, state: str, reason: str | None) -> str:
     store.set_state(task_id, state, reason)
     if state in ("pr_ready", "needs_human"):  # the AFK ping
@@ -963,9 +984,16 @@ def _terminal(task_id: str, state: str, reason: str | None) -> str:
             if t and t.get("lane") != AGY_LANE:
                 _notify_async("coxd · ready to merge", f"{task_id} ({t['repo']})",
                               task_id=task_id, reason=reason or "pr_ready")
-        else:
+        elif t:
             import triage
-            _notify_async(f"coxd · needs you ({reason})",
-                          f"{task_id} ({t['repo']})\n{triage.next_step_line(t)}",
-                          "high", task_id=task_id, reason=reason)
+            title = f"coxd · needs you ({reason})"
+            msg = f"{task_id} ({t['repo']})\n{triage.next_step_line(t)}"
+            if triage.owner_only(reason):
+                _notify_async(title, msg, "high", task_id=task_id, reason=reason)
+            else:
+                mode = _lead_mode()
+                if mode == "high":
+                    _notify_async(title, msg, "high", task_id=task_id, reason=reason)
+                elif mode == "silent" and t.get("lane") != AGY_LANE:
+                    _notify_async(title, msg, "low", task_id=task_id, reason=reason)
     return state

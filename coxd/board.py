@@ -27,6 +27,7 @@ import agycompare
 import agyusage
 import automerge
 import ci_parity
+import decisions
 import factory
 import grade as grade_mod
 import intake
@@ -39,6 +40,7 @@ import stepspend
 import store
 import timeline
 import timing as timing_mod
+import triage
 
 # Every dispatch brief in this project includes a line like
 # "GitHub issue: https://github.com/<owner>/<repo>/issues/<n>" by convention —
@@ -78,7 +80,7 @@ _ARCHIVE_DAYS = store.ARCHIVE_DAYS
 # (a worker-error during implement looked identical to a real review rejection).
 _REASON_STAGE = {
     "worker-error": 0, "coxd-error": 0, "no-changes": 0, "merge-conflict": 3,
-    "gate-red": 1, "worker-stalled": 1,
+    "gate-red": 1, "gate-infra": 1, "worker-stalled": 1,
     "review-error": 2, "review-findings": 2, "review-cap": 2, "empty-diff": 2,
     "push-rejected": 3, "pr-error": 3,
     "pii-block": 3, "pii-scan-error": 3,
@@ -234,6 +236,10 @@ REASON_SENTENCES: dict[str, str] = {
     "review-error": "The review step hit an error. Resume to re-run the review.",
     "gate-red": (
         "One or more checks failed. Read the events and resume with a note on how to fix it."
+    ),
+    "gate-infra": (
+        "Checks hit a machine error (permission or disk). "
+        "It retries once automatically; if it repeats, check the host."
     ),
     "review-findings": (
         "The reviewer found issues to address. Read the findings and resume with a note."
@@ -425,6 +431,13 @@ def status_line(kind, data, state=None, *, fix_round: int | None = None) -> str:
         return "Skipped re-plan while agy is running"
     if kind == "agy-salvaged":
         return "Merged agy work onto latest main"
+    if kind == "gate-infra":
+        sig = data.get("signature")
+        return (
+            f"Gate hit a machine error ({sig})"
+            if isinstance(sig, str) and sig
+            else "Gate hit a machine error"
+        )
     if kind == "gate":
         passed = data.get("passed")
         if passed is True:
@@ -789,6 +802,12 @@ def _tasks_payload(show_archived: bool = False) -> dict:
         archive_kind = "manual" if archived_at else ("auto" if arch else None)
         updated_ts = t["updated"] or t["created"] or 0
         stalled, idle_minutes = _stall_info(t, evs, now, arch)
+        retry_s = None
+        if not arch and t["state"] == "needs_human":
+            retry_s = triage.retry_in_s(t, now, evs) if triage.retry_pending(t, evs) else None
+            needs_kind = "auto-retry" if retry_s is not None else "owner"
+        else:
+            needs_kind = None
         rows.append({
             "id": t["id"], "title": task_title(t), "repo": t["repo"],
             "state": t["state"], "reason": t["reason"],
@@ -810,6 +829,7 @@ def _tasks_payload(show_archived: bool = False) -> dict:
             "agy_pickup": info["pickup"] if info else None,
             "waiting_since": info["waiting_since"] if info else None,
             "active": not arch and t["state"] in _ACTIVE, "stalled": stalled, "idle_minutes": idle_minutes, "needs_you": not arch and t["state"] in _NEEDS_YOU,
+            "needs_kind": needs_kind, "retry_in_s": retry_s,
             "issue_url": issue_match.group(0) if issue_match else None,
             "issue_num": int(issue_match.group(1)) if issue_match else None,
             "archivable": t["state"] in _MANUAL_ARCHIVABLE,
@@ -858,6 +878,8 @@ def _tasks_payload(show_archived: bool = False) -> dict:
             "agy_queue": _agy_queue_view(q_rows),
             "tz": tz,
             "needs_you": sum(r["needs_you"] for r in rows),
+            "needs_owner": sum(1 for r in rows if r["needs_you"] and r["needs_kind"] != "auto-retry"),
+            "retrying_soon": sum(1 for r in rows if r["needs_kind"] == "auto-retry"),
             "active": sum(r["active"] for r in rows),
             "stalled": sum(r["stalled"] for r in rows),
             "archived": archived_count, "archive_days": _ARCHIVE_DAYS,
@@ -1066,6 +1088,15 @@ async def api_task_retry(req: Request) -> JSONResponse:
     return JSONResponse({"ok": True})
 
 
+def _agy_running_block(t: dict) -> JSONResponse | None:
+    if t["state"] == "waiting_agy" and agy_handoff.agy_active(store.events(t["id"])):
+        return JSONResponse(
+            {"error": "agy is running this card on the owner's machine; stop it there first"},
+            status_code=409,
+        )
+    return None
+
+
 async def api_task_stop(req: Request) -> JSONResponse:
     """Cancel an in-flight task in place — the missing option before today (see
     2026-07-27: a mistaken /retry on a task that already had a green PR raced
@@ -1078,6 +1109,8 @@ async def api_task_stop(req: Request) -> JSONResponse:
     if not t:
         return JSONResponse({"error": "unknown task"}, status_code=404)
     if t["state"] in ("queued", "waiting_agy"):  # not running on a worker: just dequeue
+        if blocked := _agy_running_block(t):
+            return blocked
         reason = "stopped-while-queued" if t["state"] == "queued" else "stopped-while-waiting"
         if not store.dequeue_task(tid, reason):
             return JSONResponse({"error": "task already started"}, status_code=409)
@@ -1193,6 +1226,8 @@ async def api_task_archive(req: Request) -> JSONResponse:
         )
         return JSONResponse({"error": msg}, status_code=400)
     if t["state"] in ("queued", "waiting_agy"):  # leave play so it can never start
+        if blocked := _agy_running_block(t):
+            return blocked
         reason = "archived-while-queued" if t["state"] == "queued" else "archived-while-waiting"
         if not store.dequeue_task(tid, reason):
             return JSONResponse({"error": "task already started"}, status_code=409)
@@ -1234,6 +1269,12 @@ async def api_factory(req: Request) -> JSONResponse:
     if not isinstance(body.get("paused"), bool):
         return JSONResponse({"error": "paused must be true or false"}, status_code=400)
     return JSONResponse(factory.set_paused(body["paused"]))
+
+
+async def api_decisions(_: Request) -> JSONResponse:
+    """GET: open human decisions across all repos, sorted oldest first."""
+    items = await asyncio.to_thread(decisions.collect)
+    return JSONResponse({"decisions": items, "count": len(items)})
 
 
 async def api_restart(_: Request) -> JSONResponse:
@@ -1660,6 +1701,7 @@ app = Starlette(middleware=[Middleware(_TimingMiddleware), Middleware(_GuardMidd
     Route("/api/task/{tid}/unarchive", api_task_unarchive, methods=["POST"]),
     Route("/api/restart", api_restart, methods=["POST"]),
     Route("/api/factory", api_factory, methods=["GET", "POST"]),
+    Route("/api/decisions", api_decisions),
     Route("/api/suggestions", api_suggestions),
     Route("/api/suggestion/{sid}/approve", api_suggestion_approve, methods=["POST"]),
     Route("/api/suggestion/{sid}/reject", api_suggestion_reject, methods=["POST"]),
@@ -1781,7 +1823,7 @@ header>#hostchip{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsi
 <div id=app>
 <button id=spline hidden></button>
 <div id=v-inbox class=view>
-<div id=frow><span class=pill id=pn>needs you <b>0</b></span><div id=lseg role=group aria-label="Filter by lane"></div><div id=rwrap><div id=rchips role=group aria-label="Filter by repo"></div></div></div>
+<div id=frow><span class=pill id=pn>Needs you: <b>0</b></span><span class=pill id=pr hidden>Retrying soon: <b>0</b></span><div id=lseg role=group aria-label="Filter by lane"></div><div id=rwrap><div id=rchips role=group aria-label="Filter by repo"></div></div></div>
 <div id=fsum hidden><span id=fsumt></span> · <button id=fclr type=button>Clear filters</button></div>
 <section id=dp hidden><div class=dform>
 <select id=drepo><option value="">— pick a repo —</option></select>
@@ -1843,10 +1885,10 @@ async function copyCmd(btn){try{await navigator.clipboard.writeText(btn.dataset.
 // Per-card render key + "is the user mid-edit in this card" guard (issue #173): the board updates
 // cards in place, and never replaces one the user is typing in.
 function applyFilters(tasks,f){return tasks.filter(t=>(f.archived||!t.archived)&&(f.lane==='all'||(t.lane==='agy'?'agy':'claude')===f.lane)&&(!f.repos.length||f.repos.includes(t.repo)))}
-function filterCounts(tasks,f){const vis=tasks.filter(t=>f.archived||!t.archived),ln=t=>t.lane==='agy'?'agy':'claude',inR=t=>!f.repos.length||f.repos.includes(t.repo),inL=t=>f.lane==='all'||ln(t)===f.lane;const lane={all:0,claude:0,agy:0},repos={};for(const t of vis){if(inR(t)){lane.all++;lane[ln(t)]++}if(inL(t)&&t.repo)repos[t.repo]=(repos[t.repo]||0)+1}return{total:vis.length,shown:vis.filter(t=>inR(t)&&inL(t)).length,lane,repos,needs_you:vis.filter(t=>t.needs_you).length,active:vis.filter(t=>t.active).length,stalled:vis.filter(t=>t.stalled).length}}
+function filterCounts(tasks,f){const vis=tasks.filter(t=>f.archived||!t.archived),ln=t=>t.lane==='agy'?'agy':'claude',inR=t=>!f.repos.length||f.repos.includes(t.repo),inL=t=>f.lane==='all'||ln(t)===f.lane;const lane={all:0,claude:0,agy:0},repos={};for(const t of vis){if(inR(t)){lane.all++;lane[ln(t)]++}if(inL(t)&&t.repo)repos[t.repo]=(repos[t.repo]||0)+1}return{total:vis.length,shown:vis.filter(t=>inR(t)&&inL(t)).length,lane,repos,needs_you:vis.filter(t=>t.needs_you).length,needs_owner:vis.filter(t=>t.needs_you&&t.needs_kind!=='auto-retry').length,retrying_soon:vis.filter(t=>t.needs_kind==='auto-retry').length,active:vis.filter(t=>t.active).length,stalled:vis.filter(t=>t.stalled).length}}
 function parseFilters(search){const p=new URLSearchParams(search||''),l=p.get('lane');return{lane:l==='claude'||l==='agy'?l:'all',repos:Array.from(new Set((p.get('repo')||'').split(',').map(x=>x.trim()).filter(Boolean))),archived:p.get('archived')==='1'}}
 function buildQuery(f){const q=[];if(f.lane&&f.lane!=='all')q.push('lane='+encodeURIComponent(f.lane));if(f.repos&&f.repos.length)q.push('repo='+f.repos.map(encodeURIComponent).join(','));if(f.archived)q.push('archived=1');return q.length?'?'+q.join('&'):''}
-function cardKey(t){return JSON.stringify([t.title,t.status_text,t.issue_num,(typeof expanded!=='undefined'&&expanded.has(t.id)),t.lane,t.agy_pickup,t.claude_split,t.claude_total,t.auto_fixed,t.waiting_since&&Math.floor(Date.now()/60000),t.agy_status&&[t.agy_status.ts,Math.floor(Date.now()/10000)],t.state,t.reason,t.archived,t.archived_at,t.archive_kind,t.cost,t.over_budget,t.outcome,t.plan_cost,t.plan_md&&t.plan_md.length,t.models,t.last,t.issue_url,t.resume_at,t.agy_round,t.quota_wait_at,t.timing&&[t.timing.started_at,t.timing.queued_at,t.timing.finished_at,t.timing.in_progress,t.timing.review_rounds,Math.floor((t.timing.paused_quota_s||0)/60)],t.agy_cmd,t.agy_wait,t.agy_usage,t.needs_you,t.choice,t.pr_url,t.deployable,t.merged_at,t.deployed_at,t.last_deploy_at,t.approve_auto,t.automerge_at,t.archivable,t.resumable,t.stage,t.stages,t.active,t.stalled,t.idle_minutes,t.budget,t.repo])}
+function cardKey(t){return JSON.stringify([t.title,t.status_text,t.issue_num,(typeof expanded!=='undefined'&&expanded.has(t.id)),t.lane,t.agy_pickup,t.claude_split,t.claude_total,t.auto_fixed,t.waiting_since&&Math.floor(Date.now()/60000),t.agy_status&&[t.agy_status.ts,Math.floor(Date.now()/10000)],t.state,t.reason,t.archived,t.archived_at,t.archive_kind,t.cost,t.over_budget,t.outcome,t.plan_cost,t.plan_md&&t.plan_md.length,t.models,t.last,t.issue_url,t.resume_at,t.agy_round,t.quota_wait_at,t.timing&&[t.timing.started_at,t.timing.queued_at,t.timing.finished_at,t.timing.in_progress,t.timing.review_rounds,Math.floor((t.timing.paused_quota_s||0)/60)],t.agy_cmd,t.agy_wait,t.agy_usage,t.needs_you,t.choice,t.pr_url,t.deployable,t.merged_at,t.deployed_at,t.last_deploy_at,t.approve_auto,t.automerge_at,t.archivable,t.resumable,t.stage,t.stages,t.active,t.stalled,t.idle_minutes,t.needs_kind,t.retry_in_s!=null?(t.retry_in_s>=60?Math.round(t.retry_in_s/60):t.retry_in_s):null,t.budget,t.repo])}
 function cardBusy(el){const a=document.activeElement;if(a&&el.contains(a)){const n=String(a.tagName||'').toUpperCase();if(n==='INPUT'||n==='TEXTAREA'||n==='SELECT'||a.isContentEditable)return true}const rn=el.querySelector('.rsnote');if(rn&&String(rn.value||'')!=='')return true;const sc=el.querySelector('.spconf');if(sc&&!sc.hidden)return true;if(el.querySelector('.ovm:not([hidden])'))return true;return !!(el.querySelector('.agyb[data-copied]')||el.querySelector('.cidb[data-copied]'))}
 // Inbox view (issue #176): one first-match-wins group per task. pr_ready and waiting_agy are
 // needs_you states server-side but get their own labelled groups; the rest of needs_you is 'needs'.
@@ -1911,6 +1953,7 @@ const num=v=>typeof v==='number'&&isFinite(v)&&v>=0;
 function dur(sec){if(!num(sec))return '';const m=Math.floor(sec/60);if(m<1)return Math.floor(sec)+'s';const h=Math.floor(m/60);return h?h+'h'+String(m%60).padStart(2,'0')+'m':m+'m'}
 function amFmt(s){s=Math.max(0,Math.ceil(s));const m=Math.floor(s/60),r=s%60;return m?m+'m '+String(r).padStart(2,'0')+'s':r+'s'}
 function fmtIdle(m){m=Math.max(0,Math.round(Number(m)||0));const h=Math.floor(m/60),r=m%60;return h?h+'h'+(r?' '+r+'m':''):r+'m'}
+function fmtRetry(s){s=Math.max(1,Math.ceil(Number(s)||0));return s>=60?Math.round(s/60)+'m':s+'s'}
 function fmt(opts,ts){try{return new Intl.DateTimeFormat('en-US',Object.assign({timeZone:TZ,hourCycle:'h23'},opts)).format(new Date(ts*1000))}catch(e){return new Intl.DateTimeFormat('en-US',opts).format(new Date(ts*1000))}}
 function clock(ts){if(!num(ts))return '';const hm=fmt({hour:'2-digit',minute:'2-digit'},ts);return fmt({year:'numeric',month:'numeric',day:'numeric'},ts)===fmt({year:'numeric',month:'numeric',day:'numeric'},Date.now()/1000)?hm:fmt({month:'short',day:'numeric'},ts)+' '+hm}
 function ago(ts){return num(ts)?dur(Date.now()/1000-ts)+' ago':''}
@@ -1940,9 +1983,9 @@ var acSig=null;
 function renderAgyCompare(ac){var sec=document.getElementById('agycmp'),body=document.getElementById('agycmpbody'),hp=document.getElementById('agyhint');if(!sec||!body||!hp)return;if(!ac||typeof ac!=='object'){sec.hidden=true;acSig=null;return}sec.hidden=false;var sk=JSON.stringify(ac);if(sk===acSig)return;acSig=sk;var hint=ac.hint||{};var hText='',hCls='achint-dim';if(hint.state==='ready'){hText=hint.text||('small: '+(hint.approved||0)+'/'+(hint.of||5)+' approved within 1 round, ready for medium');hCls='achint-ok'}else if(hint.state==='not_yet'){hText=hint.text||('small: '+(hint.approved||0)+'/'+(hint.of||5)+' approved within 1 round');hCls='achint-warn'}else{var hn=hint.n!=null?hint.n:0,hneed=hint.need!=null?hint.need:5;hText=hint.text||('small: '+hn+'/'+hneed+' collecting');hCls='achint-dim'}hp.className='pill '+hCls;hp.textContent=hText;var groups=ac.groups||[],byKey={};for(var i=0;i<groups.length;i++){var g=groups[i];if(g)byKey[g.size+':'+g.lane]=g}function fmtPct(v){return v==null?'—':Number(v).toFixed(0)+'%'}function fmtNum1(v){return v==null?'—':Number(v).toFixed(1)}function fmtNum2(v){return v==null?'—':Number(v).toFixed(2)}function fmtUsd(v){return v==null?'—':'$'+Number(v).toFixed(2)}function fmtMin(v){return v==null?'—':Number(v).toFixed(1)+'m'}function fmtSpark(sp){if(!sp||!sp.length)return '—';var out='<span class=acspark>';for(var j=0;j<sp.length;j++){var r=sp[j];var c=r==='approved'?'ac-ok':(r==='needed_fixes'?'ac-fix':'ac-bad');out+='<span class="acdot '+c+'" title="'+esc(r)+'"></span>'}return out+'</span>'}function col(g,v,fn){var fin=g.finished||0;if(v==null)return fin<5?'collecting ('+fin+'/5)':'—';return fn(v)}function colSpark(g){var sp=g.spark;if(sp&&sp.length)return fmtSpark(sp);var fin=g.finished||0;return esc(fin<5?'collecting ('+fin+'/5)':'—')}var sizes=['small','medium'],h='<div class=acgrid>';for(var si=0;si<sizes.length;si++){var sz=sizes[si],cg=byKey[sz+':claude']||{},ag=byKey[sz+':agy']||{};var cCnt=cg.tasks?String(cg.tasks):'—',aCnt=ag.tasks?String(ag.tasks):'—';h+='<div class=acblk><h4>size: '+esc(sz)+'</h4><table class=actbl><thead><tr><th>Metric</th><th>claude</th><th>agy</th></tr></thead><tbody><tr><td>tasks</td><td>'+esc(cCnt)+'</td><td>'+esc(aCnt)+'</td></tr><tr><td>first-pass %</td><td>'+esc(col(cg,cg.first_pass_pct,fmtPct))+'</td><td>'+esc(col(ag,ag.first_pass_pct,fmtPct))+'</td></tr><tr><td>median fix rounds</td><td>'+esc(col(cg,cg.median_fix_rounds,fmtNum1))+'</td><td>'+esc(col(ag,ag.median_fix_rounds,fmtNum1))+'</td></tr><tr><td>crit+major / task</td><td>'+esc(col(cg,cg.crit_major_per_task,fmtNum2))+'</td><td>'+esc(col(ag,ag.crit_major_per_task,fmtNum2))+'</td></tr><tr><td>median Claude $</td><td>'+esc(col(cg,cg.median_claude_usd,fmtUsd))+'</td><td>'+esc(col(ag,ag.median_claude_usd,fmtUsd))+'</td></tr><tr><td>median your minutes</td><td>'+esc(col(cg,cg.median_human_min,fmtMin))+'</td><td>'+esc(col(ag,ag.median_human_min,fmtMin))+'</td></tr><tr><td>recent (last 10)</td><td>'+colSpark(cg)+'</td><td>'+colSpark(ag)+'</td></tr></tbody></table></div>'}h+='</div>';if(ac.unsized){h+='<div class=meta style="margin-top:6px">'+esc(String(ac.unsized))+' unsized task'+(ac.unsized===1?'':'s')+' excluded</div>'}body.innerHTML=h}
 function renderFactory(f){if(!f)return;FACTORY_PAUSED=!!f.paused;document.getElementById('foff').hidden=!f.paused;document.getElementById('pcap').textContent=f.concurrency?' of '+f.concurrency:'';if(f.host)setHost(f.host);document.getElementById('fsw').setAttribute('aria-checked',f.paused?'false':'true');document.getElementById('ftxt').textContent=(f.paused?'OFF — nothing new starts; running tasks finish':'ON — picks up queued work')+(num(f.quota_blocked_until)?' · usage-limit wait until '+clock(f.quota_blocked_until):'');const al=document.getElementById('salerts');if(al&&Array.isArray(f.alerts_7d)){al.innerHTML=f.alerts_7d.length?f.alerts_7d.map(a=>'<div>'+esc(a.title)+' ×'+esc(String(a.n))+'</div>').join(''):'none'}}
 function agyChoiceHtml(c){const chips=c.findings.map(f=>'<li><span class="chip sev-'+esc(f.severity)+'">'+esc(f.severity)+'</span> '+esc(f.summary)+(f.file?' <code>'+esc(f.file)+(f.line?':'+esc(String(f.line)):'')+'</code>':'')+'</li>').join('');const dis=c.capped?' disabled title="'+esc(c.cap_reason||'')+'"':'';const cost=c.claude_cost!=null?'uses Claude quota, about $'+c.claude_cost.toFixed(2)+' last time':'uses Claude quota';return '<div class=agychoice><b>Review findings</b> (round '+c.round+')<ul>'+(chips||'<li>none listed</li>')+'</ul><div class=retryrow>'+(c.send_enabled?'<button class=agyc data-choice=send'+dis+'>Send to agy<br><small>you run agy-next again</small></button>':'')+'<button class=agyc data-choice=claude'+dis+'>Let Claude fix<br><small>'+esc(cost)+'</small></button></div>'+(c.capped?'<div class=meta>'+esc(c.cap_reason)+'</div>':'')+(c.send_enabled?'':'<div class=meta>agy gets only the reviewed plan; fixes are done by Claude</div>')+'</div>'}
-function render(s){LAST=s;const all=s.tasks;if(all.length&&showArchived){const have=new Set(all.map(t=>t.repo));let dropped=false;for(const r of Array.from(REPOS))if(!have.has(r)){REPOS.delete(r);dropped=true}if(dropped)syncUrl()}const F=curF(),C=filterCounts(all,F);s=Object.assign({},s,{tasks:applyFilters(all,F),needs_you:C.needs_you,active:C.active,stalled:C.stalled});GOT=true;clearTimeout(offT);{const sp=s.spend,sl=document.getElementById('spline');if(sp){sl.hidden=false;sl.classList.toggle('over',!!sp.banner);sl.textContent='$'+sp.mtd.toFixed(2)+' this month'+(sp.banner&&sp.limit!=null?' · over $'+String(+Number(sp.limit).toFixed(2))+' alert':'')+' ›'}else{sl.hidden=true}}STAGES=s.stages||STAGES;renderFactory(s.factory);renderSpend(s.model_spend,s.phase_bars,s.cost_trend,s.agy_spend);document.getElementById('spdet').hidden=document.getElementById('mspend').hidden;renderScorecard(s.scorecard);renderOutcomes(s.outcomes);renderAgyCompare(s.agy_compare);renderNextUp(nextUpRest(s.agy_queue,s.tasks));{const pd=document.getElementById('spii'),q=s.pii;if(q){pd.textContent=q.text;pd.style.color=q.level==='ok'?'':(q.level==='due'?'#e0b040':'#e07070')}else{pd.textContent='—';pd.style.color=''}}{if(s.tz)TZ=s.tz;const n=s.intake,el=document.getElementById('sintake');if(n&&n.at){const k=Number(n.taken)||0;el.textContent='Last checked '+fmt({hour:'numeric',minute:'2-digit',hourCycle:'h12'},n.at)+' · took '+k+' issue'+(k===1?'':'s')+(n.blocked?' · blocked ('+n.blocked+')':'')}else{el.textContent='not checked yet'}}document.querySelector('#pn b').textContent=s.needs_you;setTabBadge('inbox',s.needs_you);setTabBadge('archived',s.archived);document.querySelector('#pa b').textContent=s.active;{const pst=document.getElementById('pst');if(pst){const n=s.stalled||0;pst.hidden=!n;pst.querySelector('b').textContent=n}}
+function render(s){LAST=s;const all=s.tasks;if(all.length&&showArchived){const have=new Set(all.map(t=>t.repo));let dropped=false;for(const r of Array.from(REPOS))if(!have.has(r)){REPOS.delete(r);dropped=true}if(dropped)syncUrl()}const F=curF(),C=filterCounts(all,F);s=Object.assign({},s,{tasks:applyFilters(all,F),needs_you:C.needs_you,needs_owner:C.needs_owner,retrying_soon:C.retrying_soon,active:C.active,stalled:C.stalled});GOT=true;clearTimeout(offT);{const sp=s.spend,sl=document.getElementById('spline');if(sp){sl.hidden=false;sl.classList.toggle('over',!!sp.banner);sl.textContent='$'+sp.mtd.toFixed(2)+' this month'+(sp.banner&&sp.limit!=null?' · over $'+String(+Number(sp.limit).toFixed(2))+' alert':'')+' ›'}else{sl.hidden=true}}STAGES=s.stages||STAGES;renderFactory(s.factory);renderSpend(s.model_spend,s.phase_bars,s.cost_trend,s.agy_spend);document.getElementById('spdet').hidden=document.getElementById('mspend').hidden;renderScorecard(s.scorecard);renderOutcomes(s.outcomes);renderAgyCompare(s.agy_compare);renderNextUp(nextUpRest(s.agy_queue,s.tasks));{const pd=document.getElementById('spii'),q=s.pii;if(q){pd.textContent=q.text;pd.style.color=q.level==='ok'?'':(q.level==='due'?'#e0b040':'#e07070')}else{pd.textContent='—';pd.style.color=''}}{if(s.tz)TZ=s.tz;const n=s.intake,el=document.getElementById('sintake');if(n&&n.at){const k=Number(n.taken)||0;el.textContent='Last checked '+fmt({hour:'numeric',minute:'2-digit',hourCycle:'h12'},n.at)+' · took '+k+' issue'+(k===1?'':'s')+(n.blocked?' · blocked ('+n.blocked+')':'')}else{el.textContent='not checked yet'}}document.querySelector('#pn b').textContent=s.needs_owner;{const pr=document.getElementById('pr');if(pr){const n=s.retrying_soon||0;pr.hidden=!n;pr.querySelector('b').textContent=n}}setTabBadge('inbox',s.needs_owner);setTabBadge('archived',s.archived);document.querySelector('#pa b').textContent=s.active;{const pst=document.getElementById('pst');if(pst){const n=s.stalled||0;pst.hidden=!n;pst.querySelector('b').textContent=n}}
 renderFilters(C,F,s);
-if(s.tz)TZ=s.tz;const rk=LANE+'|'+Array.from(REPOS).sort().join(',');const k=JSON.stringify(s.tasks.map(t=>[rk,t.id,t.title,t.status_text,t.issue_num,expanded.has(t.id),t.archived,t.plan_cost,t.timing&&[t.timing.started_at,t.timing.queued_at,t.timing.finished_at,t.timing.in_progress,t.timing.review_rounds,Math.floor((t.timing.paused_quota_s||0)/60)],t.lane,t.agy_pickup,t.claude_split,t.claude_total,t.waiting_since&&Math.floor(Date.now()/60000),t.agy_status&&[t.agy_status.ts,Math.floor(Date.now()/10000)],t.state,t.reason,t.cost,t.over_budget,t.outcome,t.plan_md&&t.plan_md.length,t.models,t.last,t.issue_url,t.resume_at,t.agy_round,t.quota_wait_at,t.agy_cmd,t.agy_wait,t.agy_usage,t.automerge_at,inboxGroup(t),s.agy_queue,t.pr_url,t.deployable,t.merged_at,t.deployed_at,t.last_deploy_at,t.archived_at,t.archive_kind,t.stalled,t.idle_minutes,recentAll]));if(k===sig){for(const id of open){const el=document.querySelector('.card[data-id="'+CSS.escape(id)+'"] .feed');if(el)loadFeed(id,el)}return}sig=k;
+if(s.tz)TZ=s.tz;const rk=LANE+'|'+Array.from(REPOS).sort().join(',');const k=JSON.stringify(s.tasks.map(t=>[rk,t.id,t.title,t.status_text,t.issue_num,expanded.has(t.id),t.archived,t.plan_cost,t.timing&&[t.timing.started_at,t.timing.queued_at,t.timing.finished_at,t.timing.in_progress,t.timing.review_rounds,Math.floor((t.timing.paused_quota_s||0)/60)],t.lane,t.agy_pickup,t.claude_split,t.claude_total,t.waiting_since&&Math.floor(Date.now()/60000),t.agy_status&&[t.agy_status.ts,Math.floor(Date.now()/10000)],t.state,t.reason,t.cost,t.over_budget,t.outcome,t.plan_md&&t.plan_md.length,t.models,t.last,t.issue_url,t.resume_at,t.agy_round,t.quota_wait_at,t.agy_cmd,t.agy_wait,t.agy_usage,t.automerge_at,inboxGroup(t),s.agy_queue,t.pr_url,t.deployable,t.merged_at,t.deployed_at,t.last_deploy_at,t.archived_at,t.archive_kind,t.stalled,t.idle_minutes,t.needs_kind,t.retry_in_s!=null?(t.retry_in_s>=60?Math.round(t.retry_in_s/60):t.retry_in_s):null,recentAll]));if(k===sig){for(const id of open){const el=document.querySelector('.card[data-id="'+CSS.escape(id)+'"] .feed');if(el)loadFeed(id,el)}return}sig=k;
 const changed=new Set();for(const t of s.tasks){if(prevState.has(t.id)&&prevState.get(t.id)!==t.state)changed.add(t.id);prevState.set(t.id,t.state)}
 const b=document.getElementById('board');if(!s.tasks.length){cardKeys.clear();if(C.total===0){b.innerHTML='<div class=empty>No tasks yet.</div>'}else{b.innerHTML='<div class=empty>No tasks match these filters <button id=clr type=button>Clear</button></div>';document.getElementById('clr').onclick=clearFilters}return}const cards=[];for(const t of s.tasks){let h='';
 const issueNum=t.issue_num!=null?t.issue_num:(t.issue_url?t.issue_url.split('/').pop():null);
@@ -1972,6 +2015,7 @@ const prim=!t.archived&&t.state==='waiting_agy'?agyCardHtml(t):!t.archived&&t.ch
 h+='<div class="card'+(t.needs_you?' needs':'')+(changed.has(t.id)?' flash':'')+'" id="task-'+esc(t.id)+'" data-id="'+esc(t.id)+'" data-state="'+esc(t.state)+'"><div class=ctop>'+badgeHtml(t)+'<span class="lane '+(t.lane==='agy'?'agy':'')+'">'+(t.lane==='agy'?'AGY':'CLAUDE')+'</span>'+
 (t.outcome&&OUTCOMES.indexOf(t.outcome)>=0?'<span class="pill oc oc-'+t.outcome+'" title="Outcome: '+t.outcome+'">'+t.outcome+'</span>':'')+
 (t.auto_fixed?'<span class="chip" title="review findings the worker fixed without paging you">'+esc(t.auto_fixed+' auto-fixed')+'</span>':'')+
+(t.needs_kind==='auto-retry'&&t.retry_in_s!=null?'<span class="chip" title="Transient failure — coxd will retry once automatically">Auto-retry in '+esc(fmtRetry(t.retry_in_s))+'</span>':'')+
 (t.over_budget?'<span class="chip budget" title="'+esc('Claude cost $'+(t.cost||0).toFixed(2)+' exceeds $'+(t.budget||3).toFixed(2)+' budget')+'">over budget</span>':'')+
 (t.cost?'<span class=cost>'+esc(usd(t.cost))+'</span>':'')+'</div>'+
 '<button type=button class=ctitle aria-expanded="'+(isExp?'true':'false')+'"><span>'+esc(t.title||t.id)+'</span><span class=chev aria-hidden=true>'+(isExp?'▾':'▸')+'</span></button>'+
@@ -1992,7 +2036,7 @@ timingLine(t)+
 (t.pr_url&&(t.archived||t.state!=='pr_ready')?'<div class=meta><a class=cilnk href="'+esc(t.pr_url)+'" target=_blank rel=noopener>Open PR'+(prNum?' #'+esc(prNum):'')+' ↗</a></div>':'')+
 planCardHtml(t)+
 actionRow(t)+
-(!t.archived&&t.active||!t.archived&&t.state==='waiting_agy'?'<div class="sconf spconf" hidden><span>Stop this task now? Committed work is kept and you can resume with a note later.</span><button type=button class=spno>Cancel</button><button type=button class="spyes danger">Stop task</button></div><span class=spmsg></span>':'')+
+(!t.archived&&t.active||!t.archived&&t.state==='waiting_agy'?'<div class="sconf spconf" hidden><span>'+(t.state==='waiting_agy'?'Remove this agy card? Any commits already pushed stay on the branch.':'Stop this task now? Committed work is kept and you can resume with a note later.')+'</span><button type=button class=spno>Cancel</button><button type=button class="spyes danger">'+(t.state==='waiting_agy'?'Remove card':'Stop task')+'</button></div><span class=spmsg></span>':'')+
 (!t.archived&&t.deployable?'<span class=depmsg></span>':'')+
 (!t.archived&&t.state==='pr_ready'&&t.resumable?'<div class=retryrow><button type=button class=rsb title="Review found something? Sends your note to the same session; the fix is gated, re-reviewed and pushed to this same PR.">Send fixes with a note</button><input class=rsnote hidden placeholder="what needs fixing?"><button type=button class=rsgo hidden>Go</button><span class=rsmsg></span></div>':'')+
 (!t.archived&&t.approve_auto?'<div class=retryrow><button type=button class=aab data-repo="'+esc(t.repo)+'" title="This repo earned a clean-merge streak. Approving lets coxd merge its PRs without you — only this button enables it.">Approve auto-merge</button><span class=aamsg></span></div>':'')+
@@ -2039,7 +2083,7 @@ const planb=c.querySelector('.planb');if(planb)planb.onclick=()=>{closeMenus(c,f
 const spb=c.querySelector('.spb'),spconf=c.querySelector('.spconf'),spno=c.querySelector('.spno'),spyes=c.querySelector('.spyes'),spmsg=c.querySelector('.spmsg');
 if(spb&&spconf)spb.onclick=()=>{closeMenus(c,false);spconf.hidden=!spconf.hidden;if(spmsg)spmsg.textContent=''};
 if(spno&&spconf)spno.onclick=()=>{spconf.hidden=true};
-if(spyes)spyes.onclick=async()=>{spyes.disabled=true;spyes.textContent='stopping…';if(spmsg)spmsg.textContent='';try{const r=await(await fetch('/api/task/'+id+'/stop',{method:'POST'})).json();if(r.error){if(spmsg)spmsg.textContent='✗ '+r.error;spyes.disabled=false;spyes.textContent='Stop task'}else{spconf.hidden=true;sig=null}}catch(e){if(spmsg)spmsg.textContent='✗ '+e;spyes.disabled=false;spyes.textContent='Stop task'}};
+if(spyes){const spLbl=spyes.textContent;spyes.onclick=async()=>{spyes.disabled=true;spyes.textContent='stopping…';if(spmsg)spmsg.textContent='';try{const r=await(await fetch('/api/task/'+id+'/stop',{method:'POST'})).json();if(r.error){if(spmsg)spmsg.textContent='✗ '+r.error;spyes.disabled=false;spyes.textContent=spLbl}else{spconf.hidden=true;sig=null}}catch(e){if(spmsg)spmsg.textContent='✗ '+e;spyes.disabled=false;spyes.textContent=spLbl}}}
 const rtb=c.querySelector('.rtb');if(rtb)rtb.onclick=async()=>{closeMenus(c,false);const warn=rtb.dataset.pr?'This task already has an open PR — Retry from scratch starts a SECOND implementation and will likely open a duplicate PR. Merge or close the existing PR first, or use Resume with a note instead. Continue anyway?':'Retry from scratch discards this session\\'s context and starts over from the original brief. Continue?';if(!confirm(warn))return;rtb.disabled=true;rtb.textContent='retrying…';try{const r=await(await fetch('/api/task/'+id+'/retry',{method:'POST'})).json();if(r.error){alert(r.error);rtb.disabled=false;rtb.textContent='Retry from scratch'}else{sig=null}}catch(e){alert(e);rtb.disabled=false;rtb.textContent='Retry from scratch'}};
 const rsb=c.querySelector('.rsb'),rsnote=c.querySelector('.rsnote'),rsgo=c.querySelector('.rsgo'),rsmsg=c.querySelector('.rsmsg');
 if(rsb)rsb.onclick=()=>{rsb.hidden=true;rsnote.hidden=false;rsgo.hidden=false;rsnote.focus()};
@@ -2117,12 +2161,13 @@ const upd=d.generated_at?'updated '+fmtTime(d.generated_at):'';
 let h='<div class=row><b>CI status</b><span class=spacer></span><span class=meta>'+esc(upd)+'</span></div>';
 if(!rs.length){el.innerHTML=h+'<div class=empty>No GitHub repos found.</div>';return}
 const fullRepos=[],hostedQuiet=[];
-for(const repo of rs){const st=repo.verdict&&repo.verdict.state;const hasQ=Array.isArray(repo.queue)&&repo.queue.length>0;if(repo.hosted&&st!=='stuck'&&!hasQ)hostedQuiet.push(repo);else fullRepos.push(repo)}
+for(const repo of rs){const st=repo.verdict&&repo.verdict.state;const hasQ=Array.isArray(repo.queue)&&repo.queue.length>0;const hasX=Array.isArray(repo.quarantine_expired)&&repo.quarantine_expired.length>0;if(repo.hosted&&st!=='stuck'&&!hasQ&&!hasX)hostedQuiet.push(repo);else fullRepos.push(repo)}
 for(const repo of fullRepos){const sum=repo.summary||{};const slugOk=typeof repo.slug==='string'&&/^[\\w.-]+\\/[\\w.-]+$/.test(repo.slug);
 const hdr=slugOk?ciLink('https://github.com/'+repo.slug+'/actions',repo.slug):esc(repo.slug);
 h+='<div class=card><div class=row style="flex-wrap:wrap">'+ciVerdictPill(repo.verdict)+'<b>'+hdr+'</b>'+(!repo.runners_visible?'<span class=pill>runners not visible</span>':repo.hosted?'<span class=pill>GitHub-hosted</span>':'')+'</div>';
 if(repo.verdict&&repo.verdict.reason){h+='<div class=meta style="margin-top:4px">'+esc(repo.verdict.reason)+'</div>'}
 if(repo.ci_note){h+='<div class=cinote>'+esc(repo.ci_note)+'</div>'}
+if(Array.isArray(repo.quarantine_expired)){for(const q of repo.quarantine_expired){h+='<div class=cinote>Quarantine expired '+esc(String(q.expiry))+': '+esc(String(q.test_id))+' - fix the test or remove the entry via a reviewed PR</div>'}}
 h+='<div class=cisum>';
 if(repo.runners_visible&&!repo.hosted){h+='<span class=pill>idle <b>'+esc(String(Number(sum.idle)||0))+'</b></span><span class=pill>busy <b>'+esc(String(Number(sum.busy)||0))+'</b></span><span class=pill>offline <b>'+esc(String(Number(sum.offline)||0))+'</b></span>'}
 h+='<span class=pill>running <b>'+esc(String(Number(sum.jobs_running)||0))+'</b></span><span class=pill>waiting <b>'+esc(String(Number(sum.jobs_waiting)||0))+'</b></span></div>';

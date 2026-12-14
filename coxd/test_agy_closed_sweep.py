@@ -312,5 +312,129 @@ check(
     r_race_stop.status_code == 409 and r_race_arch.status_code == 409,
 )
 
+# Board HTML confirmation wording differs for waiting_agy vs active tasks
+client = TestClient(board.app, base_url="http://localhost:8791")
+r_html = client.get("/")
+html_body = r_html.text
+check(
+    "board HTML includes waiting_agy remove wording and keeps generic stop wording",
+    r_html.status_code == 200
+    and "Remove this agy card? Any commits already pushed stay on the branch." in html_body
+    and "Remove card" in html_body
+    and "Committed work is kept and you can resume with a note later." in html_body
+    and "Stop task" in html_body,
+)
+
+# Active agy run blocks /stop and /archive with 409, leaving task & branch untouched
+_reset()
+_mk_waiting("task-test-agy-run-stop", 207)
+_mk_waiting("task-test-agy-run-arch", 208)
+store.append_event("task-test-agy-run-stop", "agy-status", {"step": 2, "action": "editing"})
+store.append_event("task-test-agy-run-arch", "agy-status", {"step": 3, "action": "testing"})
+cleaned.clear()
+active_err = "agy is running this card on the owner's machine; stop it there first"
+with _patch(agy_handoff, "delete_handoff_branch", fake_delete_branch):
+    client = TestClient(board.app, base_url="http://localhost:8791")
+    r_run_stop = client.post("/api/task/task-test-agy-run-stop/stop")
+    r_run_arch = client.post("/api/task/task-test-agy-run-arch/archive")
+
+t_run_stop = store.get_task("task-test-agy-run-stop")
+t_run_arch = store.get_task("task-test-agy-run-arch")
+check(
+    "active agy run blocks POST /stop with 409 and leaves card intact",
+    r_run_stop.status_code == 409
+    and r_run_stop.json().get("error") == active_err
+    and t_run_stop is not None
+    and t_run_stop["state"] == "waiting_agy"
+    and not t_run_stop["archived_at"]
+    and "task-test-agy-run-stop" not in cleaned,
+)
+check(
+    "active agy run blocks POST /archive with 409 and leaves card intact",
+    r_run_arch.status_code == 409
+    and r_run_arch.json().get("error") == active_err
+    and t_run_arch is not None
+    and t_run_arch["state"] == "waiting_agy"
+    and not t_run_arch["archived_at"]
+    and "task-test-agy-run-arch" not in cleaned,
+)
+
+# Stale agy-status (agy_active is False) still removes the card
+_reset()
+_mk_waiting("task-test-agy-stale-stop", 209)
+_mk_waiting("task-test-agy-stale-arch", 210)
+store.append_event("task-test-agy-stale-stop", "agy-status", {"step": 1, "action": "editing"})
+store.append_event("task-test-agy-stale-arch", "agy-status", {"step": 1, "action": "editing"})
+stale_ts = time.time() - agy_handoff.AGY_ACTIVE_WINDOW_S - 60.0
+with store._conn() as c:
+    for tid in ("task-test-agy-stale-stop", "task-test-agy-stale-arch"):
+        c.execute("UPDATE events SET ts=? WHERE task_id=? AND kind='plan'", (stale_ts - 10.0, tid))
+        c.execute("UPDATE events SET ts=? WHERE task_id=? AND kind='agy-status'", (stale_ts, tid))
+check(
+    "stale agy-status is not active",
+    not agy_handoff.agy_active(store.events("task-test-agy-stale-stop"))
+    and not agy_handoff.agy_active(store.events("task-test-agy-stale-arch")),
+)
+cleaned.clear()
+with _patch(agy_handoff, "delete_handoff_branch", fake_delete_branch):
+    client = TestClient(board.app, base_url="http://localhost:8791")
+    r_stale_stop = client.post("/api/task/task-test-agy-stale-stop/stop")
+    r_stale_arch = client.post("/api/task/task-test-agy-stale-arch/archive")
+
+t_stale_stop = store.get_task("task-test-agy-stale-stop")
+t_stale_arch = store.get_task("task-test-agy-stale-arch")
+check(
+    "stale agy-status allows POST /stop to remove card",
+    r_stale_stop.status_code == 200
+    and t_stale_stop is not None
+    and t_stale_stop["state"] == "failed"
+    and t_stale_stop["reason"] == "stopped-while-waiting"
+    and bool(t_stale_stop["archived_at"])
+    and "task-test-agy-stale-stop" in cleaned,
+)
+check(
+    "stale agy-status allows POST /archive to remove card",
+    r_stale_arch.status_code == 200
+    and t_stale_arch is not None
+    and t_stale_arch["state"] == "failed"
+    and t_stale_arch["reason"] == "archived-while-waiting"
+    and bool(t_stale_arch["archived_at"])
+    and "task-test-agy-stale-arch" in cleaned,
+)
+
+# Queued cards are still removed even if events exist
+_reset()
+_mk_queued("task-test-q-ev-stop", 211)
+_mk_queued("task-test-q-ev-arch", 212)
+for tid in ("task-test-q-ev-stop", "task-test-q-ev-arch"):
+    store.append_event(tid, "plan", {"round": 1, "files": ["a.py"]})
+    store.append_event(tid, "agy-status", {"step": 1, "action": "editing"})
+cleaned.clear()
+with _patch(agy_handoff, "delete_handoff_branch", fake_delete_branch):
+    client = TestClient(board.app, base_url="http://localhost:8791")
+    r_qev_stop = client.post("/api/task/task-test-q-ev-stop/stop")
+    r_qev_arch = client.post("/api/task/task-test-q-ev-arch/archive")
+
+t_qev_stop = store.get_task("task-test-q-ev-stop")
+t_qev_arch = store.get_task("task-test-q-ev-arch")
+check(
+    "queued card with events still removed by POST /stop",
+    r_qev_stop.status_code == 200
+    and t_qev_stop is not None
+    and t_qev_stop["state"] == "failed"
+    and t_qev_stop["reason"] == "stopped-while-queued"
+    and bool(t_qev_stop["archived_at"])
+    and "task-test-q-ev-stop" in cleaned,
+)
+check(
+    "queued card with events still removed by POST /archive",
+    r_qev_arch.status_code == 200
+    and t_qev_arch is not None
+    and t_qev_arch["state"] == "failed"
+    and t_qev_arch["reason"] == "archived-while-queued"
+    and bool(t_qev_arch["archived_at"])
+    and "task-test-q-ev-arch" in cleaned,
+)
+
 print("FAILED" if fails else "all ok")
 sys.exit(1 if fails else 0)
