@@ -21,6 +21,7 @@ import gate
 import lane
 import notify
 import quota
+import ready_digest
 import registry
 import review_actions
 import roles
@@ -964,7 +965,7 @@ def _terminal(task_id: str, state: str, reason: str | None) -> str:
         t = store.get_task(task_id)
         if state == "pr_ready":
             if t and t.get("lane") != AGY_LANE:
-                notify.notify_async("coxd · ready to merge", f"{task_id} ({t['repo']})")
+                ready_digest.record(task_id)
         elif t:
             import triage
             title = f"coxd · needs you ({reason})"
