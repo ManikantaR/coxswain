@@ -66,8 +66,9 @@ def allow_for(repo_cfg: dict | None, base: Iterable[str] = DEFAULT_ALLOW) -> tup
     """Default allow-list + a repo's extras. Never mutates `base`.
 
     Repo config keys: `egress_ecosystems` (list of ECOSYSTEM_HOSTS keys) and
-    `egress_allow` (list of extra hosts, `*.suffix` allowed). Non-list values raise ValueError (a bare string would
-    otherwise be iterated per character). Unknown ecosystems are ignored; non-string/empty entries are dropped.
+    `egress_allow` (list of extra hosts, `*.suffix` allowed). Non-list values raise
+    ValueError (a bare string would otherwise be iterated per character). Unknown
+    ecosystems are ignored; non-string/empty entries are dropped.
     """
     out: list[str] = [h for h in (normalize_host(x) for x in base) if h]
     cfg = repo_cfg or {}
