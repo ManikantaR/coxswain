@@ -1088,6 +1088,15 @@ async def api_task_retry(req: Request) -> JSONResponse:
     return JSONResponse({"ok": True})
 
 
+def _agy_running_block(t: dict) -> JSONResponse | None:
+    if t["state"] == "waiting_agy" and agy_handoff.agy_active(store.events(t["id"])):
+        return JSONResponse(
+            {"error": "agy is running this card on the owner's machine; stop it there first"},
+            status_code=409,
+        )
+    return None
+
+
 async def api_task_stop(req: Request) -> JSONResponse:
     """Cancel an in-flight task in place — the missing option before today (see
     2026-07-27: a mistaken /retry on a task that already had a green PR raced
@@ -1100,6 +1109,8 @@ async def api_task_stop(req: Request) -> JSONResponse:
     if not t:
         return JSONResponse({"error": "unknown task"}, status_code=404)
     if t["state"] in ("queued", "waiting_agy"):  # not running on a worker: just dequeue
+        if blocked := _agy_running_block(t):
+            return blocked
         reason = "stopped-while-queued" if t["state"] == "queued" else "stopped-while-waiting"
         if not store.dequeue_task(tid, reason):
             return JSONResponse({"error": "task already started"}, status_code=409)
@@ -1215,6 +1226,8 @@ async def api_task_archive(req: Request) -> JSONResponse:
         )
         return JSONResponse({"error": msg}, status_code=400)
     if t["state"] in ("queued", "waiting_agy"):  # leave play so it can never start
+        if blocked := _agy_running_block(t):
+            return blocked
         reason = "archived-while-queued" if t["state"] == "queued" else "archived-while-waiting"
         if not store.dequeue_task(tid, reason):
             return JSONResponse({"error": "task already started"}, status_code=409)
@@ -2021,7 +2034,7 @@ timingLine(t)+
 (t.pr_url&&(t.archived||t.state!=='pr_ready')?'<div class=meta><a class=cilnk href="'+esc(t.pr_url)+'" target=_blank rel=noopener>Open PR'+(prNum?' #'+esc(prNum):'')+' ↗</a></div>':'')+
 planCardHtml(t)+
 actionRow(t)+
-(!t.archived&&t.active||!t.archived&&t.state==='waiting_agy'?'<div class="sconf spconf" hidden><span>Stop this task now? Committed work is kept and you can resume with a note later.</span><button type=button class=spno>Cancel</button><button type=button class="spyes danger">Stop task</button></div><span class=spmsg></span>':'')+
+(!t.archived&&t.active||!t.archived&&t.state==='waiting_agy'?'<div class="sconf spconf" hidden><span>'+(t.state==='waiting_agy'?'Remove this agy card? Any commits already pushed stay on the branch.':'Stop this task now? Committed work is kept and you can resume with a note later.')+'</span><button type=button class=spno>Cancel</button><button type=button class="spyes danger">'+(t.state==='waiting_agy'?'Remove card':'Stop task')+'</button></div><span class=spmsg></span>':'')+
 (!t.archived&&t.deployable?'<span class=depmsg></span>':'')+
 (!t.archived&&t.state==='pr_ready'&&t.resumable?'<div class=retryrow><button type=button class=rsb title="Review found something? Sends your note to the same session; the fix is gated, re-reviewed and pushed to this same PR.">Send fixes with a note</button><input class=rsnote hidden placeholder="what needs fixing?"><button type=button class=rsgo hidden>Go</button><span class=rsmsg></span></div>':'')+
 (!t.archived&&t.approve_auto?'<div class=retryrow><button type=button class=aab data-repo="'+esc(t.repo)+'" title="This repo earned a clean-merge streak. Approving lets coxd merge its PRs without you — only this button enables it.">Approve auto-merge</button><span class=aamsg></span></div>':'')+
@@ -2068,7 +2081,7 @@ const planb=c.querySelector('.planb');if(planb)planb.onclick=()=>{closeMenus(c,f
 const spb=c.querySelector('.spb'),spconf=c.querySelector('.spconf'),spno=c.querySelector('.spno'),spyes=c.querySelector('.spyes'),spmsg=c.querySelector('.spmsg');
 if(spb&&spconf)spb.onclick=()=>{closeMenus(c,false);spconf.hidden=!spconf.hidden;if(spmsg)spmsg.textContent=''};
 if(spno&&spconf)spno.onclick=()=>{spconf.hidden=true};
-if(spyes)spyes.onclick=async()=>{spyes.disabled=true;spyes.textContent='stopping…';if(spmsg)spmsg.textContent='';try{const r=await(await fetch('/api/task/'+id+'/stop',{method:'POST'})).json();if(r.error){if(spmsg)spmsg.textContent='✗ '+r.error;spyes.disabled=false;spyes.textContent='Stop task'}else{spconf.hidden=true;sig=null}}catch(e){if(spmsg)spmsg.textContent='✗ '+e;spyes.disabled=false;spyes.textContent='Stop task'}};
+if(spyes){const spLbl=spyes.textContent;spyes.onclick=async()=>{spyes.disabled=true;spyes.textContent='stopping…';if(spmsg)spmsg.textContent='';try{const r=await(await fetch('/api/task/'+id+'/stop',{method:'POST'})).json();if(r.error){if(spmsg)spmsg.textContent='✗ '+r.error;spyes.disabled=false;spyes.textContent=spLbl}else{spconf.hidden=true;sig=null}}catch(e){if(spmsg)spmsg.textContent='✗ '+e;spyes.disabled=false;spyes.textContent=spLbl}}}
 const rtb=c.querySelector('.rtb');if(rtb)rtb.onclick=async()=>{closeMenus(c,false);const warn=rtb.dataset.pr?'This task already has an open PR — Retry from scratch starts a SECOND implementation and will likely open a duplicate PR. Merge or close the existing PR first, or use Resume with a note instead. Continue anyway?':'Retry from scratch discards this session\\'s context and starts over from the original brief. Continue?';if(!confirm(warn))return;rtb.disabled=true;rtb.textContent='retrying…';try{const r=await(await fetch('/api/task/'+id+'/retry',{method:'POST'})).json();if(r.error){alert(r.error);rtb.disabled=false;rtb.textContent='Retry from scratch'}else{sig=null}}catch(e){alert(e);rtb.disabled=false;rtb.textContent='Retry from scratch'}};
 const rsb=c.querySelector('.rsb'),rsnote=c.querySelector('.rsnote'),rsgo=c.querySelector('.rsgo'),rsmsg=c.querySelector('.rsmsg');
 if(rsb)rsb.onclick=()=>{rsb.hidden=true;rsnote.hidden=false;rsgo.hidden=false;rsnote.focus()};
