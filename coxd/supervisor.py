@@ -43,6 +43,11 @@ _POST_GRADE_INTERVAL_S = 86400
 # racing it to `gh pr merge` before a mistaken /retry could finish redoing the
 # work from scratch (see 2026-07-27 duplicate-PR-178/180 incident).
 _running: dict[str, asyncio.Task] = {}
+# Task IDs explicitly stopped by a user via `cancel()` (board Stop button).
+# Any other asyncio cancellation (container stop / SIGTERM / shutdown) leaves
+# the task in its active state so `_reclaim_orphans` recovers it on restart.
+_user_stopped: set[str] = set()
+_shutting_down: bool = False
 
 # reason markers set on orphans at restart so `_runner` knows HOW to recover each
 # (see `_reclaim_orphans`): resume the preserved SDK session, or start fresh.
@@ -57,8 +62,26 @@ def cancel(task_id: str) -> bool:
     task = _running.get(task_id)
     if task is None or task.done():
         return False
+    _user_stopped.add(task_id)
     task.cancel()
     return True
+
+
+def _mark_cancelled(task_id: str) -> None:
+    """Classify an asyncio.CancelledError in a worker task.
+
+    Explicit Stop (`cancel()` -> `_user_stopped`) parks the task at
+    `needs_human / stopped-by-user`. Any other cancel (SIGTERM / container
+    stop / shutdown) leaves the task's active state intact so
+    `_reclaim_orphans` recovers it on the next startup.
+    """
+    if not _shutting_down and task_id in _user_stopped:
+        _user_stopped.discard(task_id)
+        store.set_state(task_id, "needs_human", "stopped-by-user")
+        store.append_event(task_id, "error", {"error": "stopped by user"})
+        return
+    _user_stopped.discard(task_id)
+    store.append_event(task_id, "info", {"note": "interrupted by coxd shutdown"})
 
 
 def _reclaim_orphans() -> None:
@@ -91,12 +114,18 @@ def _reclaim_orphans() -> None:
                          "resume or close/merge the PR manually to avoid a duplicate",
             })
         elif t.get("session_id"):
+            store.append_event(tid, "info", {
+                "note": f"orphaned-on-restart: was '{t['state']}', re-queuing for auto-resume",
+            })
             store.set_state(tid, "queued", _AUTO_RESUME)
             store.append_event(tid, "info", {
                 "note": f"auto-resume queued after coxd restart (was '{t['state']}', "
                         "session preserved)",
             })
         else:
+            store.append_event(tid, "info", {
+                "note": f"orphaned-on-restart: was '{t['state']}', re-queuing for auto-retry",
+            })
             store.set_state(tid, "queued", _AUTO_RETRY)
             store.append_event(tid, "info", {
                 "note": f"auto-retry queued after coxd restart (was '{t['state']}', "
@@ -111,14 +140,12 @@ async def _run_one(task_id: str, worker_model: str, review_model: str,
     except quota.QuotaWait as q:
         quota.park(task_id, q.reset_at, q.stage)
     except asyncio.CancelledError:
-        # A human hit Stop (see `cancel()` above) — distinct from coxd-error so
-        # the board doesn't read this as a crash. Not retryable via /retry from
-        # here since real work may already be committed; /resume is the un-stick.
-        store.set_state(task_id, "needs_human", "stopped-by-user")
-        store.append_event(task_id, "error", {"error": "stopped by user"})
+        _mark_cancelled(task_id)
     except Exception as e:  # a crashing task must not take down the supervisor
         store.set_state(task_id, "needs_human", "coxd-error")
         store.append_event(task_id, "error", {"error": str(e)})
+    finally:
+        _user_stopped.discard(task_id)
 
 
 def _latest_resume_note(task_id: str) -> str:
@@ -144,11 +171,12 @@ async def _run_one_resume(task_id: str, worker_model: str, review_model: str,
     except quota.QuotaWait as q:
         quota.park(task_id, q.reset_at, q.stage)
     except asyncio.CancelledError:
-        store.set_state(task_id, "needs_human", "stopped-by-user")
-        store.append_event(task_id, "error", {"error": "stopped by user"})
+        _mark_cancelled(task_id)
     except Exception as e:  # a crashing task must not take down the supervisor
         store.set_state(task_id, "needs_human", "coxd-error")
         store.append_event(task_id, "error", {"error": str(e)})
+    finally:
+        _user_stopped.discard(task_id)
 
 
 def _busy_repos() -> set[str]:
@@ -391,6 +419,8 @@ async def serve(host: str | None = None, port: int = 8791, concurrency: int = 2,
                 worker_model: str | None = None,
                 review_model: str | None = None,
                 worker_effort: str | None = None) -> None:
+    global _shutting_down
+    _shutting_down = False
     _reclaim_orphans()
     factory.set_concurrency(concurrency)
     # Loopback by default (the laptop crew); the NAS container sets COXD_BIND=0.0.0.0
@@ -415,12 +445,15 @@ async def serve(host: str | None = None, port: int = 8791, concurrency: int = 2,
                 store.set_meta("size_backfill_v1")
     except Exception as e:  # noqa: BLE001 - never block or fail startup
         print(f"size backfill failed: {type(e).__name__}")
-    await asyncio.gather(server.serve(),
-                         _runner(concurrency, worker_model, review_model, effort),
-                         _cleanup_loop(concurrency),
-                         _agy_queue_loop(),
-                         _prune_loop(),
-                         _auto_archive_loop(),
-                         _post_grade_loop(),
-                         watchdog.run(),
-                         intake.run())
+    try:
+        await asyncio.gather(server.serve(),
+                             _runner(concurrency, worker_model, review_model, effort),
+                             _cleanup_loop(concurrency),
+                             _agy_queue_loop(),
+                             _prune_loop(),
+                             _auto_archive_loop(),
+                             _post_grade_loop(),
+                             watchdog.run(),
+                             intake.run())
+    finally:
+        _shutting_down = True
