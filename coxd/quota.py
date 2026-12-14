@@ -13,6 +13,7 @@ needs-human") — see docs/DECISIONS.md D28.
 """
 from __future__ import annotations
 
+import os
 import random
 import re
 import time
@@ -24,6 +25,25 @@ RESUME_BUFFER_S = 90
 # If the limit hit but no reset time came with it, try again after this long.
 FALLBACK_WAIT_S = 30 * 60
 QUOTA_RESUME = "auto-resume-after-usage-limit"
+# COXD_NOTIFY_QUOTA=once|off (default: once) — dedupe usage-limit alerts per reset window.
+NOTIFY_QUOTA_ENV = "COXD_NOTIFY_QUOTA"
+# Bucket reset_at to 5-minute windows so tasks hitting the fallback wait
+# (time.time() + FALLBACK_WAIT_S, which differs slightly per call) coalesce
+# into the same notification window as exact resets_at epochs.
+_WINDOW_BUCKET_S = 300
+_WINDOW_PRUNE_S = 24 * 3600
+# In-memory only: a restart may re-send once for an active window, which is acceptable.
+_notified_windows: set[int] = set()
+
+
+def _notify_mode() -> str:
+    """Read COXD_NOTIFY_QUOTA at call time: 'off' silences, anything else is 'once'."""
+    mode = os.environ.get(NOTIFY_QUOTA_ENV, "once").strip().lower()
+    return "off" if mode == "off" else "once"
+
+
+def _window_key(reset_at: float) -> int:
+    return round(reset_at / _WINDOW_BUCKET_S)
 
 
 class QuotaWait(Exception):
@@ -72,12 +92,26 @@ def park(task_id: str, reset_at: float, stage: str) -> float:
     store.set_state(task_id, "waiting_quota", f"usage limit ({stage})")
     store.append_event(task_id, "waiting-quota", {"stage": stage, "reset_at": reset_at,
                                                   "resume_at": resume_at})
+    if _notify_mode() == "off":
+        return resume_at
+    key = _window_key(reset_at)
+    cutoff = _window_key(min(time.time(), reset_at) - _WINDOW_PRUNE_S)
+    _notified_windows.difference_update({k for k in _notified_windows if k < cutoff})
+    if key in _notified_windows:
+        return resume_at
+    _notified_windows.add(key)
+    waiting = store.waiting_quota_tasks()
+    count = len(waiting) or 1
+    latest = max((t["resume_at"] for t in waiting if t.get("resume_at") is not None),
+                 default=resume_at)
+    when = time.strftime("%H:%M", time.localtime(latest))
+    noun = "task" if count == 1 else "tasks"
     import notify
-    t = store.get_task(task_id) or {}
-    when = time.strftime("%H:%M", time.localtime(resume_at))
-    notify.notify_async("coxd · paused for usage limit",
-                        f"{task_id} ({t.get('repo', '')}) — resumes ~{when}, no action needed",
-                        priority="low")
+    notify.notify_async(
+        "coxd · paused for usage limit",
+        f"{count} {noun} parked — resume ~{when}, no action needed",
+        priority="low",
+    )
     return resume_at
 
 

@@ -64,14 +64,17 @@ def own(*paths: Path) -> None:
                            capture_output=True)
 
 
-def run_in_worktree(args: list[str], cwd: str | Path) -> subprocess.CompletedProcess:
+def run_in_worktree(args: list[str], cwd: str | Path,
+                    timeout: float | None = None) -> subprocess.CompletedProcess:
     """Read-only git (diff, show, rev-parse, worktree remove) inside a task worktree.
 
     The worker owns the worktree, including its `.git` pointer file and its admin dir,
     so it can point git at a config/hooks of its choosing. Root must therefore never
     run git there: these run as the worker, without credentials. Anything that needs
     the token (push, `gh pr create`) runs from the main repo checkout instead.
+
+    `timeout` (seconds, default none) raises subprocess.TimeoutExpired on expiry.
     """
     import envscrub  # local: envscrub has no deps, but keep sandbox import-light
     return subprocess.run(wrap(args), cwd=str(cwd), capture_output=True, text=True,
-                          env=envscrub.scrubbed_env())
+                          env=envscrub.scrubbed_env(), timeout=timeout)

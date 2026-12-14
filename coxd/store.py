@@ -659,6 +659,14 @@ def events(task_id: str, after_seq: int = 0) -> list[dict]:
             for r in rows]
 
 
+def last_event_ts(task_id: str) -> float | None:
+    """Return the latest event timestamp for `task_id`, or None if no events exist."""
+    with _conn() as c:
+        row = c.execute("SELECT MAX(ts) FROM events WHERE task_id=?", (task_id,)).fetchone()
+    val = row[0] if row else None
+    return float(val) if val is not None else None
+
+
 def events_for(task_ids: list[str]) -> dict[str, list[dict]]:
     """Bulk `events()`: {task_id: [event, ...]} in seq order, one query per 500 ids
     instead of one connection per task. Every requested id is present (maybe [])."""
