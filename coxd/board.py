@@ -27,6 +27,7 @@ import agycompare
 import agyusage
 import automerge
 import ci_parity
+import decisions
 import factory
 import grade as grade_mod
 import intake
@@ -1245,6 +1246,12 @@ async def api_factory(req: Request) -> JSONResponse:
     return JSONResponse(factory.set_paused(body["paused"]))
 
 
+async def api_decisions(_: Request) -> JSONResponse:
+    """GET: open human decisions across all repos, sorted oldest first."""
+    items = await asyncio.to_thread(decisions.collect)
+    return JSONResponse({"decisions": items, "count": len(items)})
+
+
 async def api_restart(_: Request) -> JSONResponse:
     """Restart THIS supervisor process in place (os.execv — same PID, fresh code
     and fresh credentials from disk). Refuses while any task is active: an
@@ -1669,6 +1676,7 @@ app = Starlette(middleware=[Middleware(_TimingMiddleware), Middleware(_GuardMidd
     Route("/api/task/{tid}/unarchive", api_task_unarchive, methods=["POST"]),
     Route("/api/restart", api_restart, methods=["POST"]),
     Route("/api/factory", api_factory, methods=["GET", "POST"]),
+    Route("/api/decisions", api_decisions),
     Route("/api/suggestions", api_suggestions),
     Route("/api/suggestion/{sid}/approve", api_suggestion_approve, methods=["POST"]),
     Route("/api/suggestion/{sid}/reject", api_suggestion_reject, methods=["POST"]),
