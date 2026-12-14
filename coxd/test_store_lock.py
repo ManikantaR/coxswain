@@ -54,6 +54,7 @@ c.execute("DELETE FROM meta")
 c.commit()
 check("marker missing → not migrated", not store._migrated(c, "ledger_backfill_v1"))
 c.close()
+store._SCHEMA_READY.clear()  # a new process: the once-per-process schema flag is unset
 store._conn().close()  # re-runs the slow path and re-writes markers
 c = store._conn()
 check("slow path re-writes markers", store._migrated(c, "ledger_backfill_v1"))

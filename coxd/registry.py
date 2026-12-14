@@ -135,6 +135,11 @@ def task_budget(repo_name: str) -> float:
     return float(raw)
 
 
+# Optional per-repo key `evidence` (live-evidence gate, see evidence.py): a command string or
+# {"command", "timeout_s", "artifacts"} that starts the app on DEMO data and smoke-checks it.
+# Deliberately NOT defaulted in scout(): a repo without it behaves exactly as before.
+
+
 def autofix_cmds(entry: dict | None) -> list[str]:
     """Pre-gate fixer commands (formatters/linters in fix mode; see autofix.py). Opt-in:
     a registry entry without a list of strings under `autofix` runs nothing."""
@@ -207,6 +212,9 @@ def scout(repo_path: Path) -> dict:
                    # globs left out of the review diff; None = gate.DEFAULT_REVIEW_EXCLUDE,
                    # a list replaces it
                    "review_exclude": None,
+                   # extra globs where ONLY the numeric PII rules (card/ssn) are skipped;
+                   # additive to gate.DEFAULT_PII_NUMERIC_SKIP, never removes a built-in
+                   "pii_numeric_skip": [],
                    # Opt-in auto-deploy after a merge lands (landed.py). Disabled by
                    # default — set enabled+command per repo. cwd defaults to the repo;
                    # gate_on_ci skips the deploy if the target branch's CI is red.

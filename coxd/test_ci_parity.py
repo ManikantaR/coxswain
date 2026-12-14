@@ -96,11 +96,11 @@ def test_board_payload_exposes_the_warning():
     d = fixture_repo()
     registry.save("fxrepo", {"lint": "ruff check .", "test": "pytest -q", "build": None})
     store.create_task("par1", "fxrepo", "brief", "/wt", repo_path=str(d))
-    rows = {t["id"]: t for t in board._tasks_payload(fetch_queue=False)["tasks"]}
+    rows = {t["id"]: t for t in board._tasks_payload()["tasks"]}
     p = rows["par1"]["ci_parity"]
     assert p and p["ci_only"] == ["mypy"] and "mypy" in p["note"], p
     registry.save("fxrepo", {"lint": "ruff check . && mypy", "test": "pytest -q"})
-    rows = {t["id"]: t for t in board._tasks_payload(fetch_queue=False)["tasks"]}
+    rows = {t["id"]: t for t in board._tasks_payload()["tasks"]}
     assert rows["par1"]["ci_parity"] is None  # gate changed -> cache refreshed, warning gone
 
 

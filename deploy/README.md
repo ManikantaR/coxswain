@@ -177,10 +177,22 @@ venv, and test temp files fsync'd to the mirrored disks. Now:
   caches (`PNPM_STORE_DIR`, `PIP_CACHE_DIR`, `UV_CACHE_DIR`, `UV_LINK_MODE=hardlink`). They sit
   inside the `/work` volume on purpose: hard-links only work within one filesystem, so a
   separate cache volume would copy again. Set by `sandbox.wrap()` and `deploy/coxd-claude`.
+- `COXD_REPO_PRIORITY` (optional, comma-separated repo names, highest priority first) makes
+  the scheduler start queued tasks of listed repos before later-listed ones and before all
+  unlisted repos. Listed repos are strict tiers; the unlisted repos share the usual
+  round-robin fairness. It is read on every scheduler tick; unset keeps pure round-robin.
 - `/tmp/coxd` is a 2 GB tmpfs (`COXD_WORKER_TMPDIR`) and is the worker's `TMPDIR` (and coxd's).
   It is mounted `exec` (docker's tmpfs default is `noexec`, which breaks tests that run stub scripts).
   Anything bigger than 2 GB of temp data fails with ENOSPC rather than hitting the disks.
 - The entrypoint no longer `chown -R`s all of `/work` each start, only files with a wrong owner.
+  The repair runs in the background after the server starts (the board answers immediately) and logs
+  `coxd-entrypoint: ownership repair fixed N entries in Ts`. It prunes `node_modules`, `.venv`, `.turbo`,
+  `.next` and the cache dir (the directories themselves are still fixed). coxd starts no task until the
+  repair has created the ready flag (`COXD_OWNERSHIP_READY_FILE`, default `$COXD_HOME/.ownership-ready`,
+  removed at every start). Pruning applies only while the worker `uid:gid` equals the one recorded in
+  `$COXD_HOME/.owner-repair-uidgid`; a missing or different marker triggers one FULL repair (no skips),
+  and the marker is rewritten only after a clean pass. The flag is written even if the pass hit errors (logged as a WARNING), so a
+  vanished file can't wedge the queue. The cleanup and prune loops wait on the flag too.
 - `provision` events now carry `secs`; the second install of a repo should be much faster.
 - Not done: a per-repo base venv rebuilt on lockfile change; only the pip/uv cache is shared.
 - Measure: `docker stats --no-stream --format '{{.BlockIO}}' coxd` before and after a few tasks.
@@ -248,6 +260,56 @@ internal `deployer-internal` network. It is behind a compose profile, so plain
 If the allowlist is missing, a directory, or has invalid entries (such as a `cwd` or `backup.dir`
 outside the allowed root), the deployer logs a `FATAL config error` line and exits (retried at
 most 3 times).
+
+### Deploy lock contract
+
+Several tools can deploy the same app (the lead's release script, the deployer). To keep them
+from overlapping, they share one **exclusive lock file** on the NAS host. The deployer joins it
+when `COXD_DEPLOY_LOCK` is set; unset or empty = disabled, no lock is touched.
+
+| Env var (deployer) | Default | Meaning |
+|---|---|---|
+| `COXD_DEPLOY_LOCK` | empty (off) | absolute path of the lock file, as seen inside the container |
+| `COXD_DEPLOY_LOCK_STALE_S` | `21600` (6 h) | a lock older than this is replaceable |
+| `COXD_DEPLOY_LOCK_WAIT_S` | `900` | how long a job waits for a held lock (capped by the job timeout) |
+
+Mount the lock's **directory** (not the file) into the deployer at the same path as on the host,
+or put the lock under `DEPLOYER_SRC_ROOT`, which is already mounted. The directory must be
+writable, because the lock is created and removed there.
+
+The protocol, for any release tool that wants to join:
+
+1. **Acquire** by creating the file atomically, failing if it exists (O_EXCL, or `set -C` in
+   shell). Its single line is `<token> <epoch-seconds>`. The token has no spaces and identifies
+   the holder; the deployer uses `coxd-deployer-<jobid>`.
+2. **Held and fresh**: wait and retry. Never run alongside the holder.
+3. **Stale** (`now - epoch > stale threshold`; an unparseable file falls back to its mtime):
+   remove it and retry the atomic create. Whoever wins the create owns the lock.
+4. **Release** (in a `finally`/`trap`, on success, failure and timeout) only if the first field
+   still equals your token. Never delete a lock you do not own. A crashed holder leaves a lock
+   that becomes stale and is then replaceable.
+
+The deployer takes the lock before any step (backup, rollback tag, build, recreate, migrate)
+and releases it after the HEAD check. While waiting, the job stays `running` and its log shows
+`deployer: deploy-waiting-lock` (repeated every ~30 s). A replaced stale lock logs
+`deployer: deploy-lock-replaced-stale`. If the lock is still held after the wait budget, no step
+runs: the job ends `failed` with reason `lock-held` (exit code 75, log line
+`deployer: deploy-held`). If the lock cannot be created at all (for example the directory is not
+mounted), the job fails closed with reason `lock-error`. Logs and events only ever say
+`deploy-lock`, never the path.
+
+Shell example:
+
+```sh
+LOCK=/volume1/docker/.locks/deploy.lock   # same file as COXD_DEPLOY_LOCK on the host
+TOKEN="release-$$"
+until ( set -C; echo "$TOKEN $(date +%s)" > "$LOCK" ) 2>/dev/null; do
+  read -r _ ts < "$LOCK" 2>/dev/null || continue
+  [ $(( $(date +%s) - ${ts:-0} )) -gt 21600 ] && rm -f "$LOCK" && continue   # stale
+  sleep 5
+done
+trap 'read -r t _ < "$LOCK" 2>/dev/null; [ "$t" = "$TOKEN" ] && rm -f "$LOCK"' EXIT
+```
 
 API: `POST /deploy/<repo>/<sha>[?timeout_s=N]`, `GET /deploys/<id>/status`, `GET /deploys/<id>/log`, bearer token.
 Only the last 50 deploys are kept (older logs are deleted); history is in memory and is lost on

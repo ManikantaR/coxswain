@@ -62,7 +62,15 @@ def _last_deploy(repo: str, tasks: list[dict] | None = None) -> str:
     return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(ts)) if ts else "never"
 
 
-def render(repo: str) -> str:
+def _local_decisions() -> list[dict]:
+    """Decisions from the local store only (no `gh` calls): the PII-block part
+    comes from the cache the watchdog's `decisions.collect()` keeps warm."""
+    import decisions
+
+    return decisions.collect(offline=True)
+
+
+def render(repo: str, decs_all: list[dict] | None = None) -> str:
     all_tasks = [t for t in store.list_tasks() if t["repo"] == repo]
     tasks = [t for t in all_tasks if not store.is_archived(t)]
     open_ = [t for t in tasks if t["state"] in ("queued", "running", "waiting_quota")]
@@ -78,17 +86,34 @@ def render(repo: str) -> str:
     out.append(f"## Stuck ({len(stuck)})")
     out += [f"- {t['id']} [{t['state']}: {t.get('reason') or '-'}] next: {_next_step(t)}"
             for t in stuck] or ["- none"]
-    out += ["", f"Last deploy: {_last_deploy(repo, all_tasks)}",
+    try:
+        import decisions
+
+        if decs_all is None:
+            decs_all = _local_decisions()
+        decs = [d for d in decs_all if d.get("repo") == repo]
+        out.append(f"## Decisions ({len(decs)})")
+        out += [
+            f"- {d['key']} age={decisions.format_age(d['age_s'])} → {d['action']}"
+            for d in decs
+        ] or ["- none"]
+    except Exception:  # noqa: BLE001
+        pass
+    import quota
+    qb = quota.blocked_until()
+    qline = ("Quota blocked until: " + time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(qb))
+             if qb else "Quota blocked until: none")
+    out += ["", qline, f"Last deploy: {_last_deploy(repo, all_tasks)}",
             f"Merge level: {tier or 'n/a'} (latest greenlight tier)",
             f"Clean streak: {store.get_clean_streak(repo)}", ""]
     return "\n".join(out)
 
 
-def write(repo: str) -> Path:
+def write(repo: str, decs_all: list[dict] | None = None) -> Path:
     p = status_path(repo)
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_name(f".{p.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp")
-    tmp.write_text(render(repo))
+    tmp.write_text(render(repo, decs_all))
     os.replace(tmp, p)
     return p
 
@@ -107,9 +132,13 @@ def refresh_all() -> None:
     """Best-effort: rewrite every repo's file. Age-based archive happens by the
     clock with no event, so the watchdog calls this each pass."""
     try:
+        try:
+            decs_all: list[dict] | None = _local_decisions()  # once, not per repo
+        except Exception:  # noqa: BLE001
+            decs_all = []
         for repo in sorted({t["repo"] for t in store.list_tasks() if t.get("repo")}):
             try:
-                write(repo)
+                write(repo, decs_all)
             except Exception:  # noqa: BLE001
                 pass
     except Exception:  # noqa: BLE001

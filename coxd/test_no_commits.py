@@ -206,6 +206,12 @@ def test_triage_no_changes_entry():
     )
 
 
+def test_triage_merge_conflict_entry():
+    entry = triage.triage("merge-conflict")
+    assert entry["retry"] is False
+    assert "conflict" in entry["next_step"] and entry["next_step"].strip()
+
+
 def test_empty_diff_stops_before_review():
     res, t, _, gates, workers, reviews, shipped = _run_case(
         "nc-empty", counts=[1], dirty=False, empty_diff=True

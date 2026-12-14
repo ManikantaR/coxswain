@@ -28,13 +28,17 @@ import ship
 import store
 
 EVENTS = ("rebased", "rebase-skipped", "rebase-conflict", "rebase-failed")
-CONFLICT_NOTE = ("Your PR branch no longer rebases cleanly onto the latest target branch "
-                 "`{target}` (it moved on after another PR merged). MERGE the latest "
-                 "`origin/{target}` into your branch (do NOT rebase or rewrite history — "
-                 "the push is a plain fast-forward), resolve the conflicts, re-run the "
-                 "checks and commit. Do not push.")
+CONFLICT_NOTE = ("Your PR branch conflicts with the latest target branch `{target}` "
+                 "(it moved on after another PR merged; the control plane has already "
+                 "fetched it). MERGE the latest `origin/{target}` into your branch (do NOT "
+                 "rebase or rewrite history — the push is a plain fast-forward) and resolve "
+                 "the conflicts. For lockfiles (package-lock.json, pnpm-lock.yaml, "
+                 "uv.lock, ...) do not hand-merge: take the target's version and "
+                 "regenerate it with the package manager. Re-run the checks and commit. "
+                 "Do not push.")
 
 NO_IDENTITY = "no identity"
+ALREADY_TRIED = "already-tried"  # one automatic attempt per target-branch commit
 
 _lock = threading.Lock()
 
@@ -198,8 +202,8 @@ def rebase_task(t: dict, slug: str, target: str, sha: str, who: tuple[str, str])
 def rebase_ci_watching(task_id: str) -> str | None:
     """One auto-rebase attempt for a task currently in `ci-watching` whose PR is
     conflicting. Returns the `rebase_task` outcome kind, `'rebase-failed'` on an
-    unexpected error, or None when preconditions are not met (or already tried for
-    this target sha)."""
+    unexpected error, `ALREADY_TRIED` when an attempt was already recorded for this
+    target sha, or None when preconditions are not met."""
     t = store.get_task(task_id)
     if not t or t["state"] != "ci-watching" or not t.get("pr_url") or not t.get("repo_path"):
         return None
@@ -217,7 +221,7 @@ def rebase_ci_watching(task_id: str) -> str | None:
     if not who:
         return None
     if _done_for(task_id, sha):
-        return None
+        return ALREADY_TRIED
     if not store.cas_state(task_id, "ci-watching", "gating", "auto-rebase"):
         return None
     try:

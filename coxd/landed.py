@@ -260,6 +260,16 @@ def _unclean_reason(tier: str | None, ci_green: bool, commits: list[tuple[str, s
     return ", ".join(why) or "non-clean merge"
 
 
+def _foreign_commits(commits: list[tuple[str, str]], bots: list[str]) -> bool | None:
+    """True when any PR commit was authored/committed by someone other than coxd's
+    identities (the owner took over); None when unknown (no commits / no identity)."""
+    known = {b.strip().lower() for b in bots if b and b.strip()}
+    if not known or not commits:
+        return None
+    return any((a or "").lower() not in known or (c or "").lower() not in known
+               for a, c in commits)
+
+
 def _record_streak(t: dict, slug: str) -> None:
     """Idempotent per task (store.record_merge dedupes on the task's 'streak' event)."""
     try:
@@ -272,7 +282,8 @@ def _record_streak(t: dict, slug: str) -> None:
         except ValueError:
             reasons = []
         clean = is_clean_merge(t.get("greenlight_tier"), ci_green, commits, bots, reasons)
-        store.record_merge(t["repo"], clean, task_id=t["id"])
+        store.record_merge(t["repo"], clean, task_id=t["id"],
+                           foreign_commits=_foreign_commits(commits, bots))
         if (not already and not clean and registry.merge_level(t["repo"]) == "auto"
                 and registry.demote_auto_merge(t["repo"])):
             why = _unclean_reason(t.get("greenlight_tier"), ci_green, commits, bots, reasons)

@@ -225,7 +225,7 @@ check("t3 needs_choice", store.get_task(t3)["state"] == "needs_choice")
 worker_calls = []
 
 
-async def fake_worker(wt, prompt, model, emit, resume=None, effort="medium"):
+async def fake_worker(wt, prompt, model, emit, resume=None, effort="medium", **k):
     worker_calls.append((resume, prompt))
     (Path(wt) / "c.py").write_text("c = 1\n")
     git(wt, "add", ".")

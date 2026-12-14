@@ -1,7 +1,8 @@
 """needs_human triage: reason -> {retry, next_step}, plus the one-shot auto-retry rules.
 
-Only transient failures (worker-error, review-error) are retried, once, ~10 min
-after entering needs_human. Everything else needs a person; the alert says what to do.
+Only transient failures (worker-error, review-error, and allow-listed transient
+coxd-errors) are retried, once, ~10 min after entering needs_human. Everything else
+needs a person; the alert says what to do.
 """
 from __future__ import annotations
 
@@ -13,6 +14,10 @@ AUTO_RETRY_NOTE = ("Automatic retry (once): the previous attempt hit a transient
                    "Run `git status` and `git log` to see what is already done, then "
                    "continue the task. Do not push.")
 RETRY_TEXT = "retrying once automatically in ~10 min"
+TRANSIENT_CODXD_ERRORS = (
+    "database is locked",
+    "Control request timeout: initialize",
+)
 
 _GENERIC = {
     "retry": False,
@@ -50,6 +55,14 @@ TRIAGE: dict[str, dict] = {
         "next_step": (
             "The worker made no changes. Check the issue is still needed, "
             "then Resume with a note or Archive."
+        ),
+    },
+    "merge-conflict": {
+        "retry": False,
+        "next_step": (
+            "The branch still conflicts with the target branch after one automatic "
+            "attempt. Open the task, then resolve the conflict by hand or Resume "
+            "with a note, or Archive."
         ),
     },
     "gate-red": {
@@ -90,8 +103,11 @@ TRIAGE: dict[str, dict] = {
     "pii-block": {
         "retry": False,
         "next_step": (
-            "Check the flagged rule and location on the board; fix the text "
-            "or add an allow entry."
+            "Check the flagged rule and location on the board. For `pr-body` or "
+            "`commit:<i>`, reword that text (no long digit runs or URLs; write merge "
+            "commits as `git merge -m \"Merge main into <branch>\" origin/main`). "
+            "For `diff:<path>`, fix or remove the content in that file. "
+            "Or add an allow entry."
         ),
     },
     "pii-scan-error": {
@@ -104,8 +120,8 @@ TRIAGE: dict[str, dict] = {
     "coxd-error": {
         "retry": False,
         "next_step": (
-            "coxd hit an internal error; check the task's error event, then "
-            "resume or retry it."
+            "coxd hit an internal error; retries once automatically if transient. "
+            "Otherwise check the task's error event, then resume or retry it."
         ),
     },
     "orphaned-on-restart": {
@@ -129,13 +145,33 @@ def triage(reason: str | None) -> dict:
     return TRIAGE.get(reason or "", _GENERIC)
 
 
+def _latest_error_text(evs: list[dict]) -> str:
+    for e in reversed(evs):
+        if e.get("kind") == "error":
+            data = e.get("data")
+            if isinstance(data, dict):
+                err = data.get("error", "")
+                return "" if err is None else str(err)
+            return ""
+    return ""
+
+
+def _transient_coxd_error(evs: list[dict]) -> bool:
+    text = _latest_error_text(evs).lower()
+    return bool(text) and any(needle.lower() in text for needle in TRANSIENT_CODXD_ERRORS)
+
+
 def retry_pending(task: dict, events: list[dict] | None = None) -> bool:
     """True if this task is eligible for (and has not yet used) its one auto-retry."""
     if task.get("state") != "needs_human" or task.get("pr_url"):
         return False
-    if not triage(task.get("reason"))["retry"]:
-        return False
+    reason = task.get("reason")
     evs = store.events(task["id"]) if events is None else events
+    retryable = triage(reason)["retry"] or (
+        reason == "coxd-error" and _transient_coxd_error(evs)
+    )
+    if not retryable:
+        return False
     return not any(e["kind"] == AUTO_RETRY_EVENT for e in evs)
 
 
@@ -156,9 +192,11 @@ def next_step_line(task: dict) -> str:
 
 
 def due(task: dict, now: float, events: list[dict] | None = None) -> bool:
-    if not retry_pending(task, events):
+    if task.get("state") != "needs_human" or task.get("pr_url"):
         return False
     evs = store.events(task["id"]) if events is None else events
+    if not retry_pending(task, evs):
+        return False
     # measure from when it entered needs_human, not `updated` (other setters bump that)
     entered = max((e["ts"] for e in evs if e["kind"] == "state"),
                   default=task.get("updated") or now)

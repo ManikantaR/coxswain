@@ -392,6 +392,7 @@ def test_endpoint_get_and_read_only() -> None:
         _patch(ci_triage, "repo_slug", lambda _p: "acme/widgets"),
         _patch(agy_handoff, "_gh", fake_gh),
     ):
+        agy_handoff.refresh_queue_cache()  # the supervisor loop does this, never the GET
         resp = client.get("/api/agy/queue")
         post_resp = client.post("/api/agy/queue")
 
@@ -400,7 +401,9 @@ def test_endpoint_get_and_read_only() -> None:
     body = resp.json()
     check(
         "payload top-level keys and counts",
-        set(body) == {"queue", "ready", "blocked"}
+        {"queue", "ready", "blocked"} <= set(body)
+        and set(body) <= {"queue", "ready", "blocked", "as_of", "stale"}
+        and body["stale"] is False
         and body["ready"] == 1
         and body["blocked"] == 1,
     )

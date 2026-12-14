@@ -5,7 +5,7 @@
 set -euo pipefail
 
 usage() {
-  echo "usage: agy-next <task_id> [--model <agy-model-id>] [--no-sandbox] [--force]   (model default \$AGY_MODEL or gemini-4-neon-high; list: agy models)" >&2
+  echo "usage: agy-next <task_id> [--model <agy-model-id>] [--no-sandbox] [--force]   (model: --model, else \$AGY_MODEL, else the queue's suggestion (Hydrogen/Neon up to high), else gemini-4-neon-high; list: agy models)" >&2
   echo "       agy-next --next [--no-sandbox]" >&2
   echo "       agy-next --prune [--dry-run]" >&2
   exit 2
@@ -41,9 +41,11 @@ else
   esac
   tid=$1; shift
   model=${AGY_MODEL:-gemini-4-neon-high}
+  model_explicit=0
+  [ -n "${AGY_MODEL:-}" ] && model_explicit=1
   while [ $# -gt 0 ]; do
     case $1 in
-      --model) [ $# -ge 2 ] || usage; model=$2; shift 2 ;;
+      --model) [ $# -ge 2 ] || usage; model=$2; model_explicit=1; shift 2 ;;
       --no-sandbox) sandbox=0; shift ;;
       --force) force=1; shift ;;
       *) usage ;;
@@ -496,6 +498,34 @@ if [ -n "$grants" ]; then
   echo "$grants" | sed 's/^/  /' >&2
   echo "Remove them (Antigravity Settings, or userSettings.globalPermissionGrants in ~/.gemini/config/config.json) and re-run." >&2
   exit 2
+fi
+
+# No --model and no AGY_MODEL: use the model coxd's queue suggests for this card
+# (hydrogen-high for size:S, neon-high for size:M). Only Hydrogen/Neon low..high are
+# accepted, so a queue suggestion can never pick a quota-heavy model (xhigh, Carbon,
+# orchestrator); anything else keeps the default above.
+if [ "${model_explicit:-1}" = 0 ]; then
+  if curl -fsS -m 15 --connect-timeout 5 "${COXD_URL%/}/api/agy/queue" -o "$tmp/qmodel.json" </dev/null 2>/dev/null; then
+    qm=$(TID="$tid" python3 -I -c '
+import json, os, re, sys
+try:
+    d = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(0)
+for r in d.get("queue", []) if isinstance(d, dict) else []:
+    if isinstance(r, dict) and str(r.get("id") or "") == os.environ["TID"]:
+        m = str(r.get("model") or "")
+        if re.fullmatch(r"gemini-4-(hydrogen|neon)-(low|medium|high)", m):
+            print(m)
+        break
+' "$tmp/qmodel.json" 2>/dev/null || true)
+    if [ -n "$qm" ]; then
+      model=$qm
+      echo "agy-next: using the queue's model for this card: $model" >&2
+    else
+      echo "agy-next: no usable queue model for this card; using $model" >&2
+    fi
+  fi
 fi
 
 curl -fsS "${COXD_URL%/}/api/task/$tid/plan" -o "$tmp/plan.json" \

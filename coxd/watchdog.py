@@ -78,13 +78,16 @@ def summary_text(now: float | None = None, since: float | None = None) -> str:
         running = [t for t in rt if t["state"] in _ACTIVE]
         waiting = [t for t in rt if t["state"] == "waiting_quota"]
         landed = [t for t in rt if t["state"] == "landed" and (t.get("updated") or 0) >= day_ago]
-        deploys, tiers = [], []
+        deploys, tiers, autofixed = [], [], 0
         for t in rt:
             for e in store.events(t["id"]):
                 if e["ts"] < since:
                     continue
                 if e["kind"] == "deployed":
                     deploys.append(e["ts"])
+                elif e["kind"] == "auto-fix":
+                    c = (e.get("data") or {}).get("count")
+                    autofixed += c if isinstance(c, int) and c > 0 else 0
                 elif e["kind"] == "greenlight":
                     tiers.append((e["ts"], t["id"], (e.get("data") or {}).get("tier")))
         sec = []
@@ -106,6 +109,9 @@ def summary_text(now: float | None = None, since: float | None = None) -> str:
         if deploys:
             sec.append(f"Deploys since last digest: {len(deploys)}, latest "
                        + time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(max(deploys))))
+        if autofixed:
+            sec.append(f"Review findings auto-fixed since last digest: {autofixed} "
+                       "(owner not paged)")
         if tiers:
             sec.append("Merge-level changes since last digest: "
                        + ", ".join(f"{i} → {tier or 'n/a'}" for _, i, tier in sorted(tiers)))
@@ -141,6 +147,16 @@ def maybe_send_morning_summary(now_local=None) -> bool:
     return True
 
 
+def _remind_decisions() -> None:
+    """Best-effort 24h reminder ping for open decisions; never raises."""
+    try:
+        import decisions
+
+        decisions.remind_due(decisions.collect())
+    except Exception:  # noqa: BLE001
+        pass
+
+
 async def run() -> None:
     """Supervisor loop. A crashing pass must never take down serve."""
     while True:
@@ -149,7 +165,10 @@ async def run() -> None:
             maybe_send_morning_summary()
             spend.maybe_alert()
             pii_health.maybe_ping(notify.local_now(), notify.notify_async)
-            status.refresh_all()
+            # Remind first: it runs the (slow) `gh` fetch off the event loop and
+            # warms the PII cache that the offline STATUS render reads.
+            await asyncio.to_thread(_remind_decisions)
+            await asyncio.to_thread(status.refresh_all)
         except Exception as e:  # noqa: BLE001
             print(f"watchdog pass failed: {e}")
         await asyncio.sleep(CHECK_INTERVAL_S)

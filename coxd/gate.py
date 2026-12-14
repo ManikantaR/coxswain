@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import glob
 import json
+import logging
 import os
 import posixpath
 import re
@@ -21,6 +22,8 @@ from urllib.parse import quote
 
 import envscrub
 import sandbox
+
+log = logging.getLogger("coxd.gate")
 
 
 def _check_migrations(worktree: Path) -> str | None:
@@ -264,9 +267,59 @@ def _migrate_run(worktree: Path, entry: dict, env: dict) -> str | None:
             shutil.rmtree(tmp, ignore_errors=True)
 
 
-def _base_ref(worktree: Path) -> str:
-    """The branch point to diff against — for turbo's `--filter=[<ref>]` affected scope."""
-    for ref in ("origin/main", "origin/master", "main", "master"):
+def _target_name(entry: dict | None) -> str | None:
+    tb = (entry or {}).get("target_branch")
+    if isinstance(tb, str) and tb.strip() and not tb.strip().startswith("-"):
+        return tb.strip()
+    return None
+
+
+FETCH_TIMEOUT = 20  # seconds; a hung remote must never stall a review/gate pass
+
+
+def refresh_target(repo_path: str | Path | None, entry: dict | None = None,
+                   timeout: float = FETCH_TIMEOUT) -> bool:
+    """Refresh origin/<target> from the MAIN checkout (never from the worker-owned
+    worktree: root must not run git against a config/hooks the worker controls), so main
+    commits merged since the task started are not mistaken for the branch's own change.
+    Worktrees share the repo's refs, so `_base_ref` then sees the fresh ref.
+
+    Call once per review pass, not per diff. Best effort: no path, no remote, no network,
+    a failure or a timeout is logged and the existing (possibly stale) ref is used —
+    a stale base only widens the diff. Returns True when the fetch succeeded."""
+    if not repo_path or not Path(repo_path).is_dir():
+        return False
+    tb = _target_name(entry)
+    cmd = ["git", "fetch", "--quiet", "origin", *([tb] if tb else [])]
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}  # never block on a credential prompt
+    try:
+        # own session + DEVNULL: on timeout the whole group (git + ssh/helpers) is killed
+        # and no inherited pipe can keep us waiting
+        p = subprocess.Popen(cmd, cwd=str(repo_path), env=env, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+    except Exception as e:  # noqa: BLE001
+        log.warning("target refresh not started: %s", e)
+        return False
+    try:
+        return p.wait(timeout=timeout) == 0
+    except subprocess.TimeoutExpired:
+        log.warning("target refresh timed out after %ss; using the existing base ref", timeout)
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except Exception:  # noqa: BLE001
+            p.kill()
+        p.wait()
+        return False
+
+
+def _base_ref(worktree: Path, entry: dict | None = None) -> str:
+    """The branch point to diff against — for turbo's `--filter=[<ref>]` affected scope.
+    The registry's target branch wins over the main/master guesses."""
+    tb = _target_name(entry)
+    cands = ((f"origin/{tb}", tb) if tb else ()) + (
+        "origin/main", "origin/master", "main", "master")
+    for ref in cands:
         r = sandbox.run_in_worktree(["git", "rev-parse", "--verify", "-q", ref], worktree)
         if r.returncode == 0:
             return ref
@@ -325,7 +378,7 @@ def run_gate(worktree: Path, entry: dict, path: str = "full") -> dict:
     return {"passed": True, "steps": steps, "test_output": test_output}
 
 
-def diff(worktree: Path, base: str | None = None) -> str:
+def diff(worktree: Path, base: str | None = None, entry: dict | None = None) -> str:
     """The FULL diff since the branch point — never just the last commit.
 
     Defaulted to `base="HEAD~1"` before, which only happens to be correct when the
@@ -337,33 +390,41 @@ def diff(worktree: Path, base: str | None = None) -> str:
     scoping, so review always sees everything since origin/main, regardless of how
     many commits (fix-rounds) are on the branch.
     """
-    base = base or _base_ref(worktree)
+    base = base or _base_ref(worktree, entry)
     r = sandbox.run_in_worktree(["git", "diff", f"{base}...HEAD"], worktree)
     if r.returncode != 0:  # e.g. no common ancestor — fall back to the last commit's diff
         r = sandbox.run_in_worktree(["git", "show", "HEAD"], worktree)
     return r.stdout
 
 
+def _resolve_base(worktree: Path, entry: dict | None = None) -> str:
+    """The branch-point ref: the registry `target_branch` when it resolves, else the default."""
+    return _base_ref(worktree, entry)
+
+
 def has_changes(worktree: Path, entry: dict | None = None) -> bool:
     """True when HEAD has a non-empty diff against the base ref; fails open on error."""
     try:
-        tb = (entry or {}).get("target_branch")
-        base = None
-        if isinstance(tb, str) and tb.strip():
-            tb = tb.strip()
-            for ref in (f"origin/{tb}", tb):
-                r = sandbox.run_in_worktree(["git", "rev-parse", "--verify", "-q", ref], worktree)
-                if r.returncode == 0:
-                    base = ref
-                    break
-        if base is None:
-            base = _base_ref(worktree)
+        base = _resolve_base(worktree, entry)
         r = sandbox.run_in_worktree(["git", "diff", "--quiet", f"{base}...HEAD"], worktree)
     except Exception:
         return True
     if r.returncode == 0:
         return False
     return True
+
+
+def changed_files(worktree: Path, entry: dict | None = None) -> set[str]:
+    """Paths changed on this branch since its base. Fails CLOSED (empty set) on any error,
+    so a review finding can never be judged "in the diff" without evidence."""
+    try:
+        base = _resolve_base(worktree, entry)
+        r = sandbox.run_in_worktree(["git", "diff", "--name-only", f"{base}...HEAD"], worktree)
+    except Exception:
+        return set()
+    if r.returncode != 0:
+        return set()
+    return {ln.strip() for ln in r.stdout.splitlines() if ln.strip()}
 
 
 # --- review diff: leave vendored/generated files out, cap the size ----------------------
@@ -387,6 +448,48 @@ def _review_patterns(entry: dict | None) -> list[str]:
     if not isinstance(pats, list) or not all(isinstance(p, str) for p in pats):
         return list(DEFAULT_REVIEW_EXCLUDE)  # malformed registry value — fail safe, not open
     return [p.strip() for p in pats if p.strip()]
+
+
+# --- PII numeric-skip classes (independent of review_exclude) -----------------------------
+# The `card`/`ssn` rules false-positive on minified/vendored assets and generated migration
+# metadata. These classes skip ONLY the numeric rules (denylist/secret/path rules still run).
+# They are deliberately NOT tied to `review_exclude` (which answers "what does the reviewer
+# read?" and which a repo replaces wholesale). A repo may ADD globs via `pii_numeric_skip`
+# but can never remove a built-in.
+DEFAULT_PII_NUMERIC_SKIP = [
+    "**/vendor/**", "vendor/**", "*.min.js", "*.min.css", "*.map",
+    "**/meta/_journal.json", "**/meta/*_snapshot.json",
+    # lockfiles (integrity hashes/versions): skipped by the numeric rules before too, via
+    # DEFAULT_REVIEW_EXCLUDE
+    "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "poetry.lock", "uv.lock",
+    "Cargo.lock",
+]
+# Extras that would switch the numeric rules off for ordinary source are refused. Judged by
+# the real matcher (not a string blacklist) so equivalent forms (`*/`, `**/`, `./**`-ish,
+# `/**`, backslashes, `src/**`, `*.py`) can't widen the skip to real source files.
+_PII_SKIP_PROBES = (
+    "src/app.py", "lib/b.py", "src/a.ts", "app.py", "index.js", "main.go", "a/b/c.txt",
+    "README.md", "Makefile", "pkg/mod/handler.java",
+)
+
+
+def _pii_skip_too_broad(pat: str) -> bool:
+    import pii  # lazy: keep gate import-light
+    return any(pii.matches_any(probe, [pat]) for probe in _PII_SKIP_PROBES)
+
+
+def _pii_skip_patterns(entry: dict | None) -> list[str]:
+    out = list(DEFAULT_PII_NUMERIC_SKIP)
+    extra = (entry or {}).get("pii_numeric_skip")
+    if not isinstance(extra, list):
+        return out  # absent/malformed: built-ins only (never open)
+    for p in extra:
+        if not isinstance(p, str):
+            continue
+        p = p.strip().replace("\\", "/")
+        if p and p not in out and not _pii_skip_too_broad(p):
+            out.append(p)
+    return out
 
 
 def _pathspec(pat: str) -> str:
@@ -460,7 +563,7 @@ def review_diff(worktree: Path, entry: dict | None = None, base: str | None = No
         return _review_diff(worktree, entry, base, budget)
     except Exception:  # a review input must degrade, never error out
         try:
-            return _hard_cap(diff(worktree, base), budget)
+            return _hard_cap(diff(worktree, base, entry), budget)
         except Exception:
             return ""
 
@@ -507,8 +610,8 @@ def rereview_input(worktree: Path, entry: dict | None, since_sha: str | None,
         findings = findings[:_FINDINGS_CAP] + "\n[findings truncated]"
     stat = ""
     try:
-        r = sandbox.run_in_worktree(["git", "diff", "--stat", f"{_base_ref(worktree)}...HEAD"],
-                                    worktree)
+        base = _base_ref(worktree, entry)
+        r = sandbox.run_in_worktree(["git", "diff", "--stat", f"{base}...HEAD"], worktree)
         if r.returncode == 0:
             stat = r.stdout[:_STAT_CAP]
     except Exception:
@@ -538,12 +641,12 @@ def _hard_cap(text: str, budget: int) -> str:
 
 
 def _review_diff(worktree: Path, entry: dict | None, base: str | None, budget: int) -> str:
-    base = base or _base_ref(worktree)
+    base = base or _base_ref(worktree, entry)
     pats = _review_patterns(entry)
     specs = [_pathspec(p) for p in pats]
     all_files = _numstat(worktree, base, [])
     if all_files is None:  # no merge-base etc. — same fallback as diff()
-        return _hard_cap(diff(worktree, base), budget)
+        return _hard_cap(diff(worktree, base, entry), budget)
     kept = _numstat(worktree, base, specs) if specs else dict(all_files)
     if kept is None:
         kept = dict(all_files)

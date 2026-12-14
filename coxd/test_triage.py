@@ -110,6 +110,9 @@ def run():
     store.create_task("acme-3", "acme-widgets", "b", "/wt")
     loop._terminal("acme-3", "needs_human", "pii-block")
     assert triage.triage("pii-block")["next_step"] in sent[-1][1]
+    ns = triage.triage("pii-block")["next_step"]
+    assert all(k in ns for k in ("pr-body", "commit:", "diff:", "Merge main into"))
+    assert triage.triage("pii-block")["retry"] is False
     store.create_task("acme-4", "acme-widgets", "b", "/wt")
     loop._terminal("acme-4", "needs_human", "worker-error")
     assert "retrying once automatically in ~10 min" in sent[-1][1]

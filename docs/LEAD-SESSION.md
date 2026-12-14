@@ -99,7 +99,7 @@ Additional `needs_human` reasons triaged in `coxd/triage.py` (used in alerts and
 | `review-findings` | No | Read review findings in events; Resume with a note on which findings to fix |
 | `push-rejected` | No | Check branch/remote permissions, resolve the push block, then Resume |
 | `pr-error` | No | Verify `gh` auth and pushed branch, then Resume to open the PR |
-| `pii-block` | No | Check flagged rule and location in events; fix the text or update the allowlist |
+| `pii-block` | No | Check flagged rule and location in events; for `pr-body`/`commit:<i>` reword that text, for `diff:<path>` fix the file, or update the allowlist |
 | `pii-scan-error` | No | Check scanner / denylist setup (`pii_health`), then Resume |
 
 ## Test data rule

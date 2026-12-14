@@ -22,7 +22,26 @@ import sqlite3
 import sys
 from pathlib import Path
 
-COXD_DIR = Path(__file__).resolve().parents[4] / "coxd"
+
+def _find_coxd_dir() -> Path:
+    """Locate coxd's source: $COXSWAIN_DIR/coxd, else the repo this plugin sits in
+    (plugins/coxd/skills/gate-diagnostics/scripts/ -> repo root is five levels up),
+    else ~/repo/coxswain/coxd (an installed plugin lives in the plugin cache)."""
+    import os
+
+    env = os.environ.get("COXSWAIN_DIR")
+    candidates = [Path(env) / "coxd"] if env else []
+    parents = Path(__file__).resolve().parents
+    if len(parents) > 5:
+        candidates.append(parents[5] / "coxd")
+    candidates.append(Path.home() / "repo" / "coxswain" / "coxd")
+    for c in candidates:
+        if (c / "gate.py").is_file():
+            return c
+    sys.exit("diagnose.py: cannot find coxd's source; set COXSWAIN_DIR to the coxswain checkout")
+
+
+COXD_DIR = _find_coxd_dir()
 sys.path.insert(0, str(COXD_DIR))
 
 
