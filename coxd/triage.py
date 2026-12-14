@@ -1,10 +1,12 @@
 """needs_human triage: reason -> {retry, next_step}, plus the one-shot auto-retry rules.
 
-Only transient failures (worker-error, review-error, and allow-listed transient
-coxd-errors) are retried, once, ~10 min after entering needs_human. Everything else
-needs a person; the alert says what to do.
+Only transient failures (worker-error, review-error, gate-infra, and allow-listed
+transient coxd-errors) are retried, once, ~10 min after entering needs_human.
+Everything else needs a person; the alert says what to do.
 """
 from __future__ import annotations
+
+import math
 
 import store
 
@@ -70,6 +72,13 @@ TRIAGE: dict[str, dict] = {
         "next_step": (
             "Read the failing gate step on the board, then resume with a "
             "note on how to fix it."
+        ),
+    },
+    "gate-infra": {
+        "retry": True,
+        "next_step": (
+            "machine problem during the checks (permission / disk); it retries once; "
+            "if it repeats, check the host"
         ),
     },
     "review-findings": {
@@ -191,13 +200,25 @@ def next_step_line(task: dict) -> str:
     return line
 
 
+def _entered_ts(task: dict, now: float, events: list[dict] | None = None) -> float:
+    evs = store.events(task["id"]) if events is None else events
+    # measure from when it entered needs_human, not `updated` (other setters bump that)
+    return max((e["ts"] for e in evs if e["kind"] == "state"),
+               default=task.get("updated") or now)
+
+
+def retry_in_s(task: dict, now: float, events: list[dict] | None = None) -> int | None:
+    """Seconds until the one-shot auto-retry fires, or None if no retry is pending."""
+    if not retry_pending(task, events):
+        return None
+    entered = _entered_ts(task, now, events)
+    return max(1, math.ceil(RETRY_DELAY_S - (now - entered)))
+
+
 def due(task: dict, now: float, events: list[dict] | None = None) -> bool:
     if task.get("state") != "needs_human" or task.get("pr_url"):
         return False
     evs = store.events(task["id"]) if events is None else events
     if not retry_pending(task, evs):
         return False
-    # measure from when it entered needs_human, not `updated` (other setters bump that)
-    entered = max((e["ts"] for e in evs if e["kind"] == "state"),
-                  default=task.get("updated") or now)
-    return now - entered >= RETRY_DELAY_S
+    return now - _entered_ts(task, now, evs) >= RETRY_DELAY_S
