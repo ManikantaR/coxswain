@@ -2159,12 +2159,13 @@ const upd=d.generated_at?'updated '+fmtTime(d.generated_at):'';
 let h='<div class=row><b>CI status</b><span class=spacer></span><span class=meta>'+esc(upd)+'</span></div>';
 if(!rs.length){el.innerHTML=h+'<div class=empty>No GitHub repos found.</div>';return}
 const fullRepos=[],hostedQuiet=[];
-for(const repo of rs){const st=repo.verdict&&repo.verdict.state;const hasQ=Array.isArray(repo.queue)&&repo.queue.length>0;if(repo.hosted&&st!=='stuck'&&!hasQ)hostedQuiet.push(repo);else fullRepos.push(repo)}
+for(const repo of rs){const st=repo.verdict&&repo.verdict.state;const hasQ=Array.isArray(repo.queue)&&repo.queue.length>0;const hasX=Array.isArray(repo.quarantine_expired)&&repo.quarantine_expired.length>0;if(repo.hosted&&st!=='stuck'&&!hasQ&&!hasX)hostedQuiet.push(repo);else fullRepos.push(repo)}
 for(const repo of fullRepos){const sum=repo.summary||{};const slugOk=typeof repo.slug==='string'&&/^[\\w.-]+\\/[\\w.-]+$/.test(repo.slug);
 const hdr=slugOk?ciLink('https://github.com/'+repo.slug+'/actions',repo.slug):esc(repo.slug);
 h+='<div class=card><div class=row style="flex-wrap:wrap">'+ciVerdictPill(repo.verdict)+'<b>'+hdr+'</b>'+(!repo.runners_visible?'<span class=pill>runners not visible</span>':repo.hosted?'<span class=pill>GitHub-hosted</span>':'')+'</div>';
 if(repo.verdict&&repo.verdict.reason){h+='<div class=meta style="margin-top:4px">'+esc(repo.verdict.reason)+'</div>'}
 if(repo.ci_note){h+='<div class=cinote>'+esc(repo.ci_note)+'</div>'}
+if(Array.isArray(repo.quarantine_expired)){for(const q of repo.quarantine_expired){h+='<div class=cinote>Quarantine expired '+esc(String(q.expiry))+': '+esc(String(q.test_id))+' - fix the test or remove the entry via a reviewed PR</div>'}}
 h+='<div class=cisum>';
 if(repo.runners_visible&&!repo.hosted){h+='<span class=pill>idle <b>'+esc(String(Number(sum.idle)||0))+'</b></span><span class=pill>busy <b>'+esc(String(Number(sum.busy)||0))+'</b></span><span class=pill>offline <b>'+esc(String(Number(sum.offline)||0))+'</b></span>'}
 h+='<span class=pill>running <b>'+esc(String(Number(sum.jobs_running)||0))+'</b></span><span class=pill>waiting <b>'+esc(String(Number(sum.jobs_waiting)||0))+'</b></span></div>';
