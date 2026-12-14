@@ -852,7 +852,7 @@ _PAYLOAD_MEMO: dict[bool, tuple[float, tuple, dict]] = {}  # show_archived -> (t
 def _memo_stamp() -> tuple:
     """Change marker for everything the payload reads from disk: the db (+WAL) and the
     small state files under the coxd home (registry entries, factory flag, pii, ...)."""
-    parts: list = [store.data_stamp()]
+    parts: list = [_AGY_STATUS_GEN, store.data_stamp()]
     home = registry.home()
     for d in (home, home / "repos", home / "pii"):
         try:
@@ -925,6 +925,7 @@ async def api_agy_queue(_: Request) -> JSONResponse:
 # memory (lost on restart — the next post refills it), never used for a state transition.
 _AGY_STATUS: dict[str, dict] = {}
 _AGY_EVENT_AT: dict[str, float] = {}
+_AGY_STATUS_GEN = 0  # bumped per post: in-memory only, so the payload memo's db stamp can't see it
 AGY_EVENT_EVERY_S = 60
 _AGY_STATUS_MAX_BODY = 4096
 _AGY_ACTION_MAX = 120
@@ -949,6 +950,7 @@ def _agy_status_clean(body) -> tuple[dict | None, str]:
 
 async def api_task_agy_status(req: Request) -> JSONResponse:
     """The human's agy-next script reports one short progress line for the card."""
+    global _AGY_STATUS_GEN
     tid = req.path_params["tid"]
     t = store.get_task(tid)
     if t is None or t.get("lane") != "agy-handoff":
@@ -970,6 +972,7 @@ async def api_task_agy_status(req: Request) -> JSONResponse:
     now = time.time()
     st["ts"] = now
     _AGY_STATUS[tid] = st
+    _AGY_STATUS_GEN += 1
     if now - _AGY_EVENT_AT.get(tid, 0.0) >= AGY_EVENT_EVERY_S:
         _AGY_EVENT_AT[tid] = now
         store.append_event(tid, "agy-status", {k: st[k] for k in ("step", "action", "elapsed_s", "tokens")})
