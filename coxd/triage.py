@@ -1,4 +1,4 @@
-"""needs_human triage: reason -> {retry, next_step}, plus the one-shot auto-retry rules.
+"""needs_human triage: reason -> {retry, next_step, owner_only}, plus the one-shot auto-retry rules.
 
 Only transient failures (worker-error, review-error) are retried, once, ~10 min
 after entering needs_human. Everything else needs a person; the alert says what to do.
@@ -16,6 +16,7 @@ RETRY_TEXT = "retrying once automatically in ~10 min"
 
 _GENERIC = {
     "retry": False,
+    "owner_only": False,
     "next_step": (
         "Open the task on the board, read the latest events, "
         "then resume with a note or archive it."
@@ -25,6 +26,7 @@ _GENERIC = {
 TRIAGE: dict[str, dict] = {
     "worker-error": {
         "retry": True,
+        "owner_only": False,
         "next_step": (
             "The model run errored; if the automatic retry fails, resume it "
             "with a note from the board."
@@ -32,6 +34,7 @@ TRIAGE: dict[str, dict] = {
     },
     "review-error": {
         "retry": True,
+        "owner_only": False,
         "next_step": (
             "The reviewer call crashed; if the automatic retry fails, "
             "resume it from the board to re-run the review."
@@ -39,6 +42,7 @@ TRIAGE: dict[str, dict] = {
     },
     "worker-stalled": {
         "retry": False,
+        "owner_only": False,
         "next_step": (
             "The worker made no change in its fix round or in a fresh session. "
             "Read the feedback and the branch on the board, then resume with a "
@@ -47,6 +51,7 @@ TRIAGE: dict[str, dict] = {
     },
     "no-changes": {
         "retry": False,
+        "owner_only": False,
         "next_step": (
             "The worker made no changes. Check the issue is still needed, "
             "then Resume with a note or Archive."
@@ -54,6 +59,7 @@ TRIAGE: dict[str, dict] = {
     },
     "merge-conflict": {
         "retry": False,
+        "owner_only": True,
         "next_step": (
             "The branch still conflicts with the target branch after one automatic "
             "attempt. Open the task, then resolve the conflict by hand or Resume "
@@ -62,6 +68,7 @@ TRIAGE: dict[str, dict] = {
     },
     "gate-red": {
         "retry": False,
+        "owner_only": False,
         "next_step": (
             "Read the failing gate step on the board, then resume with a "
             "note on how to fix it."
@@ -69,6 +76,7 @@ TRIAGE: dict[str, dict] = {
     },
     "review-findings": {
         "retry": False,
+        "owner_only": False,
         "next_step": (
             "Read the review findings on the board, then resume with a note "
             "on which to fix."
@@ -76,6 +84,7 @@ TRIAGE: dict[str, dict] = {
     },
     "review-cap": {
         "retry": False,
+        "owner_only": False,
         "next_step": (
             "Three review rounds did not converge. Read the open findings on the "
             "board, then fix by hand or resume with a note on which to address."
@@ -83,6 +92,7 @@ TRIAGE: dict[str, dict] = {
     },
     "push-rejected": {
         "retry": False,
+        "owner_only": False,
         "next_step": (
             "Check the branch and remote permissions, fix the push problem, "
             "then resume the task."
@@ -90,6 +100,7 @@ TRIAGE: dict[str, dict] = {
     },
     "pr-error": {
         "retry": False,
+        "owner_only": True,
         "next_step": (
             "Check that gh is authenticated and the branch is pushed, then "
             "resume to open the PR."
@@ -97,6 +108,7 @@ TRIAGE: dict[str, dict] = {
     },
     "pii-block": {
         "retry": False,
+        "owner_only": False,
         "next_step": (
             "Check the flagged rule and location on the board. For `pr-body` or "
             "`commit:<i>`, reword that text (no long digit runs or URLs; write merge "
@@ -107,6 +119,7 @@ TRIAGE: dict[str, dict] = {
     },
     "pii-scan-error": {
         "retry": False,
+        "owner_only": False,
         "next_step": (
             "The PII scan itself failed; check the scanner setup, then "
             "resume the task."
@@ -114,6 +127,7 @@ TRIAGE: dict[str, dict] = {
     },
     "coxd-error": {
         "retry": False,
+        "owner_only": False,
         "next_step": (
             "coxd hit an internal error; check the task's error event, then "
             "resume or retry it."
@@ -121,6 +135,7 @@ TRIAGE: dict[str, dict] = {
     },
     "orphaned-on-restart": {
         "retry": False,
+        "owner_only": True,
         "next_step": (
             "coxd restarted with a PR already open; check the PR, then "
             "merge it, close it, or resume."
@@ -128,6 +143,7 @@ TRIAGE: dict[str, dict] = {
     },
     "stopped-by-user": {
         "retry": False,
+        "owner_only": False,
         "next_step": (
             "You stopped this task; resume with a note when you want it to "
             "continue."
@@ -136,8 +152,23 @@ TRIAGE: dict[str, dict] = {
 }
 
 
+def _norm_reason(reason: str | None) -> str:
+    if not reason:
+        return ""
+    return reason.split(":", 1)[0].strip()
+
+
 def triage(reason: str | None) -> dict:
-    return TRIAGE.get(reason or "", _GENERIC)
+    if not reason:
+        return _GENERIC
+    if reason in TRIAGE:
+        return TRIAGE[reason]
+    return TRIAGE.get(_norm_reason(reason), _GENERIC)
+
+
+def owner_only(reason: str | None) -> bool:
+    """True if this needs_human reason requires the owner (auth/merge decision)."""
+    return bool(triage(reason)["owner_only"])
 
 
 def retry_pending(task: dict, events: list[dict] | None = None) -> bool:
