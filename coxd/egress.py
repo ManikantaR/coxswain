@@ -13,6 +13,7 @@ Modes:
 """
 from __future__ import annotations
 
+import sys
 from collections.abc import Iterable
 from typing import NamedTuple
 
@@ -65,11 +66,15 @@ def allow_for(repo_cfg: dict | None, base: Iterable[str] = DEFAULT_ALLOW) -> tup
     """Default allow-list + a repo's extras. Never mutates `base`.
 
     Repo config keys: `egress_ecosystems` (list of ECOSYSTEM_HOSTS keys) and
-    `egress_allow` (list of extra hosts, `*.suffix` allowed). Unknown ecosystems
-    are ignored; non-string/empty entries are dropped.
+    `egress_allow` (list of extra hosts, `*.suffix` allowed). Non-list values raise ValueError (a bare string would
+    otherwise be iterated per character). Unknown ecosystems are ignored; non-string/empty entries are dropped.
     """
     out: list[str] = [h for h in (normalize_host(x) for x in base) if h]
     cfg = repo_cfg or {}
+    for key in ("egress_ecosystems", "egress_allow"):
+        v = cfg.get(key)
+        if v is not None and not isinstance(v, (list, tuple)):
+            raise ValueError(f"{key} must be a list, got {type(v).__name__}")
     for eco in cfg.get("egress_ecosystems") or []:
         out.extend(ECOSYSTEM_HOSTS.get(str(eco).strip().lower(), ()))
     for h in cfg.get("egress_allow") or []:
@@ -123,6 +128,9 @@ def record(task_id: str, host: str, port: int | None, mode: object,
     and the mode is not `off`. Returns the decision for the caller to act on."""
     d = decide(host, port, mode, allow)
     if d.would_block:
-        import store  # lazy: keep this module import-light and side-effect-free
-        store.append_event(task_id, EVENT_KIND, event_data(host, port, mode, d.allowed))
+        try:
+            import store  # lazy: keep this module import-light and side-effect-free
+            store.append_event(task_id, EVENT_KIND, event_data(host, port, mode, d.allowed))
+        except Exception as e:  # noqa: BLE001 — logging must never change the decision
+            print(f"egress: failed to record {EVENT_KIND} for {task_id}: {e}", file=sys.stderr)
     return d

@@ -10,7 +10,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-os.environ.setdefault("COXD_HOME", tempfile.mkdtemp(prefix="coxd-egress-"))
+os.environ["COXD_HOME"] = tempfile.mkdtemp(prefix="coxd-egress-")
 
 import egress  # noqa: E402
 import store  # noqa: E402
@@ -84,6 +84,37 @@ def test_allow_for_extends_without_mutating_default():
     assert "*.cdn.example.test" in allow and "api.github.com" in allow
     assert egress.DEFAULT_ALLOW == before and "registry.npmjs.org" not in before
     assert egress.allow_for(None) == egress.DEFAULT_ALLOW
+
+
+def test_non_list_config_rejected():
+    for key in ("egress_allow", "egress_ecosystems"):
+        for bad in ("registry.npmjs.org", {"a": 1}, 5):
+            try:
+                egress.allow_for({key: bad})
+            except ValueError as e:
+                assert key in str(e)
+            else:
+                raise AssertionError(f"{key}={bad!r} accepted")
+    assert egress.allow_for({"egress_allow": None, "egress_ecosystems": []}) == egress.DEFAULT_ALLOW
+
+
+def test_record_survives_store_failure():
+    import io
+    real = store.append_event
+    err, old = io.StringIO(), sys.stderr
+
+    def boom(*a, **k):
+        raise RuntimeError("db locked")
+
+    store.append_event = boom
+    sys.stderr = err
+    try:
+        d = egress.record("task-test-x", "blocked.example.test", 443, "enforce", ALLOW)
+    finally:
+        store.append_event = real
+        sys.stderr = old
+    assert not d.allowed and d.would_block
+    assert "db locked" in err.getvalue()
 
 
 def test_unknown_mode_falls_back_to_observe():
