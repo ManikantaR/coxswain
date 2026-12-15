@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import os
 import time
+import traceback
 
 import agy_handoff
 import autoarchive
@@ -24,6 +25,7 @@ import loop
 import postgrade
 import prune
 import quota
+import ready_digest
 import rebase
 import registry
 import roles
@@ -43,11 +45,18 @@ _POST_GRADE_INTERVAL_S = 86400
 # racing it to `gh pr merge` before a mistaken /retry could finish redoing the
 # work from scratch (see 2026-07-27 duplicate-PR-178/180 incident).
 _running: dict[str, asyncio.Task] = {}
-# Task IDs explicitly stopped by a user via `cancel()` (board Stop button).
-# Any other asyncio cancellation (container stop / SIGTERM / shutdown) leaves
-# the task in its active state so `_reclaim_orphans` recovers it on restart.
-_user_stopped: set[str] = set()
+# Task ids a human stopped via `cancel()` (board Stop). A CancelledError only means
+# "stopped by user" when the id is in here. Any other cancellation is either a coxd
+# shutdown (leave the active state; `_reclaim_orphans` recovers it on restart) or an
+# unexpected cancel while coxd keeps running (an SDK/anyio cancel scope leaking out of
+# a finished call) - see `_record_cancel`.
+_stopped_by_human: set[str] = set()
+_user_stopped = _stopped_by_human  # older name, same set
 _shutting_down: bool = False
+# How long an unexplained cancel waits before it is treated as a coxd error. A real
+# shutdown exits the process well within this, so the timer never fires and the task
+# stays active for `_reclaim_orphans`.
+_UNEXPECTED_CANCEL_GRACE_S = float(os.environ.get("COXD_UNEXPECTED_CANCEL_GRACE_S", "30"))
 
 # reason markers set on orphans at restart so `_runner` knows HOW to recover each
 # (see `_reclaim_orphans`): resume the preserved SDK session, or start fresh.
@@ -62,26 +71,58 @@ def cancel(task_id: str) -> bool:
     task = _running.get(task_id)
     if task is None or task.done():
         return False
-    _user_stopped.add(task_id)
+    _stopped_by_human.add(task_id)  # BEFORE cancel(): the handler reads it
     task.cancel()
     return True
 
 
-def _mark_cancelled(task_id: str) -> None:
-    """Classify an asyncio.CancelledError in a worker task.
+def _record_cancel(task_id: str) -> None:
+    """Classify a CancelledError in a worker task. Call from inside the
+    `except CancelledError` block (it formats the active traceback).
 
-    Explicit Stop (`cancel()` -> `_user_stopped`) parks the task at
-    `needs_human / stopped-by-user`. Any other cancel (SIGTERM / container
-    stop / shutdown) leaves the task's active state intact so
-    `_reclaim_orphans` recovers it on the next startup.
+    - Human Stop (`cancel()`): park at needs_human / stopped-by-user.
+    - coxd shutting down: leave the active state; `_reclaim_orphans` recovers it.
+    - Anything else: record the stage and traceback now, leave the state alone, and
+      after `_UNEXPECTED_CANCEL_GRACE_S` (only if coxd is still running) park it at
+      needs_human / coxd-error so triage can retry it.
     """
-    if not _shutting_down and task_id in _user_stopped:
-        _user_stopped.discard(task_id)
+    if not _shutting_down and task_id in _stopped_by_human:
+        _stopped_by_human.discard(task_id)
+        # Not retryable via /retry from here since real work may already be
+        # committed; /resume is the un-stick.
         store.set_state(task_id, "needs_human", "stopped-by-user")
         store.append_event(task_id, "error", {"error": "stopped by user"})
         return
-    _user_stopped.discard(task_id)
-    store.append_event(task_id, "info", {"note": "interrupted by coxd shutdown"})
+    _stopped_by_human.discard(task_id)
+    t = store.get_task(task_id)
+    stage = (t or {}).get("state")
+    store.append_event(task_id, "info", {
+        "note": "interrupted by coxd shutdown" if _shutting_down
+        else ("interrupted by coxd shutdown or an unexpected cancel (not a human stop); "
+              "parks as coxd-error if coxd is still running after the grace period"),
+        "stage": stage,
+        "traceback": traceback.format_exc()[-4000:],
+    })
+    if _shutting_down:
+        return
+    try:
+        asyncio.get_running_loop().call_later(
+            _UNEXPECTED_CANCEL_GRACE_S, _park_unexpected_cancel, task_id, stage)
+    except RuntimeError:  # no running loop: nothing to wait for
+        _park_unexpected_cancel(task_id, stage)
+
+
+def _park_unexpected_cancel(task_id: str, stage: str | None) -> None:
+    """Grace timer for `_record_cancel`: coxd is still up, so it was not a shutdown."""
+    running = _running.get(task_id)
+    if _shutting_down or (running is not None and not running.done()):
+        return
+    t = store.get_task(task_id)
+    if not t or t.get("state") != stage:  # moved on (resumed, reclaimed, stopped)
+        return
+    store.set_state(task_id, "needs_human", "coxd-error")
+    store.append_event(task_id, "error", {
+        "error": "cancelled unexpectedly (not a human stop)", "stage": stage})
 
 
 def _reclaim_orphans() -> None:
@@ -135,12 +176,13 @@ def _reclaim_orphans() -> None:
 
 async def _run_one(task_id: str, worker_model: str, review_model: str,
                    effort: str) -> None:
+    _stopped_by_human.discard(task_id)  # a stale Stop must not label this run
     try:
         await loop.run_task(task_id, worker_model, review_model, worker_effort=effort)
     except quota.QuotaWait as q:
         quota.park(task_id, q.reset_at, q.stage)
     except asyncio.CancelledError:
-        _mark_cancelled(task_id)
+        _record_cancel(task_id)
     except Exception as e:  # a crashing task must not take down the supervisor
         store.set_state(task_id, "needs_human", "coxd-error")
         store.append_event(task_id, "error", {"error": str(e)})
@@ -165,13 +207,14 @@ async def _run_one_resume(task_id: str, worker_model: str, review_model: str,
                     else "coxd restarted while this task was mid-flight — continue from "
                          "where you left off. Re-check the working tree first; some work "
                          "may already be committed.")
+    _stopped_by_human.discard(task_id)
     try:
         await loop.resume_task(task_id, note, worker_model, review_model, worker_effort=effort,
                                human_note=human_note)
     except quota.QuotaWait as q:
         quota.park(task_id, q.reset_at, q.stage)
     except asyncio.CancelledError:
-        _mark_cancelled(task_id)
+        _record_cancel(task_id)
     except Exception as e:  # a crashing task must not take down the supervisor
         store.set_state(task_id, "needs_human", "coxd-error")
         store.append_event(task_id, "error", {"error": str(e)})
@@ -189,12 +232,27 @@ def _busy_repos() -> set[str]:
     return repos
 
 
+def _ownership_ready() -> bool:
+    """False while deploy/entrypoint.sh is still re-owning /work in the background.
+    The entrypoint exports COXD_OWNERSHIP_READY_FILE and creates it when the repair
+    finished; unset (dev, tests, no worker user) means nothing to wait for."""
+    flag = os.environ.get("COXD_OWNERSHIP_READY_FILE")
+    return not flag or os.path.exists(flag)
+
+
+async def _wait_ownership_ready() -> None:
+    """Block a background loop (cleanup, prune) until the entrypoint's repair is done:
+    they touch worktrees that the repair may still be re-owning."""
+    while not _ownership_ready():
+        await asyncio.sleep(1)
+
+
 def _auto_retry_scan(worker_model: str, review_model: str, effort: str,
                      now: float | None = None, concurrency: int = 2) -> list[str]:
     """Schedule the ONE automatic retry for transient needs_human reasons (see
     triage.py). Stateless: the delay is measured from the task's last update, so a
     paused factory / quota wait just defers it (it fires once conditions clear)."""
-    if factory.is_paused() or quota.blocked_until() is not None:
+    if factory.is_paused() or quota.blocked_until() is not None or not _ownership_ready():
         return []
     now = now or time.time()
     started = []
@@ -279,12 +337,14 @@ async def _runner(concurrency: int, worker_model: str, review_model: str,
     while True:
         for tid in [t for t, task in _running.items() if task.done()]:
             del _running[tid]
+            _stopped_by_human.discard(tid)
         # Usage limit: re-queue parked tasks whose window has reset; while any are
         # still waiting, start nothing new — it would hit the same empty window.
         quota.release_due(_AUTO_RETRY)
         quota_blocked = quota.blocked_until() is not None
         # Factory OFF: start nothing new; whatever is already running finishes.
-        if len(_running) < concurrency and not factory.is_paused() and not quota_blocked:
+        if (len(_running) < concurrency and not factory.is_paused() and not quota_blocked
+                and _ownership_ready()):
             busy = _busy_repos()
             global _last_started_repo
             capped: dict[str | None, bool] = {}  # one cap check per repo per tick
@@ -351,6 +411,7 @@ async def _cleanup_loop(concurrency: int = 2) -> None:
     automatic/unattended (2026-07-21). A crashing pass must not take down the
     supervisor — same posture as _run_one."""
     while True:
+        await _wait_ownership_ready()
         try:
             await asyncio.to_thread(landed.check_and_cleanup_merged)
             try:
@@ -363,6 +424,7 @@ async def _cleanup_loop(concurrency: int = 2) -> None:
                 print(f"revert check failed: {e}")
             await asyncio.to_thread(agy_handoff.scan)  # new head on a coxd-agy/<id> branch?
             await asyncio.to_thread(agy_handoff.notify_queue)
+            await asyncio.to_thread(ready_digest.flush)
             await asyncio.to_thread(rebase.process_pending, lambda: len(_running), concurrency)
         except Exception as e:  # noqa: BLE001 - log and keep polling, never die
             print(f"cleanup pass failed: {e}")
@@ -388,6 +450,7 @@ async def _prune_loop() -> None:
     """Prune worktrees of old terminal tasks on startup (non-blocking) and daily.
     First iteration runs immediately in the gather so the board API stays fast."""
     while True:
+        await _wait_ownership_ready()
         try:
             await asyncio.to_thread(prune.sweep)
         except Exception as e:  # noqa: BLE001 - log and keep polling, never die

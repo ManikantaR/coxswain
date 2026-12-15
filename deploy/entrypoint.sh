@@ -14,9 +14,18 @@ if [ -n "$u" ]; then
     claude_dir="${COXD_CLAUDE_DIR:-/home/$u/.claude}"
     wg="${COXD_WORKER_GROUP:-$u}"
     mkdir -p "$work_dir" "$claude_dir"
-    for d in "$work_dir" "$claude_dir"; do
-        find "$d" -xdev \( ! -user "$u" -o ! -group "$wg" \) -exec chown -h "$u:$wg" {} +
-    done
+    # Control-plane state dir (also holds the ready flag, see repair_ownership below).
+    h="${COXD_HOME:?}"
+    mkdir -p "$h"
+    # Whole-tree repair runs in the background AFTER the server starts (the board must
+    # answer in seconds, not minutes). coxd's supervisor starts no task until this flag
+    # exists (COXD_OWNERSHIP_READY_FILE), so workers never hit a permission error.
+    ready="${COXD_OWNERSHIP_READY_FILE:-$h/.ownership-ready}"
+    export COXD_OWNERSHIP_READY_FILE="$ready"
+    rm -f "$ready"   # a stale flag from the previous boot must not open the gate early
+    # The roots themselves are fixed synchronously (cheap); their contents in the background.
+    find "$work_dir" "$claude_dir" -maxdepth 0 \( ! -user "$u" -o ! -group "$wg" \) \
+        -exec chown -h "$u:$wg" {} +
     # Shared pnpm store / pip / uv caches + base venvs (same fs as worktrees → hard-links).
     cache="${COXD_CACHE_DIR:-$work_dir/.cache}"
     mkdir -p "$cache/pnpm-store" "$cache/pip" "$cache/uv" "$cache/venvs"
@@ -38,14 +47,63 @@ if [ -n "$u" ]; then
     done
     # Control-plane state: root only. 711 lets the worker reach worktrees of tasks
     # dispatched before /work existed, without listing or reading anything else.
-    h="${COXD_HOME:?}"
-    mkdir -p "$h"
     chmod 711 "$h"
     for f in "$h"/coxd.sqlite*; do [ -e "$f" ] && chmod 600 "$f"; done
     [ -d "$h/repos" ] && chmod -R go-rwx "$h/repos"
-    if [ -d "$h/worktrees" ]; then
-        find "$h/worktrees" -xdev \( ! -user "$u" -o ! -group "$wg" \) -exec chown -h "$u:$wg" {} +
-    fi
+    repair_ownership() {
+        # Subshell: failures here must neither kill the entrypoint (set -e) nor open the gate.
+        (
+            set +e
+            start=$(date +%s)
+            list="$h/.own-fixed.$$"
+            : > "$list"
+            rc=0
+            # Full repair (no pruning) whenever the worker uid:gid differs from the one the last
+            # clean repair recorded, or nothing is recorded: pruned trees would otherwise keep
+            # the previous owner. The marker (on the data volume) is written only after a clean pass.
+            cur_uid=$(id -u "$u" 2>&1) || cur_uid="$u"
+            case "$wg" in
+                *[!0-9]*) cur_gid=$(getent group "$wg" | cut -d: -f3) ;;
+                *) cur_gid="$wg" ;;
+            esac
+            [ -n "${cur_gid:-}" ] || cur_gid="$wg"
+            cur_id="$cur_uid:$cur_gid"
+            marker="${COXD_OWNER_MARKER:-$h/.owner-repair-uidgid}"
+            last=""
+            [ -f "$marker" ] && last=$(cat "$marker")
+            if [ "$last" = "$cur_id" ]; then mode=pruned; else mode=full; fi
+            for d in "$work_dir" "$claude_dir" "$h/worktrees"; do
+                [ -d "$d" ] || continue
+                # -h never follows symlinks, no -L, -xdev stays on each mount.
+                if [ "$mode" = full ]; then
+                    find "$d" -xdev -ignore_readdir_race \
+                        \( ! -user "$u" -o ! -group "$wg" \) -print -exec chown -h "$u:$wg" {} + >> "$list" || rc=1
+                else
+                    # Prune dependency trees and the shared caches (the pruned directory itself
+                    # is still fixed).
+                    find "$d" -xdev -ignore_readdir_race \
+                        \( -name node_modules -o -name .venv -o -name .turbo -o -name .next -o -path "$cache" \) -prune \
+                        -a \( ! -user "$u" -o ! -group "$wg" \) -print -exec chown -h "$u:$wg" {} + \
+                        -o \( ! -user "$u" -o ! -group "$wg" \) -print -exec chown -h "$u:$wg" {} + >> "$list" || rc=1
+                fi
+            done
+            n=$(wc -l < "$list" | tr -d ' ')
+            rm -f "$list"
+            secs=$(( $(date +%s) - start ))
+            # The flag is ALWAYS written once the pass ends: nothing else runs while the gate is
+            # closed, so a leftover error (e.g. a file vanishing mid-scan) must not wedge
+            # every task until the next restart. Failures are logged loudly instead.
+            if [ "$rc" -eq 0 ]; then
+                echo "coxd-entrypoint: ownership repair ($mode) fixed $n entries in ${secs}s"
+                printf '%s\n' "$cur_id" > "$marker" \
+                    || echo "coxd-entrypoint: cannot write $marker; next boot repeats the full repair" >&2
+            else
+                echo "coxd-entrypoint: WARNING ownership repair finished WITH ERRORS after ${secs}s ($n entries fixed); some paths may still have the wrong owner" >&2
+            fi
+            : > "$ready" || echo "coxd-entrypoint: cannot write ready flag $ready; tasks stay blocked" >&2
+        ) &
+    }
+    repair_ownership
 fi
 # Root's own git (fetch, push, rebase in coxd/) runs in repos the worker can write to.
 # Command-line-scope config beats anything in a repo's config files, so pin the settings
