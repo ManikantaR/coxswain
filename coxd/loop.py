@@ -10,6 +10,7 @@ is a typed retryable state, never cached as a verdict (the Run-B fix).
 from __future__ import annotations
 
 import asyncio
+import inspect
 import os
 import subprocess
 from pathlib import Path
@@ -741,9 +742,9 @@ async def _agy_continue(task_id: str, t: dict, emit) -> str:
             agy_handoff.record_claude_round(task_id, "review")
             return await _agy_claude_fix(task_id, t, wt, cfg, emit, source="review")
         store.set_state(task_id, "needs_choice", "review-findings")
-        notify.notify_async("coxd · needs your choice (agy)",
-                            f"{task_id}: review has findings — Send to agy or Let Claude fix",
-                            priority="high")
+        _notify_async("coxd · needs your choice (agy)",
+                      f"{task_id}: review has findings — Send to agy or Let Claude fix",
+                      "high", task_id=task_id, reason="review-findings")
         return "needs_choice"
     return _terminal(task_id, "needs_human", "review-findings")
 
@@ -953,6 +954,23 @@ async def _resume_fix(task_id: str, wt: Path, model: str, emit, feedback: str,
     return False
 
 
+def _notify_async(title: str, message: str, priority: str = "default", *,
+                  task_id: str | None = None, reason: str | None = None) -> None:
+    fn = notify.notify_async
+    try:
+        params = inspect.signature(fn).parameters
+        accepts_meta = (
+            "task_id" in params
+            or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+        )
+    except (TypeError, ValueError):
+        accepts_meta = True
+    if accepts_meta:
+        fn(title, message, priority, task_id=task_id, reason=reason)
+    else:
+        fn(title, message, priority)
+
+
 def _lead_mode() -> str:
     """Routing mode for lead-handleable needs_human alerts: silent (default), off, or high."""
     raw = (os.environ.get("COXD_NOTIFY_LEAD_REASONS") or "").strip().lower()
@@ -971,11 +989,11 @@ def _terminal(task_id: str, state: str, reason: str | None) -> str:
             title = f"coxd · needs you ({reason})"
             msg = f"{task_id} ({t['repo']})\n{triage.next_step_line(t)}"
             if triage.owner_only(reason):
-                notify.notify_async(title, msg, priority="high")
+                _notify_async(title, msg, "high", task_id=task_id, reason=reason)
             else:
                 mode = _lead_mode()
                 if mode == "high":
-                    notify.notify_async(title, msg, priority="high")
+                    _notify_async(title, msg, "high", task_id=task_id, reason=reason)
                 elif mode == "silent" and t.get("lane") != AGY_LANE:
-                    notify.notify_async(title, msg, priority="low")
+                    _notify_async(title, msg, "low", task_id=task_id, reason=reason)
     return state
