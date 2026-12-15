@@ -16,6 +16,8 @@ import tempfile
 import time
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 os.environ.setdefault("COXD_HOME", tempfile.mkdtemp(prefix="coxd-board-cards-"))
 os.environ.pop("COXD_OWNER_USER", None)
@@ -554,6 +556,85 @@ def test_visible_archive_in_collapsed_cards_source() -> None:
     assert "(visArch(t)?archBtn(t):'')+ovHtml(ov)" in mini
     assert "else if(t.archivable&&!visArch(t))ov.push(archBtn(t,true))" in mini
     assert "primHtml(t,prNum)||visArch(t)" in html
+
+
+def test_auto_archive_payload_hours_and_timestamps() -> None:
+    with tempfile.TemporaryDirectory(prefix="coxd-cards-aa-") as td:
+        prev = _fresh_home(Path(td))
+        prev_aa = os.environ.get("COXD_AUTO_ARCHIVE_LANDED_HOURS")
+        try:
+            store.create_task("task-test-aa-1", "demo-repo-test", "Landed task", "/tmp/wt-aa-1")
+            store.set_state("task-test-aa-1", "landed", "merged")
+            store.create_task("task-test-aa-2", "demo-repo-test", "Working task", "/tmp/wt-aa-2")
+            store.set_state("task-test-aa-2", "working")
+
+            os.environ.pop("COXD_AUTO_ARCHIVE_LANDED_HOURS", None)
+            p_def = board._tasks_payload()
+            assert p_def["auto_archive_hours"] == 24.0
+            rows_def = {r["id"]: r for r in p_def["tasks"]}
+            assert rows_def["task-test-aa-1"]["auto_archive_at"] == pytest.approx(
+                rows_def["task-test-aa-1"]["merged_at"] + 24.0 * 3600
+            )
+            assert "auto_archive_at" not in rows_def["task-test-aa-2"]
+
+            os.environ["COXD_AUTO_ARCHIVE_LANDED_HOURS"] = "6"
+            p_6 = board._tasks_payload()
+            assert p_6["auto_archive_hours"] == 6.0
+            rows_6 = {r["id"]: r for r in p_6["tasks"]}
+            assert rows_6["task-test-aa-1"]["auto_archive_at"] == pytest.approx(
+                rows_6["task-test-aa-1"]["merged_at"] + 6.0 * 3600
+            )
+            assert "auto_archive_at" not in rows_6["task-test-aa-2"]
+
+            os.environ["COXD_AUTO_ARCHIVE_LANDED_HOURS"] = "0"
+            p_0 = board._tasks_payload()
+            assert p_0["auto_archive_hours"] == 0
+            rows_0 = {r["id"]: r for r in p_0["tasks"]}
+            assert rows_0["task-test-aa-1"]["auto_archive_at"] is None
+            assert "auto_archive_at" not in rows_0["task-test-aa-2"]
+        finally:
+            if prev_aa is None:
+                os.environ.pop("COXD_AUTO_ARCHIVE_LANDED_HOURS", None)
+            else:
+                os.environ["COXD_AUTO_ARCHIVE_LANDED_HOURS"] = prev_aa
+            _restore_home(prev)
+
+
+def test_auto_archive_card_text_and_signature_markers() -> None:
+    html = board._HTML
+    assert "archiveText" in html
+    assert "Auto-archives in ~" in html
+    assert "Auto-archive off" in html
+    assert "auto_archive_hours" in html
+
+    ck_line = html.split("function cardKey")[1].split("\n")[0]
+    assert "t.auto_archive_at" in ck_line
+    sig_line = html.split("const k=JSON.stringify")[1].split("\n")[0]
+    assert "t.auto_archive_at" in sig_line
+    assert "s.auto_archive_hours" in sig_line
+
+    m = re.search(r"^function archiveText\(.*$", html, re.M)
+    assert m is not None
+    node = shutil.which("node")
+    if node:
+        js = (
+            m.group(0)
+            + "\nconst now=1700000000;\n"
+            + "console.log(JSON.stringify([\n"
+            + "  archiveText({auto_archive_at: now + 5 * 3600}, 24, now),\n"
+            + "  archiveText({auto_archive_at: now + 30 * 60}, 24, now),\n"
+            + "  archiveText({auto_archive_at: now - 10}, 24, now),\n"
+            + "  archiveText({auto_archive_at: null}, 0, now),\n"
+            + "]));"
+        )
+        res = subprocess.run([node, "-e", js], capture_output=True, text=True, timeout=30)
+        assert res.returncode == 0, res.stderr
+        assert json.loads(res.stdout) == [
+            "Auto-archives in ~5h",
+            "Auto-archives in ~30m",
+            "Auto-archives soon",
+            "Auto-archive off",
+        ]
 
 
 if __name__ == "__main__":

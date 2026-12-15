@@ -28,11 +28,11 @@ def configured_hours() -> float:
     return h if h == h and h > 0 and h != float("inf") else 0.0  # NaN/inf/<=0 → off
 
 
-def _landed_ts(t: dict) -> float | None:
+def _landed_ts(t: dict, evs: list[dict] | None = None) -> float | None:
     """When the clock starts: latest `state=landed` or `unarchived` event (a manual
     unarchive restarts it), else updated/created."""
     ts: float | None = None
-    for e in store.events(t["id"]):
+    for e in (store.events(t["id"]) if evs is None else evs):
         d = e.get("data")
         if e.get("ts") is None:
             continue
@@ -46,6 +46,17 @@ def _landed_ts(t: dict) -> float | None:
         if t.get(k):
             return float(t[k])
     return None
+
+
+def auto_archive_at(
+    t: dict, evs: list[dict] | None, hours: float | None = None
+) -> float | None:
+    """Read-only timestamp when a landed task will auto-archive, or None when off."""
+    hours = configured_hours() if hours is None else hours
+    if not hours or hours <= 0 or hours != hours or hours == float("inf"):
+        return None
+    landed = _landed_ts(t, evs)
+    return None if landed is None else landed + hours * 3600
 
 
 def sweep(now: float | None = None, hours: float | None = None) -> list[str]:
