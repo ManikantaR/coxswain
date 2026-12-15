@@ -25,8 +25,9 @@ import supervisor  # noqa: E402
 from supervisor import _AUTO_RESUME, _AUTO_RETRY  # noqa: E402
 
 
-def _mk(tid: str, state: str, *, session: str | None = None, pr: str | None = None) -> None:
-    store.create_task(tid, "repo", "brief", "/wt")
+def _mk(tid: str, state: str, *, session: str | None = None, pr: str | None = None,
+        lane: str | None = None) -> None:
+    store.create_task(tid, "repo", "brief", "/wt", lane=lane)
     if session:
         store.set_session(tid, session)
     if pr:
@@ -43,6 +44,17 @@ def run() -> None:
     _mk("t-landed", "landed", session="s4")                      # not active
     _mk("t-queued", "queued")                                    # not active
     _mk("t-nh", "needs_human")                                   # not active
+    # Remaining active states (including agy-handoff pickup during gating) and
+    # waiting/human-gated states that must NOT be reclaimed as orphans.
+    _mk("task-test-planning", "planning")
+    _mk("task-test-provisioning", "provisioning")
+    _mk("task-test-gating", "gating")
+    _mk("task-test-agy-gating", "gating", lane="agy-handoff")
+    store.append_event("task-test-agy-gating", "agy-pickup", {"sha": "abc1234"})
+    _mk("task-test-fixing", "fixing", session="session-test-1")
+    _mk("task-test-choice", "needs_choice")                      # waiting on human choice
+    _mk("task-test-waiting-agy", "waiting_agy")                  # waiting on human agy run
+    _mk("task-test-pr-ready", "pr_ready")                        # waiting on merge
 
     supervisor._reclaim_orphans()
 
@@ -55,6 +67,14 @@ def run() -> None:
         "t-landed": ("landed", None),     # None reason = "unchanged, don't assert reason"
         "t-queued": ("queued", None),
         "t-nh": ("needs_human", None),
+        "task-test-planning": ("queued", _AUTO_RETRY),
+        "task-test-provisioning": ("queued", _AUTO_RETRY),
+        "task-test-gating": ("queued", _AUTO_RETRY),
+        "task-test-agy-gating": ("queued", _AUTO_RETRY),
+        "task-test-fixing": ("queued", _AUTO_RESUME),
+        "task-test-choice": ("needs_choice", None),
+        "task-test-waiting-agy": ("waiting_agy", None),
+        "task-test-pr-ready": ("pr_ready", None),
     }
 
     ok = True
@@ -62,6 +82,13 @@ def run() -> None:
         t = store.get_task(tid)
         got = (t["state"], t["reason"])
         passed = got[0] == exp_state and (exp_reason is None or got[1] == exp_reason)
+        if exp_reason in (_AUTO_RESUME, _AUTO_RETRY):
+            evs = store.events(tid)
+            has_orphan_ev = any(
+                e["kind"] == "info" and "orphaned-on-restart" in str(e["data"].get("note") or "")
+                for e in evs
+            )
+            passed = passed and has_orphan_ev
         ok = ok and passed
         print(f"{'PASS' if passed else 'FAIL'} {tid}: got {got} exp ({exp_state}, {exp_reason})")
 

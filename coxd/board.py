@@ -567,6 +567,24 @@ def _plan_claude_models(evs: list[dict], plan_model: str | None) -> dict[str, st
 _is_archived = store.is_archived
 
 
+def _is_active_task(t: dict, arch: bool | None = None) -> bool:
+    """True if the task is non-archived and in a running (`_ACTIVE`) state."""
+    if arch is None:
+        arch = _is_archived(t)
+    return not arch and t["state"] in _ACTIVE
+
+
+def _active_count(tasks: list[dict] | None = None) -> int:
+    """Count of non-archived tasks currently in an active running state.
+
+    Shared by `_tasks_payload()["active"]`, `_factory_payload()["active_count"]`,
+    and `api_restart` so deploy tooling and the board always agree.
+    """
+    if tasks is None:
+        tasks = store.list_tasks()
+    return sum(1 for t in tasks if _is_active_task(t))
+
+
 _DEPLOY_CACHE: dict[str, tuple[float, bool]] = {}
 _DEPLOY_CACHE_TTL_S = 30.0
 
@@ -828,7 +846,7 @@ def _tasks_payload(show_archived: bool = False) -> dict:
             "agy_tokens": info["agy_tokens"] if info else None,
             "agy_pickup": info["pickup"] if info else None,
             "waiting_since": info["waiting_since"] if info else None,
-            "active": not arch and t["state"] in _ACTIVE, "stalled": stalled, "idle_minutes": idle_minutes, "needs_you": not arch and t["state"] in _NEEDS_YOU,
+            "active": _is_active_task(t, arch), "stalled": stalled, "idle_minutes": idle_minutes, "needs_you": not arch and t["state"] in _NEEDS_YOU,
             "needs_kind": needs_kind, "retry_in_s": retry_s,
             "issue_url": issue_match.group(0) if issue_match else None,
             "issue_num": int(issue_match.group(1)) if issue_match else None,
@@ -1253,6 +1271,7 @@ def _factory_payload() -> dict:
     import quota
     return {
         **factory.status(),
+        "active_count": _active_count(),
         "quota_blocked_until": quota.blocked_until(),
         "host": os.environ.get("COXD_HOST_LABEL") or socket.gethostname(),
         "role": os.environ.get("COXD_ROLE") or "primary",
@@ -1284,10 +1303,10 @@ async def api_restart(_: Request) -> JSONResponse:
     and fresh credentials from disk). Refuses while any task is active: an
     in-flight SDK session would be orphaned mid-call, exactly what happened
     tonight requiring a manual worktree inspection + re-queue afterward."""
-    payload = await asyncio.to_thread(_tasks_payload)
-    if payload["active"] > 0:
+    active = await asyncio.to_thread(_active_count)
+    if active > 0:
         return JSONResponse(
-            {"error": f"{payload['active']} task(s) still active — wait for them "
+            {"error": f"{active} task(s) still active — wait for them "
                       "to finish or they'll be orphaned mid-session"}, status_code=409)
     import os
     import sys
