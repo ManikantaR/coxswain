@@ -87,6 +87,7 @@ def _record_cancel(task_id: str) -> None:
         "stage": (t or {}).get("state"),
         "traceback": traceback.format_exc()[-4000:],
     })
+    loop._alert_needs_human(task_id)
 
 
 def _reclaim_orphans() -> None:
@@ -144,6 +145,7 @@ async def _run_one(task_id: str, worker_model: str, review_model: str,
     except Exception as e:  # a crashing task must not take down the supervisor
         store.set_state(task_id, "needs_human", "coxd-error")
         store.append_event(task_id, "error", {"error": str(e)})
+        loop._alert_needs_human(task_id)  # after the error event: it decides hold vs page
 
 
 def _latest_resume_note(task_id: str) -> str:
@@ -174,6 +176,7 @@ async def _run_one_resume(task_id: str, worker_model: str, review_model: str,
     except Exception as e:  # a crashing task must not take down the supervisor
         store.set_state(task_id, "needs_human", "coxd-error")
         store.append_event(task_id, "error", {"error": str(e)})
+        loop._alert_needs_human(task_id)  # after the error event: it decides hold vs page
 
 
 def _busy_repos() -> set[str]:
@@ -221,7 +224,9 @@ def _auto_retry_scan(worker_model: str, review_model: str, effort: str,
             continue  # same repo already has a running task; retry on a later pass
         if not triage.due(t, now):
             continue
-        # record first: the event is the at-most-once guard, even across a crash
+        # record first: the event is the at-most-once guard, even across a crash. It
+        # also lifts the held needs_human ping (loop._alert_needs_human): if this
+        # retry ends in needs_human again, that one pings.
         busy.add(t.get("repo"))
         store.append_event(tid, triage.AUTO_RETRY_EVENT,
                            {"reason": t.get("reason"), "note": triage.AUTO_RETRY_NOTE})

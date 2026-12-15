@@ -21,6 +21,16 @@ TRANSIENT_CODXD_ERRORS = (
     "Control request timeout: initialize",
 )
 
+LOGIN_ALERT_INTERVAL_S = 6 * 3600
+LOGIN_NEEDLES = (
+    "not logged in",
+    "please run /login",
+    "login expired",
+    "authentication_error",
+    "invalid api key",
+    "oauth token has expired",
+)
+
 _GENERIC = {
     "retry": False,
     "owner_only": False,
@@ -200,6 +210,15 @@ def _latest_error_text(evs: list[dict]) -> str:
 def _transient_coxd_error(evs: list[dict]) -> bool:
     text = _latest_error_text(evs).lower()
     return bool(text) and any(needle.lower() in text for needle in TRANSIENT_CODXD_ERRORS)
+
+
+def is_login_failure(reason: str | None, events: list[dict] | None) -> bool:
+    """True if the failure is an expired/missing Claude login (in the reason or the
+    latest error event). These page once per LOGIN_ALERT_INTERVAL_S, not per task."""
+    text = f"{reason or ''}\n{_latest_error_text(events or [])}".lower()
+    if any(n in text for n in LOGIN_NEEDLES):
+        return True
+    return "401" in text and "auth" in text
 
 
 def retry_pending(task: dict, events: list[dict] | None = None) -> bool:
