@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import os
 import time
+import traceback
 
 import agy_handoff
 import autoarchive
@@ -24,6 +25,7 @@ import loop
 import postgrade
 import prune
 import quota
+import ready_digest
 import rebase
 import registry
 import roles
@@ -44,6 +46,11 @@ _POST_GRADE_INTERVAL_S = 86400
 # work from scratch (see 2026-07-27 duplicate-PR-178/180 incident).
 _running: dict[str, asyncio.Task] = {}
 
+# Task ids a human stopped via `cancel()`. A CancelledError only means "stopped by
+# user" when the id is in here; any other cancellation (an SDK/anyio cancel scope
+# leaking out of a finished call, a shutdown) is a coxd error, not a human Stop.
+_stopped_by_human: set[str] = set()
+
 # reason markers set on orphans at restart so `_runner` knows HOW to recover each
 # (see `_reclaim_orphans`): resume the preserved SDK session, or start fresh.
 _AUTO_RESUME = "auto-resume-on-restart"
@@ -57,8 +64,29 @@ def cancel(task_id: str) -> bool:
     task = _running.get(task_id)
     if task is None or task.done():
         return False
+    _stopped_by_human.add(task_id)  # BEFORE cancel(): the handler reads it
     task.cancel()
     return True
+
+
+def _record_cancel(task_id: str) -> None:
+    """Park a task whose run was hit by a CancelledError. Call from inside the
+    `except CancelledError` block (it formats the active traceback)."""
+    if task_id in _stopped_by_human:
+        _stopped_by_human.discard(task_id)
+        # A human hit Stop (see `cancel()`) — distinct from coxd-error so the board
+        # doesn't read this as a crash. Not retryable via /retry from here since real
+        # work may already be committed; /resume is the un-stick.
+        store.set_state(task_id, "needs_human", "stopped-by-user")
+        store.append_event(task_id, "error", {"error": "stopped by user"})
+        return
+    t = store.get_task(task_id)
+    store.set_state(task_id, "needs_human", "coxd-error")
+    store.append_event(task_id, "error", {
+        "error": "cancelled unexpectedly (not a human stop)",
+        "stage": (t or {}).get("state"),
+        "traceback": traceback.format_exc()[-4000:],
+    })
 
 
 def _reclaim_orphans() -> None:
@@ -106,16 +134,13 @@ def _reclaim_orphans() -> None:
 
 async def _run_one(task_id: str, worker_model: str, review_model: str,
                    effort: str) -> None:
+    _stopped_by_human.discard(task_id)  # a stale Stop must not label this run
     try:
         await loop.run_task(task_id, worker_model, review_model, worker_effort=effort)
     except quota.QuotaWait as q:
         quota.park(task_id, q.reset_at, q.stage)
     except asyncio.CancelledError:
-        # A human hit Stop (see `cancel()` above) — distinct from coxd-error so
-        # the board doesn't read this as a crash. Not retryable via /retry from
-        # here since real work may already be committed; /resume is the un-stick.
-        store.set_state(task_id, "needs_human", "stopped-by-user")
-        store.append_event(task_id, "error", {"error": "stopped by user"})
+        _record_cancel(task_id)
     except Exception as e:  # a crashing task must not take down the supervisor
         store.set_state(task_id, "needs_human", "coxd-error")
         store.append_event(task_id, "error", {"error": str(e)})
@@ -138,14 +163,14 @@ async def _run_one_resume(task_id: str, worker_model: str, review_model: str,
                     else "coxd restarted while this task was mid-flight — continue from "
                          "where you left off. Re-check the working tree first; some work "
                          "may already be committed.")
+    _stopped_by_human.discard(task_id)
     try:
         await loop.resume_task(task_id, note, worker_model, review_model, worker_effort=effort,
                                human_note=human_note)
     except quota.QuotaWait as q:
         quota.park(task_id, q.reset_at, q.stage)
     except asyncio.CancelledError:
-        store.set_state(task_id, "needs_human", "stopped-by-user")
-        store.append_event(task_id, "error", {"error": "stopped by user"})
+        _record_cancel(task_id)
     except Exception as e:  # a crashing task must not take down the supervisor
         store.set_state(task_id, "needs_human", "coxd-error")
         store.append_event(task_id, "error", {"error": str(e)})
@@ -161,12 +186,27 @@ def _busy_repos() -> set[str]:
     return repos
 
 
+def _ownership_ready() -> bool:
+    """False while deploy/entrypoint.sh is still re-owning /work in the background.
+    The entrypoint exports COXD_OWNERSHIP_READY_FILE and creates it when the repair
+    finished; unset (dev, tests, no worker user) means nothing to wait for."""
+    flag = os.environ.get("COXD_OWNERSHIP_READY_FILE")
+    return not flag or os.path.exists(flag)
+
+
+async def _wait_ownership_ready() -> None:
+    """Block a background loop (cleanup, prune) until the entrypoint's repair is done:
+    they touch worktrees that the repair may still be re-owning."""
+    while not _ownership_ready():
+        await asyncio.sleep(1)
+
+
 def _auto_retry_scan(worker_model: str, review_model: str, effort: str,
                      now: float | None = None, concurrency: int = 2) -> list[str]:
     """Schedule the ONE automatic retry for transient needs_human reasons (see
     triage.py). Stateless: the delay is measured from the task's last update, so a
     paused factory / quota wait just defers it (it fires once conditions clear)."""
-    if factory.is_paused() or quota.blocked_until() is not None:
+    if factory.is_paused() or quota.blocked_until() is not None or not _ownership_ready():
         return []
     now = now or time.time()
     started = []
@@ -251,12 +291,14 @@ async def _runner(concurrency: int, worker_model: str, review_model: str,
     while True:
         for tid in [t for t, task in _running.items() if task.done()]:
             del _running[tid]
+            _stopped_by_human.discard(tid)
         # Usage limit: re-queue parked tasks whose window has reset; while any are
         # still waiting, start nothing new — it would hit the same empty window.
         quota.release_due(_AUTO_RETRY)
         quota_blocked = quota.blocked_until() is not None
         # Factory OFF: start nothing new; whatever is already running finishes.
-        if len(_running) < concurrency and not factory.is_paused() and not quota_blocked:
+        if (len(_running) < concurrency and not factory.is_paused() and not quota_blocked
+                and _ownership_ready()):
             busy = _busy_repos()
             global _last_started_repo
             capped: dict[str | None, bool] = {}  # one cap check per repo per tick
@@ -323,6 +365,7 @@ async def _cleanup_loop(concurrency: int = 2) -> None:
     automatic/unattended (2026-07-21). A crashing pass must not take down the
     supervisor — same posture as _run_one."""
     while True:
+        await _wait_ownership_ready()
         try:
             await asyncio.to_thread(landed.check_and_cleanup_merged)
             try:
@@ -335,6 +378,7 @@ async def _cleanup_loop(concurrency: int = 2) -> None:
                 print(f"revert check failed: {e}")
             await asyncio.to_thread(agy_handoff.scan)  # new head on a coxd-agy/<id> branch?
             await asyncio.to_thread(agy_handoff.notify_queue)
+            await asyncio.to_thread(ready_digest.flush)
             await asyncio.to_thread(rebase.process_pending, lambda: len(_running), concurrency)
         except Exception as e:  # noqa: BLE001 - log and keep polling, never die
             print(f"cleanup pass failed: {e}")
@@ -360,6 +404,7 @@ async def _prune_loop() -> None:
     """Prune worktrees of old terminal tasks on startup (non-blocking) and daily.
     First iteration runs immediately in the gather so the board API stays fast."""
     while True:
+        await _wait_ownership_ready()
         try:
             await asyncio.to_thread(prune.sweep)
         except Exception as e:  # noqa: BLE001 - log and keep polling, never die

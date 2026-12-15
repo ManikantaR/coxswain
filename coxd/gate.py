@@ -25,6 +25,23 @@ import sandbox
 
 log = logging.getLogger("coxd.gate")
 
+INFRA_SIGNATURES = (
+    "Permission denied (os error 13)",
+    "EACCES",
+    "ENOSPC",
+    "No space left on device",
+)
+
+
+def infra_signature(text: str | None) -> str | None:
+    """Return the first machine/infra error signature found in `text`, or None."""
+    if not text:
+        return None
+    for sig in INFRA_SIGNATURES:
+        if sig in text:
+            return sig
+    return None
+
 
 def _check_migrations(worktree: Path) -> str | None:
     """Drizzle journal parity — the gate's e2e blind-spot fix.
@@ -347,7 +364,11 @@ def run_gate(worktree: Path, entry: dict, path: str = "full") -> dict:
         why = _migrate_run(worktree, entry, env)
         steps["migrate-run"] = "ok" if why is None else "red"
         if why is not None:
-            return {"passed": False, "failing": "migrate-run", "steps": steps, "reason": why}
+            res: dict = {"passed": False, "failing": "migrate-run", "steps": steps, "reason": why}
+            sig = infra_signature(why)
+            if sig:
+                res["infra"] = sig
+            return res
     # build catches what vitest/esbuild can't: `tsc` type errors that pass tests but
     # break `nest build` (the #112 lesson, re-proven on #100). Required-ness differs:
     # test/lint absent = UNKNOWN → RED; build absent = genuinely optional → skip.
@@ -369,8 +390,13 @@ def run_gate(worktree: Path, entry: dict, path: str = "full") -> dict:
                            capture_output=True, text=True, env=env)
         steps[name] = "ok" if r.returncode == 0 else "red"
         if r.returncode != 0:
-            return {"passed": False, "failing": name, "steps": steps,
-                    "reason": (r.stderr or r.stdout).strip()[-800:]}
+            full = (r.stderr or "") + "\n" + (r.stdout or "")
+            res = {"passed": False, "failing": name, "steps": steps,
+                   "reason": (r.stderr or r.stdout or "").strip()[-800:]}
+            sig = infra_signature(full)
+            if sig:
+                res["infra"] = sig
+            return res
         # Runner summary line (e.g. vitest's "Tests  606 passed (606)") is the cheapest
         # honest pass-count evidence — no per-runner parsing, just keep the real tail.
         if name == "test":

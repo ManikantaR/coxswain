@@ -21,6 +21,7 @@ import registry
 import sandbox
 import store
 import timing
+import triage
 
 BRANCH_PREFIX = "coxd-agy/"
 AGY_PICKUP = "agy-pickup"  # queued reason: a new head was found on the agy branch
@@ -593,6 +594,7 @@ def _empty_notify_state() -> dict:
         "blocked": {},
         "merged": [],
         "prs_ready_sig": [],
+        "errors_listed": {},
         "pending": {},
     }
 
@@ -613,6 +615,7 @@ def _load_notify_state() -> dict:
     blocked = raw.get("blocked")
     merged = raw.get("merged")
     prs_ready_sig = raw.get("prs_ready_sig")
+    errors_listed = raw.get("errors_listed")
     pending = raw.get("pending")
     return {
         "ready": sorted(x for x in ready if isinstance(x, str)) if isinstance(ready, list) else [],
@@ -639,6 +642,17 @@ def _load_notify_state() -> dict:
             [x for x in prs_ready_sig if isinstance(x, str)]
             if isinstance(prs_ready_sig, list)
             else []
+        ),
+        "errors_listed": (
+            {
+                k: float(v)
+                for k, v in errors_listed.items()
+                if isinstance(k, str)
+                and isinstance(v, (int, float))
+                and not isinstance(v, bool)
+            }
+            if isinstance(errors_listed, dict)
+            else {}
         ),
         "pending": pending if isinstance(pending, dict) else {},
     }
@@ -755,6 +769,42 @@ def _present_blockers(
     return present
 
 
+def _lead_mode() -> str:
+    raw = (os.environ.get("COXD_NOTIFY_LEAD_REASONS") or "").strip().lower()
+    return raw if raw in ("silent", "off", "high") else "silent"
+
+
+def _unlisted_agy_errors(
+    tasks: list[dict],
+    errors_listed: dict[str, float],
+) -> list[tuple[str, str, float]]:
+    """Collect unlisted, non-owner-only agy-handoff needs_human tasks as (id, reason, updated)."""
+    if _lead_mode() != "silent":
+        return []
+    out: list[tuple[str, str, float]] = []
+    for t in tasks:
+        if (
+            t.get("lane") != "agy-handoff"
+            or t.get("state") != "needs_human"
+            or t.get("archived_at")
+        ):
+            continue
+        reason = t.get("reason") or ""
+        if triage.owner_only(reason):
+            continue
+        tid = t["id"]
+        upd = float(t.get("updated") or 0.0)
+        if errors_listed.get(tid) == upd:
+            continue
+        out.append((tid, reason or "unknown", upd))
+    out.sort(key=lambda item: (item[2], item[0]))
+    return out
+
+
+def _errors_line(errors: list[tuple[str, str, float]]) -> str:
+    return "errors: " + ", ".join(f"{tid} ({reason})" for tid, reason, _ in errors)
+
+
 def notify_queue(now: float | None = None) -> list[str]:
     """Debounced, deduplicated queue and merge-order notifications for agy-handoff.
 
@@ -793,6 +843,20 @@ def notify_queue(now: float | None = None) -> list[str]:
 
     ready_rounds: dict[str, int] = dict(state["ready_rounds"])
     merged_set: set[str] = set(state["merged"])
+    errors_listed: dict[str, float] = dict(state["errors_listed"])
+    if _lead_mode() == "silent":
+        active_error_ids = {
+            t["id"]
+            for t in tasks
+            if (
+                t.get("lane") == "agy-handoff"
+                and t.get("state") == "needs_human"
+                and not t.get("archived_at")
+                and not triage.owner_only(t.get("reason"))
+            )
+        }
+        errors_listed = {k: v for k, v in errors_listed.items() if k in active_error_ids}
+    unlisted_errors = _unlisted_agy_errors(tasks, errors_listed)
     pending: dict = dict(state["pending"])
     raw_pending_ready = pending.get("ready")
     pending_ready: dict[str, dict] = {}
@@ -873,6 +937,8 @@ def notify_queue(now: float | None = None) -> list[str]:
                 ]
                 if plain_cmds:
                     lines.append(f"ready: {', '.join(plain_cmds)}")
+                if unlisted_errors:
+                    lines.append(_errors_line(unlisted_errors))
                 msg = "\n".join(lines)
                 try:
                     ch = notify.notify("coxd · agy queue", msg, copy_text=first_cmd)
@@ -889,6 +955,9 @@ def notify_queue(now: float | None = None) -> list[str]:
                             store.append_event(tid, "queue-ready", {"round": rnd})
                         ready_rounds[tid] = rnd
                         merged_set.update(entry.get("unblocked_by") or [])
+                    for tid, _, upd in unlisted_errors:
+                        errors_listed[tid] = upd
+                    unlisted_errors = []
                     pending_ready.clear()
 
     # Ready-to-merge message for agy-handoff PRs.
@@ -931,6 +1000,8 @@ def notify_queue(now: float | None = None) -> list[str]:
                 f"{len(current_sig)} PRs ready to merge, in this order: "
                 f"{', '.join(current_sig)}"
             )
+            if unlisted_errors:
+                merge_msg += "\n" + _errors_line(unlisted_errors)
             try:
                 ch = notify.notify("coxd · agy queue", merge_msg)
             except Exception as e:  # noqa: BLE001
@@ -938,6 +1009,9 @@ def notify_queue(now: float | None = None) -> list[str]:
             else:
                 if isinstance(ch, list):
                     sent.extend(ch)
+                for tid, _, upd in unlisted_errors:
+                    errors_listed[tid] = upd
+                unlisted_errors = []
                 state["prs_ready_sig"] = list(current_sig)
                 pending_merge = None
 
@@ -953,6 +1027,7 @@ def notify_queue(now: float | None = None) -> list[str]:
     state["ready_rounds"] = ready_rounds
     state["blocked"] = current_blocked
     state["merged"] = sorted(merged_set)
+    state["errors_listed"] = errors_listed
     state["pending"] = new_pending
     _save_notify_state(state)
     return sent
