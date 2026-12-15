@@ -327,6 +327,65 @@ def test_post_landing_clean_rate() -> None:
     assert (tot["post_clean"], tot["post_graded"], tot["post_clean_pct"]) == (2, 3, 66.7)
 
 
+def test_agy_scorecard_claude_cost_and_outcomes_unknown() -> None:
+    now = _dt(2026, 12, 11)
+    tasks = [
+        {"id": "task-test-cl1", "repo": "repo-test", "state": "landed", "lane": "claude",
+         "cost": 2.5, "created": _dt(2026, 12, 1), "updated": _dt(2026, 12, 2)},
+        {"id": "task-test-agy1", "repo": "repo-test", "state": "landed", "lane": "agy-handoff",
+         "cost": 99.0, "created": _dt(2026, 12, 3), "updated": _dt(2026, 12, 4)},
+        {"id": "task-test-agy2", "repo": "repo-test", "state": "landed", "lane": "agy",
+         "cost": 88.0, "created": _dt(2026, 12, 5), "updated": _dt(2026, 12, 6)},
+        {"id": "task-test-agy-empty", "repo": "repo-test-empty", "state": "waiting_agy",
+         "lane": "agy-handoff", "cost": 7.0, "created": _dt(2026, 12, 7),
+         "updated": _dt(2026, 12, 7)},
+    ]
+    evs = {
+        "task-test-cl1": [_ev("state", _dt(2026, 12, 2), state="landed")],
+        # plan 0.15 + review 0.45 + fix 0.30 = 0.90 (implement event ignored for agy)
+        "task-test-agy1": [
+            _ev("state", 10.0, state="planning"),
+            _ev("result", 11.0, model="claude-sonnet-5-5", cost=0.15),
+            _ev("state", 20.0, state="reviewing"),
+            _ev("result", 21.0, model_usage={"claude-opus-4-7": {"costUSD": 0.45}}),
+            _ev("state", 30.0, state="fixing"),
+            _ev("result", 31.0, model="claude-sonnet-5-5", cost=0.30),
+            _ev("state", _dt(2026, 12, 4), state="landed"),
+        ],
+        # plan 0.20 + review 0.30 = 0.50
+        "task-test-agy2": [
+            _ev("state", 10.0, state="planning"),
+            _ev("result", 11.0, model="claude-sonnet-5-5", cost=0.20),
+            _ev("state", 20.0, state="reviewing"),
+            _ev("result", 21.0, model="claude-opus-4-7", cost=0.30),
+            _ev("state", _dt(2026, 12, 6), state="landed"),
+        ],
+        # No cost events at all -> None (never 0)
+        "task-test-agy-empty": [_ev("state", 10.0, state="waiting_agy")],
+    }
+    rows = scorecard.build(tasks, evs, {})
+
+    r_cl = _row(rows, "repo-test", "claude")
+    assert r_cl["median_cost"] == 2.5 and r_cl["total_cost"] == 2.5
+
+    r_ag = _row(rows, "repo-test", "agy")
+    assert r_ag["median_cost"] == 0.7 and r_ag["total_cost"] == 1.4
+
+    r_empty = _row(rows, "repo-test-empty", "agy")
+    assert r_empty["median_cost"] is None and r_empty["total_cost"] is None
+
+    # All row combines claude (2.5) + agy1 (0.9) + agy2 (0.5) once each -> total 3.9, median 0.9
+    r_all = _row(rows, "all", "all")
+    assert r_all["total_cost"] == 3.9 and r_all["median_cost"] == 0.9
+
+    # Outcomes still count agy-lane tasks as cost_unknown (not zero) even with result events
+    out = scorecard.outcomes_by_month(tasks[:3], evs, now)
+    (r_oc,) = out["current"]
+    assert r_oc["landed"] == 3 and r_oc["landed_known"] == 1
+    assert r_oc["cost_per_merged"] == 2.5
+    assert r_oc["classes"]["success"] == {"count": 3, "total_cost": 2.5, "cost_unknown": 2}
+
+
 if __name__ == "__main__":
     test_counts_per_repo_lane_and_all()
     test_first_review_and_first_gate_pass_pct()
@@ -342,4 +401,5 @@ if __name__ == "__main__":
     test_outcome_month_rollover_january()
     test_outcome_in_flight_not_counted()
     test_post_landing_clean_rate()
+    test_agy_scorecard_claude_cost_and_outcomes_unknown()
     print("ok test_scorecard")

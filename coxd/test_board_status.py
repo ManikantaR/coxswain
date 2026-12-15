@@ -280,7 +280,7 @@ check("board HTML contains agycmp panel, renderAgyCompare, and collecting (",
       and "renderAgyCompare" in board._HTML
       and "collecting (" in board._HTML
       and "collecting (" in html_text
-      and "agy lane (plan+review)" in board._HTML)
+      and "Claude on agy-lane tasks (plan+review)" in board._HTML)
 
 print("FAILED" if fails else "all passed")
 sys.exit(1 if fails else 0)
