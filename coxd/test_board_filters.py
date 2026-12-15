@@ -103,7 +103,12 @@ def test_archived_hidden_unless_enabled():
 def test_parse_build_roundtrip():
     q = "?lane=agy&repo=repo-test-a,repo-test-b&archived=1"
     r = _run(f"const f=parseFilters('{q}');console.log(JSON.stringify([f,buildQuery(f)]))")
-    assert r[0] == {"lane": "agy", "repos": ["repo-test-a", "repo-test-b"], "archived": True}
+    assert r[0] == {
+        "lane": "agy",
+        "repos": ["repo-test-a", "repo-test-b"],
+        "archived": True,
+        "status": None,
+    }
     assert r[1] == q
 
 
@@ -113,8 +118,8 @@ def test_parse_edge_cases():
         "console.log(JSON.stringify([parseFilters('?lane=bogus&repo=a,,%20b%20,'),"
         "parseFilters(''),buildQuery(parseFilters('')),parseFilters('?archived=0').archived]))"
     )
-    assert r[0] == {"lane": "all", "repos": ["a", "b"], "archived": False}
-    assert r[1] == {"lane": "all", "repos": [], "archived": False}
+    assert r[0] == {"lane": "all", "repos": ["a", "b"], "archived": False, "status": None}
+    assert r[1] == {"lane": "all", "repos": [], "archived": False, "status": None}
     assert r[2] == "" and r[3] is False
 
 

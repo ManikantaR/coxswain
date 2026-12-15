@@ -283,8 +283,28 @@ check(
     "card and spend JS contain subscription label and title",
     "(subscription)" in html
     and 'title="≈ API price (paid by subscription)"' in html
-    and "agy (subscription):" in html
+    and "agy subscription (est.)" in html
     and "renderSpend(s.model_spend,s.phase_bars,s.cost_trend,s.agy_spend)" in html,
+)
+check(
+    "spend labels clarify Claude vs agy-lane spend",
+    "Claude on claude-lane tasks" in html
+    and "Claude on agy-lane tasks" in html
+    and "agy subscription (est.)" in html,
+)
+check(
+    "scorecard tooltip clarifies agy subscription cost",
+    "Claude cost only; agy runs are on the subscription" in html,
+)
+check(
+    "agy compare renames median your minutes to median time waiting on you",
+    "median time waiting on you" in html
+    and "median your minutes" not in html,
+)
+check(
+    "outcomes unknown tooltip explains missing cost data",
+    "These tasks have no cost data: agy-lane runs (subscription, not billed per task) "
+    "and tasks from before usage was recorded" in html,
 )
 
 print("FAILED" if fails else "all passed")
