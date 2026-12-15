@@ -197,7 +197,7 @@ def test_html_structure_and_strip_zero_hiding():
     assert "id=pn" not in h.split("<body>")[1].split("<script>")[0]
     assert "connect(" not in _fn("setStatus")
     assert "STATUS=null" in _fn("clearFilters")
-    assert "setTabBadge('inbox',C.status.needs)" in h
+    assert "setTabBadge('inbox',C.needs_owner)" in h
 
     r = _run(
         "const zero={status:{running:0,queued:0,needs:0,ready:0,agy:0,quota:0,stalled:0}};"

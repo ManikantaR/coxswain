@@ -74,8 +74,10 @@ def _has_cap_stop(task: dict, evs: list[dict]) -> bool:
 
 
 def _human_minutes(evs: list[dict]) -> float:
-    """Sum intervals from entering a NEEDS_YOU state to the next state event leaving it.
-    Any interval still open at the end closes at the landed or last event timestamp so
+    """Time waiting on the owner, in minutes: sum intervals from entering any NEEDS_YOU
+    state (waiting_agy, needs_choice, pr_ready, needs_human) to the next state event
+    leaving it. This measures owner-wait / queue time, not active human effort. Any
+    interval still open at the end closes at the landed or last event timestamp so
     results stay deterministic."""
     entered_ts: float | None = None
     total_s = 0.0
@@ -236,6 +238,7 @@ def _summarize_group(
             "crit_major_per_task": None,
             "median_claude_usd": None,
             "median_human_min": None,
+            "median_wait_min": None,
             "spark": [],
         }
 
@@ -266,6 +269,7 @@ def _summarize_group(
         "crit_major_per_task": crit_major_per_task,
         "median_claude_usd": median_claude_usd,
         "median_human_min": median_human_min,
+        "median_wait_min": median_human_min,
         "spark": spark,
     }
 
