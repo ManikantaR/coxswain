@@ -246,16 +246,24 @@ def all_holds(now: Callable[[], float] = time.time) -> list[dict]:
     return [h for h in (hold_info(s, now) for s in slugs) if h]
 
 
+# Reason on a task parked at the pre-ship point (state `queued`): the runner resumes it
+# straight into the ship tail once the repo's hold lifts (no new work is run).
+CI_HOLD_RESUME = "ci-hold-resume"
+
+
 def slug_for(repo_path: str | None) -> str | None:
+    """Memoized path -> slug. Misses (non-GitHub repos) are cached too, so they never
+    run git again on every scheduler tick."""
     if not repo_path:
         return None
     key = str(repo_path)
-    slug = _SLUGS.get(key)
-    if slug is None:
-        import ci_triage
-        slug = ci_triage.repo_slug(key)
-        if slug:
-            _SLUGS[key] = slug
+    with _LOCK:
+        if key in _SLUGS:
+            return _SLUGS[key] or None
+    import ci_triage
+    slug = ci_triage.repo_slug(key)
+    with _LOCK:
+        _SLUGS[key] = slug or ""
     return slug
 
 
@@ -278,7 +286,13 @@ def is_held(repo_path_or_slug: str | None) -> bool:
         if not repo_path_or_slug:
             return False
         target = str(repo_path_or_slug)
-        slug = target if target in _load() else slug_for(target)
+        now = time.time()
+        with _LOCK:
+            state = _load()
+            if not any(_entry_held(e, now) for e in state.values()):
+                return False  # no hold anywhere: skip the slug lookup entirely
+            is_slug = target in state
+        slug = target if is_slug else slug_for(target)
         return hold_info(slug) is not None
     except Exception:  # noqa: BLE001
         return False

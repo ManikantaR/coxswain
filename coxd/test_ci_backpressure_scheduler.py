@@ -89,55 +89,80 @@ def test_auto_retry_skips_held_repo(monkeypatch):
     assert supervisor._auto_retry_scan("w", "r", "m") == ["a1"]
 
 
-def test_ship_tail_waits_then_ships(monkeypatch):
+def _stub_ship(monkeypatch, shipped):
     import ship
-    store.create_task("a1", "repo-a", "b", "/wt", repo_path=PATH_A)
-    store.set_state("a1", "reviewing")
-    shipped, events = [], []
-    monkeypatch.setattr(loop, "_CI_HOLD_POLL_S", 0.05)
     monkeypatch.setattr(ship, "ship", lambda tid: (shipped.append(tid), ("no-changes", None))[1])
     monkeypatch.setattr(loop, "_terminal", lambda tid, st, why: st)
     monkeypatch.setattr(ci_triage, "repo_slug", lambda p: None)
+
+
+def test_ship_tail_parks_when_held_then_resumes_into_ship(monkeypatch):
+    store.create_task("a1", "repo-a", "b", "/wt", repo_path=PATH_A)
+    store.set_state("a1", "reviewing")
+    shipped = []
+    _stub_ship(monkeypatch, shipped)
     _set_hold(A, True)
+    events = []
 
-    def emit(kind, data=None):
-        events.append(kind)
+    out = asyncio.run(loop._ship_tail("a1", None, lambda k, d=None: events.append(k)))
+    assert out == "queued" and shipped == []
+    t = store.get_task("a1")
+    assert (t["state"], t["reason"]) == ("queued", cb.CI_HOLD_RESUME)
+    assert events == ["ci-hold"] and cb.is_waiting("a1")
 
-    async def main():
-        task = asyncio.create_task(loop._ship_tail("a1", None, emit))
-        await asyncio.sleep(0.2)
-        assert shipped == [] and cb.is_waiting("a1")
-        assert store.get_task("a1")["state"] == "reviewing"  # nothing claimed/shipped yet
-        _set_hold(A, False)
-        await asyncio.wait_for(task, 5)
-
-    asyncio.run(main())
+    _set_hold(A, False)
+    asyncio.run(loop.ship_resume("a1"))
     assert shipped == ["a1"] and not cb.is_waiting("a1")
-    assert events.count("ci-hold") == 1 and "ci-hold-release" in events
 
 
 def test_ship_tail_not_held_ships_immediately(monkeypatch):
-    import ship
     store.create_task("b1", "repo-b", "b", "/wt", repo_path=PATH_B)
     shipped = []
-    monkeypatch.setattr(ship, "ship", lambda tid: (shipped.append(tid), ("no-changes", None))[1])
-    monkeypatch.setattr(loop, "_terminal", lambda tid, st, why: st)
+    _stub_ship(monkeypatch, shipped)
     _set_hold(A, True)  # a different repo is held
     asyncio.run(loop._ship_tail("b1", None, lambda *a, **k: None))
     assert shipped == ["b1"]
 
 
-def test_hold_wait_is_cancellable(monkeypatch):
-    store.create_task("a1", "repo-a", "b", "/wt", repo_path=PATH_A)
-    monkeypatch.setattr(loop, "_CI_HOLD_POLL_S", 0.05)
-    _set_hold(A, True)
+def test_parked_tasks_free_slots_for_other_repos(monkeypatch):
+    """Concurrency 2, two held repos: parking releases the slot, so repo C still starts;
+    when A's hold lifts it resumes into ship (run_task is NOT run again)."""
+    PATH_C = "/srv/acme-test/repo-c"
+    cb._SLUGS[PATH_C] = "acme-test/repo-c"
+    for tid, repo, path in (("a1", "repo-a", PATH_A), ("b1", "repo-b", PATH_B),
+                            ("c1", "repo-c", PATH_C)):
+        store.create_task(tid, repo, "b", "/wt", repo_path=path)
+    shipped, worked = [], []
+    _stub_ship(monkeypatch, shipped)
+    monkeypatch.setattr(loop, "_terminal", lambda tid, st, why: st)
+
+    async def fake_run_task(tid, *a, **k):  # the work is done; straight to the ship tail
+        worked.append(tid)
+        if tid == "c1":
+            await asyncio.sleep(30)
+            return "x"
+        _set_hold(A if tid == "a1" else B, True)  # CI queue got deep during the work
+        return await loop._ship_tail(tid, None, lambda k_, d=None: None)
+
+    monkeypatch.setattr(loop, "run_task", fake_run_task)
 
     async def main():
-        task = asyncio.create_task(loop._await_ci_release("a1", PATH_A, lambda *a, **k: None))
-        await asyncio.sleep(0.1)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
+        r = asyncio.create_task(supervisor._runner(2, "w", "r", "m"))
+        await asyncio.sleep(1.5)
+        parked = {t: (store.get_task(t)["state"], store.get_task(t)["reason"])
+                  for t in ("a1", "b1")}
+        c_running = "c1" in supervisor._running
+        _set_hold(A, False)
+        await asyncio.sleep(1.5)
+        r.cancel()
+        for t in list(supervisor._running.values()):
+            t.cancel()
+        await asyncio.sleep(0)
+        return parked, c_running
 
-    asyncio.run(main())
-    assert not cb.is_waiting("a1")
+    parked, c_running = asyncio.run(main())
+    assert worked.count("c1") == 1 and c_running
+    assert parked["a1"] == ("queued", cb.CI_HOLD_RESUME)
+    assert shipped == ["a1"]                      # resumed into ship after release
+    assert worked.count("a1") == 1                # work not redone
+    assert store.get_task("b1")["state"] == "queued"  # still held

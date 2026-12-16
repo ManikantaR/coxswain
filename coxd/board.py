@@ -714,6 +714,8 @@ def _stall_info(t: dict, evs: list[dict], now: float, arch: bool) -> tuple[bool,
     """Return (stalled, idle_minutes) for a task without mutating state."""
     if arch or t["state"] not in _ACTIVE:
         return (False, None)
+    if ci_backpressure.is_waiting(t["id"]):
+        return (False, None)  # parked at the CI hold: waiting by design, never "stalled"
     threshold = _stall_minutes()
     if threshold == 0:
         return (False, None)

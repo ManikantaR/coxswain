@@ -185,3 +185,20 @@ def test_module_never_touches_ci_mutation():
     for word in ("cancel", "rerun", "gh run", "subprocess"):
         assert word not in src.replace("never cancels or rerun", "").replace(
             "cancelled or rerun", ""), word
+
+
+def test_is_held_skips_slug_lookup_when_nothing_held(monkeypatch):
+    import ci_triage
+    calls = []
+    monkeypatch.setattr(ci_triage, "repo_slug", lambda p: calls.append(p))
+    assert cb.is_held("/srv/x") is False and calls == []
+
+
+def test_non_github_repo_lookup_is_cached(monkeypatch):
+    import ci_triage
+    calls = []
+    monkeypatch.setattr(ci_triage, "repo_slug", lambda p: calls.append(p))
+    run([repo(A, 8)], Sink())  # a hold exists, so lookups happen
+    for _ in range(3):
+        assert cb.is_held("/srv/not-github") is False
+    assert calls == ["/srv/not-github"]

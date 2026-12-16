@@ -70,3 +70,22 @@ def test_api_ci_repo_carries_hold_and_cache_not_mutated():
 def test_js_renders_hold():
     assert "repo.hold&&repo.hold.text" in board._HTML
     assert "t.ci_hold" in board._HTML
+
+
+def test_waiting_task_never_stalled_or_paged(monkeypatch):
+    import watchdog
+    store.create_task("hs1", "repo-a", "b", "/wt", repo_path="/srv/a")
+    store.set_state("hs1", "reviewing")
+    far = time.time() + 10 * 3600  # long after the last event
+    t = store.get_task("hs1")
+    # control: without the hold mark the task is stalled and the watchdog pings
+    assert board._stall_info(t, store.events("hs1"), far, False)[0] is True
+    pings = []
+    monkeypatch.setattr(watchdog.notify, "notify_async", lambda *a, **k: pings.append(a))
+    cb.mark_waiting("hs1", True)
+    assert board._stall_info(t, store.events("hs1"), far, False) == (False, None)
+    assert "hs1" not in watchdog.check_stalls(now=far) and pings == []
+    row = _row(board._tasks_payload(), "hs1")
+    assert row["stalled"] is False and row["status_text"] == TEXT
+    cb.mark_waiting("hs1", False)
+    assert "hs1" in watchdog.check_stalls(now=far)

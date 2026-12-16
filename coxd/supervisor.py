@@ -191,6 +191,24 @@ async def _run_one(task_id: str, worker_model: str, review_model: str,
         _user_stopped.discard(task_id)
 
 
+async def _run_one_ship(task_id: str) -> None:
+    """Resume a task parked at the pre-ship point by CI back-pressure (see
+    `loop._park_for_ci_hold`): straight into the ship tail, no new work. Same crash
+    posture as `_run_one`."""
+    _stopped_by_human.discard(task_id)
+    try:
+        await loop.ship_resume(task_id)
+    except quota.QuotaWait as q:
+        quota.park(task_id, q.reset_at, q.stage)
+    except asyncio.CancelledError:
+        _record_cancel(task_id)
+    except Exception as e:  # a crashing task must not take down the supervisor
+        store.set_state(task_id, "needs_human", "coxd-error")
+        store.append_event(task_id, "error", {"error": str(e)})
+    finally:
+        _user_stopped.discard(task_id)
+
+
 def _latest_resume_note(task_id: str) -> str:
     notes = [e["data"].get("note", "") for e in store.events(task_id)
              if e["kind"] == "resume-request"]
@@ -383,10 +401,13 @@ async def _runner(concurrency: int, worker_model: str, review_model: str,
                     ci_held[t.get("repo")] = ci_backpressure.is_held(t.get("repo_path"))
                 if ci_held[t.get("repo")]:
                     continue  # repo's CI queue is deep: waits, other repos still run
-                _claim = "fixing" if (
-                    (t.get("reason") == board.HUMAN_RESUME and t.get("session_id"))
-                    or (t.get("reason") in (_AUTO_RESUME, quota.QUOTA_RESUME)
-                        and t.get("session_id"))) else "working"
+                if t.get("reason") == ci_backpressure.CI_HOLD_RESUME:
+                    _claim = "shipping"  # parked at the pre-ship point: straight to ship
+                else:
+                    _claim = "fixing" if (
+                        (t.get("reason") == board.HUMAN_RESUME and t.get("session_id"))
+                        or (t.get("reason") in (_AUTO_RESUME, quota.QUOTA_RESUME)
+                            and t.get("session_id"))) else "working"
                 # Claim atomically: the supersede lookup above awaited, so the card may
                 # have been archived/stopped from the board meanwhile.
                 if not store.cas_state(t["id"], "queued", _claim):
@@ -396,7 +417,9 @@ async def _runner(concurrency: int, worker_model: str, review_model: str,
                 # An orphan reclaimed for auto-resume (session preserved) continues
                 # its SDK session; everything else — fresh dispatches AND board /retry,
                 # which clears the reason — starts from the brief.
-                if t.get("reason") == board.HUMAN_RESUME and t.get("session_id"):
+                if t.get("reason") == ci_backpressure.CI_HOLD_RESUME:
+                    _running[t["id"]] = asyncio.create_task(_run_one_ship(t["id"]))
+                elif t.get("reason") == board.HUMAN_RESUME and t.get("session_id"):
                     note = _latest_resume_note(t["id"])
                     _running[t["id"]] = asyncio.create_task(
                         _run_one_resume(t["id"], worker_model, review_model, effort,
