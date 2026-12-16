@@ -39,6 +39,10 @@ def setup(tmp_path, agy_body):
                AGY_REPO_ROOT=str(root), AGY_NEXT_LOG=str(tmp_path / "log/agy.log"),
                AGY_NEXT_RUNS=str(tmp_path / "runs"),
                AGY_APP_CONFIG=str(tmp_path / "no-app-config.json"))
+    # agy-next refuses to run under an AI coding tool; tests must not inherit that.
+    env.pop("CLAUDECODE", None)
+    env.pop("CLAUDE_CODE_ENTRYPOINT", None)
+    env.pop("AGY_NEXT_PARENT_PID", None)
     return env, bare
 
 

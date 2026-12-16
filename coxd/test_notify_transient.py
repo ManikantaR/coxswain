@@ -140,9 +140,7 @@ def test_non_retryable_still_send() -> None:
 def test_login_one_send() -> None:
     calls, rec = _recorder()
     clock = [1_000_000.0]
-    real = loop.time.time
-    loop.time.time = lambda: clock[0]
-    try:
+    with _patch(loop, "_now", lambda: clock[0]):
         with _patch(loop.notify, "notify_async", rec):
             reasons = ["worker-error", "coxd-error", "review-error", "worker-error"]
             for i, reason in enumerate(reasons, 1):
@@ -158,8 +156,54 @@ def test_login_one_send() -> None:
             _task("task-test-login-5", LOGIN_ERR)
             loop._terminal("task-test-login-5", "needs_human", "worker-error")
             check("after 6h: second send", len(calls) == 2)
-    finally:
-        loop.time.time = real
+
+
+def _reset_login_state() -> None:
+    loop._login_alert_path().unlink(missing_ok=True)
+
+
+def test_stale_login_error_ignored() -> None:
+    _reset_login_state()
+    calls, rec = _recorder()
+    with _patch(loop, "_now", lambda: 5_000_000.0), \
+            _patch(loop.notify, "notify_async", rec):
+        tid = "task-test-stale-1"
+        _task(tid, LOGIN_ERR)  # old run's login error
+        store.append_event(tid, triage.AUTO_RETRY_EVENT, {"reason": "worker-error"})
+        store.set_state(tid, "fixing")
+        store.append_event(tid, "error", {"error": "tool crashed"})
+        loop._terminal(tid, "needs_human", "worker-error")
+        check("stale login error: normal needs-you alert",
+              len(calls) == 1 and calls[0][0] == "coxd · needs you (worker-error)")
+        check("stale login error: login alert not claimed",
+              not loop._login_alert_path().exists())
+        # no auto-retry: a human resume also starts a new attempt
+        tid2 = "task-test-stale-2"
+        _task(tid2, LOGIN_ERR)
+        store.set_state(tid2, "needs_human", "worker-error")
+        store.set_state(tid2, "working")
+        loop._terminal(tid2, "needs_human", "gate-red")
+        check("resume then unrelated failure: normal alert", len(calls) == 2)
+        check("still no login alert", not loop._login_alert_path().exists())
+
+
+def test_error_result_text_groups_login() -> None:
+    _reset_login_state()
+    calls, rec = _recorder()
+    with _patch(loop, "_now", lambda: 6_000_000.0), \
+            _patch(loop.notify, "notify_async", rec):
+        for i, (reason, kind) in enumerate((("worker-error", "wr"), ("review-error", "r")), 1):
+            tid = f"task-test-errres-{i}"
+            _task(tid)
+            store.set_state(tid, "working")
+            loop._record_failure_text(tid, LOGIN_ERR)
+            loop._terminal(tid, "needs_human", reason)
+        check("login via error result text: one grouped alert",
+              len(calls) == 1 and "coxd login expired" in calls[0][0])
+        _task("task-test-errres-3")
+        loop._record_failure_text("task-test-errres-3", "   ")
+        check("blank error text writes no event",
+              not any(e["kind"] == "error" for e in store.events("task-test-errres-3")))
 
 
 def test_is_login_failure() -> None:

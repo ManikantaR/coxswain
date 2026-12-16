@@ -212,6 +212,24 @@ def _transient_coxd_error(evs: list[dict]) -> bool:
     return bool(text) and any(needle.lower() in text for needle in TRANSIENT_CODXD_ERRORS)
 
 
+def current_attempt_events(evs: list[dict]) -> list[dict]:
+    """Events of the current attempt only: those after the latest auto-retry event or
+    the latest transition out of needs_human (a resume / re-queue / claim), whichever
+    is later. Error events from an earlier run must not colour a new failure.
+    (Errors recorded just before the current entry into needs_human still count: they
+    follow the state event that started this attempt.)"""
+    start = -1
+    for i, e in enumerate(evs):
+        kind = e.get("kind")
+        if kind == AUTO_RETRY_EVENT:
+            start = i
+        elif kind == "state":
+            data = e.get("data")
+            if isinstance(data, dict) and data.get("state") != "needs_human":
+                start = i
+    return evs[start + 1:]
+
+
 def is_login_failure(reason: str | None, events: list[dict] | None) -> bool:
     """True if the failure is an expired/missing Claude login (in the reason or the
     latest error event). These page once per LOGIN_ALERT_INTERVAL_S, not per task."""

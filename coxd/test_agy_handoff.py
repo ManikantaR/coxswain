@@ -150,7 +150,7 @@ check("plan endpoint shape", r == {"task_id": tid, "repo": "widgets",
                                    "round": 1, "plan_md": t["plan_md"]})
 check("plan 404 for ready task", c.get(f"/api/task/{ready['id']}/plan").status_code == 404)
 row = next(x for x in c.get("/api/tasks").json()["tasks"] if x["id"] == tid)
-check("board needs_you + cmd", row["needs_you"] and row["agy_cmd"] == f"agy-next {tid}")
+check("board waiting_agy + cmd", not row["needs_you"] and row["agy_cmd"] == f"agy-next {tid}")
 check("board agy lane + stages + plan_md + split",
       row["lane"] == "agy" and row["stages"] == ["plan", "agy", "gate", "review", "pr"]
       and row["stage"]["i"] == 1 and row["plan_md"] == t["plan_md"]

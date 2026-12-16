@@ -556,6 +556,34 @@ def test_backfill_task_sizes() -> None:
             os.environ["COXD_HOME"] = prev
 
 
+def test_human_minutes_owner_waiting_states_fixture() -> None:
+    task = {
+        "id": "task-test-wait-1",
+        "repo": "owner-test/repo-test",
+        "lane": "agy-handoff",
+        "size": "small",
+        "state": "landed",
+        "created": 100.0,
+    }
+    # needs_human: 100 -> 220 = 120s; implementing: 220 -> 300 (not waiting);
+    # waiting_agy: 300 -> 570 = 270s; landed at 570. Total = 390s = 6.5 min.
+    evs = [
+        _ev("state", 100.0, state="needs_human"),
+        _ev("state", 220.0, state="implementing"),
+        _ev("state", 300.0, state="waiting_agy"),
+        _ev("state", 570.0, state="landed"),
+    ]
+    rec = agycompare.task_record(task, evs)
+    assert rec["human_minutes"] == 6.5
+
+    res = agycompare.build([task], {"task-test-wait-1": evs})
+    g = _group(res, "agy", "small")
+    assert g["median_human_min"] == 6.5
+    assert g["median_wait_min"] == 6.5
+    empty_g = _group(res, "claude", "small")
+    assert empty_g["median_human_min"] is None and empty_g["median_wait_min"] is None
+
+
 if __name__ == "__main__":
     test_task_record_full_events()
     test_task_record_outcomes_open_interval_and_cost_lanes()
@@ -565,4 +593,5 @@ if __name__ == "__main__":
     test_build_exposes_finished_per_group()
     test_store_size_column()
     test_backfill_task_sizes()
+    test_human_minutes_owner_waiting_states_fixture()
     print("ok test_agycompare")

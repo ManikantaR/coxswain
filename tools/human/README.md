@@ -46,9 +46,8 @@ auto-prune on normal runs), `AGY_NEXT_MAX` (session task cap for `--next`, defau
 
 ### Session queue driver (`--next`)
 
-Start it yourself, in the foreground, in a plain terminal. It refuses to run (exit 2) inside
-Claude Code or any AI tool, and must never be scheduled, backgrounded, wrapped in a loop or
-driven by an agent.
+Start it yourself, in the foreground, in a plain terminal. Like every agy-next mode that runs
+agy, it refuses to run (exit 2) inside Claude Code or any AI tool (see "Human-only" below).
 
 `agy-next --next [--no-sandbox]` walks the ready queue interactively:
 1. Fetches `GET /api/agy/queue` and takes the first `status == "ready"` row (falling back to
@@ -66,6 +65,26 @@ driven by an agent.
 5. Tracks the number of published tasks against `AGY_NEXT_MAX` (default `3`, hard-capped at `5`;
    values `< 1` or non-numeric exit `2`). When the limit is reached, it stops; otherwise it runs
    a 90-second countdown (`Ctrl-C` to stop) before re-fetching the queue.
+
+### Human-only: never started by an AI tool, scheduler or loop
+
+`agy-next` runs the Antigravity CLI under your own account, so a person must start every run, in
+a plain terminal. Never start it from an AI coding tool, a scheduler or cron job, a loop, or a
+background job. It refuses (exit `2`) when `CLAUDECODE` or `CLAUDE_CODE_ENTRYPOINT` is set, in
+all modes: `agy-next <task_id>`, `--next` and `--prune` (`--prune --dry-run` is read-only and
+allowed). The child runs that `--next` starts itself keep working: they run from the same
+terminal you started, and only skip the check when their direct parent is that `--next` process.
+
+### One agy run at a time
+
+Only one agy run may be active across all terminals. A global lock directory
+`$RUNS/.lock-global` (default `~/.local/state/agy-next/runs/.lock-global`, containing an `owner`
+file with `<pid> <task_id>`) is taken for the whole run and released on exit, Ctrl-C (INT) and
+TERM. A second `agy-next <task_id>` or `agy-next --next` while one is running exits `1` and names
+the running task. If the recorded PID is dead (for example after `kill -9`), the lock is stale:
+`agy-next <task_id>` takes it over and says so. `--next` checks the lock before it picks each
+task but never holds it itself; each task it starts takes and releases the lock in turn, so the
+countdown and `y/N` prompts run with the lock free.
 
 ### Per-task lock
 

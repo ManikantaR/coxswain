@@ -7,9 +7,11 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import grade as _grade
+import stepspend
 
 NEEDS_YOU = frozenset({"pr_ready", "needs_human", "waiting_agy", "needs_choice"})
 _LANE_ORDER = {"claude": 0, "agy": 1}
+_AGY_CLAUDE_PHASES = frozenset({"plan", "review", "fix"})
 
 
 def _lane_of(task: dict) -> str:
@@ -21,6 +23,24 @@ def _num_cost(v: object) -> float | None:
         return None
     f = float(v)
     return f if math.isfinite(f) and f > 0 else None
+
+
+def _agy_claude_cost(evs: list[dict]) -> float | None:
+    """Sum Claude USD spend (plan + review + fix) from an agy-lane task's `result` events.
+    Returns None when no positive Claude cost event is present (never 0 for unknown)."""
+    total = 0.0
+    found = False
+    for phase, e in stepspend.phased_results(evs):
+        if phase not in _AGY_CLAUDE_PHASES:
+            continue
+        c = sum(
+            v for v in stepspend.result_costs(e["data"]).values()
+            if math.isfinite(v) and v > 0
+        )
+        if c > 0:
+            total += c
+            found = True
+    return total if found else None
 
 
 def _events_for(tasks: list[dict], events_by_task: dict[str, list[dict]] | list[list[dict]]
@@ -104,17 +124,16 @@ def _summarize(repo: str, lane: str, pairs: list[tuple[dict, list[dict]]],
             fg_tot += 1
             fg_pass += int(fg)
 
-    # Claude USD costs only (agy tokens are not dollars).
-    if lane == "agy":
-        costs: list[float] = []
-    else:
-        costs = []
-        for t, _ in pairs:
-            if _lane_of(t) != "claude":
-                continue
+    # Claude USD costs only (agy runs are on the subscription; agy-lane tasks still
+    # incur Claude spend during plan, review, and Claude-assisted fix phases).
+    costs: list[float] = []
+    for t, evs in pairs:
+        if _lane_of(t) == "agy":
+            c = _agy_claude_cost(evs)
+        else:
             c = _num_cost(t.get("cost"))
-            if c is not None:
-                costs.append(c)
+        if c is not None:
+            costs.append(c)
 
     median_cost = round(statistics.median(costs), 4) if costs else None
     total_cost = round(sum(costs), 4) if costs else None
@@ -268,10 +287,11 @@ def outcomes_by_month(tasks: list[dict],
 
     A task is bucketed by when it landed (its `landed` state event), else by its last
     update. Only graded tasks (see grade.grade) are counted. Cost is the Claude-lane USD
-    cost; a task without cost data is *unknown*, never zero: it is tallied in
-    `cost_unknown` and left out of both the totals and the cost-per-merged-PR division.
-    `cost_per_merged` = spend on landed tasks with known cost / number of those tasks,
-    or None when there are none (rendered as "-")."""
+    cost; a task without per-task USD cost data — agy-lane runs (subscription, not billed
+    per task) and tasks from before usage was recorded — is *unknown*, never zero: it is
+    tallied in `cost_unknown` and left out of both totals and the cost-per-merged-PR
+    division. `cost_per_merged` = spend on landed tasks with known cost / number of those
+    tasks, or None when there are none (rendered as "-")."""
     prev_s, cur_s, nxt_s = _month_bounds(now, tz)
     buckets: dict[str, dict[str, dict]] = {"current": {}, "previous": {}}
     for t, evs in zip(tasks, _events_for(tasks, events), strict=True):
@@ -295,6 +315,9 @@ def outcomes_by_month(tasks: list[dict],
         cell = r["classes"][cls]
         r["total"] += 1
         cell["count"] += 1
+        # agy-lane runs are on the subscription (not billed per task), so they have no
+        # per-task USD cost here and are tallied in `cost_unknown` alongside older
+        # claude-lane tasks that lack recorded cost data.
         c = _num_cost(t.get("cost")) if _lane_of(t) == "claude" else None
         if c is None:
             cell["cost_unknown"] += 1

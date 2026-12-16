@@ -45,11 +45,18 @@ _POST_GRADE_INTERVAL_S = 86400
 # racing it to `gh pr merge` before a mistaken /retry could finish redoing the
 # work from scratch (see 2026-07-27 duplicate-PR-178/180 incident).
 _running: dict[str, asyncio.Task] = {}
-
-# Task ids a human stopped via `cancel()`. A CancelledError only means "stopped by
-# user" when the id is in here; any other cancellation (an SDK/anyio cancel scope
-# leaking out of a finished call, a shutdown) is a coxd error, not a human Stop.
+# Task ids a human stopped via `cancel()` (board Stop). A CancelledError only means
+# "stopped by user" when the id is in here. Any other cancellation is either a coxd
+# shutdown (leave the active state; `_reclaim_orphans` recovers it on restart) or an
+# unexpected cancel while coxd keeps running (an SDK/anyio cancel scope leaking out of
+# a finished call) - see `_record_cancel`.
 _stopped_by_human: set[str] = set()
+_user_stopped = _stopped_by_human  # older name, same set
+_shutting_down: bool = False
+# How long an unexplained cancel waits before it is treated as a coxd error. A real
+# shutdown exits the process well within this, so the timer never fires and the task
+# stays active for `_reclaim_orphans`.
+_UNEXPECTED_CANCEL_GRACE_S = float(os.environ.get("COXD_UNEXPECTED_CANCEL_GRACE_S", "30"))
 
 # reason markers set on orphans at restart so `_runner` knows HOW to recover each
 # (see `_reclaim_orphans`): resume the preserved SDK session, or start fresh.
@@ -70,23 +77,52 @@ def cancel(task_id: str) -> bool:
 
 
 def _record_cancel(task_id: str) -> None:
-    """Park a task whose run was hit by a CancelledError. Call from inside the
-    `except CancelledError` block (it formats the active traceback)."""
-    if task_id in _stopped_by_human:
+    """Classify a CancelledError in a worker task. Call from inside the
+    `except CancelledError` block (it formats the active traceback).
+
+    - Human Stop (`cancel()`): park at needs_human / stopped-by-user.
+    - coxd shutting down: leave the active state; `_reclaim_orphans` recovers it.
+    - Anything else: record the stage and traceback now, leave the state alone, and
+      after `_UNEXPECTED_CANCEL_GRACE_S` (only if coxd is still running) park it at
+      needs_human / coxd-error so triage can retry it.
+    """
+    if not _shutting_down and task_id in _stopped_by_human:
         _stopped_by_human.discard(task_id)
-        # A human hit Stop (see `cancel()`) — distinct from coxd-error so the board
-        # doesn't read this as a crash. Not retryable via /retry from here since real
-        # work may already be committed; /resume is the un-stick.
+        # Not retryable via /retry from here since real work may already be
+        # committed; /resume is the un-stick.
         store.set_state(task_id, "needs_human", "stopped-by-user")
         store.append_event(task_id, "error", {"error": "stopped by user"})
         return
+    _stopped_by_human.discard(task_id)
     t = store.get_task(task_id)
-    store.set_state(task_id, "needs_human", "coxd-error")
-    store.append_event(task_id, "error", {
-        "error": "cancelled unexpectedly (not a human stop)",
-        "stage": (t or {}).get("state"),
+    stage = (t or {}).get("state")
+    store.append_event(task_id, "info", {
+        "note": "interrupted by coxd shutdown" if _shutting_down
+        else ("interrupted by coxd shutdown or an unexpected cancel (not a human stop); "
+              "parks as coxd-error if coxd is still running after the grace period"),
+        "stage": stage,
         "traceback": traceback.format_exc()[-4000:],
     })
+    if _shutting_down:
+        return
+    try:
+        asyncio.get_running_loop().call_later(
+            _UNEXPECTED_CANCEL_GRACE_S, _park_unexpected_cancel, task_id, stage)
+    except RuntimeError:  # no running loop: nothing to wait for
+        _park_unexpected_cancel(task_id, stage)
+
+
+def _park_unexpected_cancel(task_id: str, stage: str | None) -> None:
+    """Grace timer for `_record_cancel`: coxd is still up, so it was not a shutdown."""
+    running = _running.get(task_id)
+    if _shutting_down or (running is not None and not running.done()):
+        return
+    t = store.get_task(task_id)
+    if not t or t.get("state") != stage:  # moved on (resumed, reclaimed, stopped)
+        return
+    store.set_state(task_id, "needs_human", "coxd-error")
+    store.append_event(task_id, "error", {
+        "error": "cancelled unexpectedly (not a human stop)", "stage": stage})
     loop._alert_needs_human(task_id)
 
 
@@ -120,12 +156,18 @@ def _reclaim_orphans() -> None:
                          "resume or close/merge the PR manually to avoid a duplicate",
             })
         elif t.get("session_id"):
+            store.append_event(tid, "info", {
+                "note": f"orphaned-on-restart: was '{t['state']}', re-queuing for auto-resume",
+            })
             store.set_state(tid, "queued", _AUTO_RESUME)
             store.append_event(tid, "info", {
                 "note": f"auto-resume queued after coxd restart (was '{t['state']}', "
                         "session preserved)",
             })
         else:
+            store.append_event(tid, "info", {
+                "note": f"orphaned-on-restart: was '{t['state']}', re-queuing for auto-retry",
+            })
             store.set_state(tid, "queued", _AUTO_RETRY)
             store.append_event(tid, "info", {
                 "note": f"auto-retry queued after coxd restart (was '{t['state']}', "
@@ -146,6 +188,8 @@ async def _run_one(task_id: str, worker_model: str, review_model: str,
         store.set_state(task_id, "needs_human", "coxd-error")
         store.append_event(task_id, "error", {"error": str(e)})
         loop._alert_needs_human(task_id)  # after the error event: it decides hold vs page
+    finally:
+        _user_stopped.discard(task_id)
 
 
 def _latest_resume_note(task_id: str) -> str:
@@ -177,6 +221,8 @@ async def _run_one_resume(task_id: str, worker_model: str, review_model: str,
         store.set_state(task_id, "needs_human", "coxd-error")
         store.append_event(task_id, "error", {"error": str(e)})
         loop._alert_needs_human(task_id)  # after the error event: it decides hold vs page
+    finally:
+        _user_stopped.discard(task_id)
 
 
 def _busy_repos() -> set[str]:
@@ -441,6 +487,8 @@ async def serve(host: str | None = None, port: int = 8791, concurrency: int = 2,
                 worker_model: str | None = None,
                 review_model: str | None = None,
                 worker_effort: str | None = None) -> None:
+    global _shutting_down
+    _shutting_down = False
     _reclaim_orphans()
     factory.set_concurrency(concurrency)
     # Loopback by default (the laptop crew); the NAS container sets COXD_BIND=0.0.0.0
@@ -465,12 +513,15 @@ async def serve(host: str | None = None, port: int = 8791, concurrency: int = 2,
                 store.set_meta("size_backfill_v1")
     except Exception as e:  # noqa: BLE001 - never block or fail startup
         print(f"size backfill failed: {type(e).__name__}")
-    await asyncio.gather(server.serve(),
-                         _runner(concurrency, worker_model, review_model, effort),
-                         _cleanup_loop(concurrency),
-                         _agy_queue_loop(),
-                         _prune_loop(),
-                         _auto_archive_loop(),
-                         _post_grade_loop(),
-                         watchdog.run(),
-                         intake.run())
+    try:
+        await asyncio.gather(server.serve(),
+                             _runner(concurrency, worker_model, review_model, effort),
+                             _cleanup_loop(concurrency),
+                             _agy_queue_loop(),
+                             _prune_loop(),
+                             _auto_archive_loop(),
+                             _post_grade_loop(),
+                             watchdog.run(),
+                             intake.run())
+    finally:
+        _shutting_down = True
