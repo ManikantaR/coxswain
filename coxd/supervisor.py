@@ -478,12 +478,48 @@ async def _auto_archive_loop() -> None:
         await asyncio.sleep(_AUTO_ARCHIVE_INTERVAL_S)
 
 
+def _record_start() -> None:
+    """Count this process start as a restart and say why: a manual in-place restart (the
+    board's /api/restart sets COXD_RESTART_REASON), the crash that preceded it, or a plain
+    start. Best-effort — health bookkeeping never blocks startup."""
+    try:
+        reason = os.environ.pop("COXD_RESTART_REASON", "") or "start"
+        if reason == "start":
+            h = store.health_summary()
+            if h["last_crash_ts"] and h["last_crash_ts"] >= (h["last_restart_ts"] or 0):
+                reason = f"after crash: {h['last_crash_reason']}"
+        store.record_health("restart", reason[:300])
+    except Exception:  # noqa: BLE001
+        pass
+
+
+async def _serve_all(server, concurrency, worker_model, review_model, effort) -> None:
+    """Run every supervisor loop; an unexpected exception is recorded as the last crash
+    reason (type + short message, no secrets) before it propagates."""
+    try:
+        await asyncio.gather(server.serve(),
+                             _runner(concurrency, worker_model, review_model, effort),
+                             _cleanup_loop(concurrency),
+                             _agy_queue_loop(),
+                             _prune_loop(),
+                             _auto_archive_loop(),
+                             _post_grade_loop(),
+                             watchdog.run(),
+                             intake.run())
+    except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException as e:  # noqa: BLE001 - record, then re-raise unchanged
+        store.record_health("crash", f"{type(e).__name__}: {str(e)[:200]}")
+        raise
+
+
 async def serve(host: str | None = None, port: int = 8791, concurrency: int = 2,
                 worker_model: str | None = None,
                 review_model: str | None = None,
                 worker_effort: str | None = None) -> None:
     global _shutting_down
     _shutting_down = False
+    _record_start()
     _reclaim_orphans()
     factory.set_concurrency(concurrency)
     # Loopback by default (the laptop crew); the NAS container sets COXD_BIND=0.0.0.0
@@ -509,14 +545,6 @@ async def serve(host: str | None = None, port: int = 8791, concurrency: int = 2,
     except Exception as e:  # noqa: BLE001 - never block or fail startup
         print(f"size backfill failed: {type(e).__name__}")
     try:
-        await asyncio.gather(server.serve(),
-                             _runner(concurrency, worker_model, review_model, effort),
-                             _cleanup_loop(concurrency),
-                             _agy_queue_loop(),
-                             _prune_loop(),
-                             _auto_archive_loop(),
-                             _post_grade_loop(),
-                             watchdog.run(),
-                             intake.run())
+        await _serve_all(server, concurrency, worker_model, review_model, effort)
     finally:
         _shutting_down = True
