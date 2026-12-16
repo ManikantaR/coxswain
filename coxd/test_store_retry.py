@@ -113,7 +113,8 @@ for ts, kind, d in ((now - 100, "restart", "start"), (now - 3 * 86400, "restart"
 s = store.health_summary(now=now)
 check("restarts 24h", s["restarts_24h"] == 1)
 check("restarts 7d", s["restarts_7d"] == 2)
-check("last restart + reason", s["last_restart_ts"] == now - 100 and s["last_restart_reason"] == "start")
+check("last restart + reason",
+      s["last_restart_ts"] == now - 100 and s["last_restart_reason"] == "start")
 check("lock waits window", s["lock_waits_24h"] == 1)
 check("give-ups window", s["lock_giveups_24h"] == 1)
 check("last crash reason", s["last_crash_reason"] == "ValueError: x")

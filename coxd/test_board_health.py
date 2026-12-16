@@ -47,8 +47,10 @@ store.record_health("crash", "RuntimeError: boom")
 d = client.get("/api/health").json()
 check("give-up turns warn on", d["lock_giveups_24h"] == 1 and d["warn"] is True)
 check("last crash reason exposed", d["last_crash_reason"] == "RuntimeError: boom")
-check("factory payload carries health", client.get("/api/factory").json()["health"]["warn"] is True)
-check("old give-ups age out", store.health_summary(now=time.time() + 2 * 86400)["lock_giveups_24h"] == 0)
+check("factory payload carries health",
+      client.get("/api/factory").json()["health"]["warn"] is True)
+later = store.health_summary(now=time.time() + 2 * 86400)
+check("old give-ups age out", later["lock_giveups_24h"] == 0)
 
 html = client.get("/").text
 check("panel markup present", "Orchestrator health" in html and 'id=shealth' in html

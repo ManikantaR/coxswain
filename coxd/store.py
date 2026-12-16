@@ -216,7 +216,8 @@ def health_summary(now: float | None = None) -> dict:
                 return c.execute("SELECT COUNT(*) FROM health_events WHERE kind=? AND ts>=? "
                                  "AND ts<=?", (kind, since, now)).fetchone()[0]
             out["restarts_24h"], out["restarts_7d"] = n("restart", d1), n("restart", d7)
-            out["lock_waits_24h"], out["lock_giveups_24h"] = n("lock_wait", d1), n("lock_giveup", d1)
+            out["lock_waits_24h"] = n("lock_wait", d1)
+            out["lock_giveups_24h"] = n("lock_giveup", d1)
             for kind, k in (("restart", "last_restart"), ("crash", "last_crash")):
                 r = c.execute("SELECT ts, detail FROM health_events WHERE kind=? AND ts<=? "
                               "ORDER BY ts DESC LIMIT 1", (kind, now)).fetchone()
