@@ -33,8 +33,9 @@ _SCHEMA_READY: set[tuple[str, int]] = set()  # (db path, inode) already set up i
 # Under heavy host load a write can hit "database is locked". Each connection waits up to
 # BUSY_MS inside sqlite; writes additionally retry (bounded, with jitter) so a lock wait
 # never crashes the process or fails a task. Module-level so tests can shrink them.
-BUSY_MS = int(os.environ.get("COXD_DB_BUSY_MS", "2000"))
-RETRY_TRIES = 5            # total attempts per write
+BUSY_MS = int(os.environ.get("COXD_DB_BUSY_MS", "30000"))
+RETRY_TRIES = 5            # minimum attempts per write
+RETRY_BUDGET_S = 60.0      # ...and keep retrying until at least this long has passed
 RETRY_BASE_S = 0.25        # backoff: base * 2**n (+ jitter), capped at RETRY_MAX_S
 RETRY_MAX_S = 2.0
 HEALTH_KEEP_DAYS = 30
@@ -49,20 +50,23 @@ def _is_locked(e: BaseException) -> bool:
 
 def _retry_locked(fn):
     """Run fn(); on a sqlite 'locked'/'busy' error count a lock wait, back off with jitter
-    and retry up to RETRY_TRIES attempts. Any other error is raised at once. After the last
-    attempt record a give-up and re-raise the lock error."""
-    for attempt in range(RETRY_TRIES):
+    and retry — at least RETRY_TRIES attempts and at least RETRY_BUDGET_S seconds in total.
+    Any other error is raised at once. Past both limits record a give-up and re-raise."""
+    start = time.monotonic()
+    attempt = 0
+    while True:
         try:
             result = fn()
         except sqlite3.OperationalError as e:
             if not _is_locked(e):
                 raise
             record_health("lock_wait", str(e)[:100])
-            if attempt == RETRY_TRIES - 1:
+            if attempt >= RETRY_TRIES - 1 and time.monotonic() - start >= RETRY_BUDGET_S:
                 record_health("lock_giveup", str(e)[:100])
                 raise
-            delay = min(RETRY_MAX_S, RETRY_BASE_S * (2 ** attempt))
+            delay = min(RETRY_MAX_S, RETRY_BASE_S * (2 ** min(attempt, 10)))
             time.sleep(delay * (0.5 + random.random() / 2))
+            attempt += 1
             continue
         if attempt:
             _flush_health()  # the lock just cleared: land any counts that could not be written

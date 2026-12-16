@@ -14,6 +14,8 @@ os.environ["COXD_HOME"] = tempfile.mkdtemp(prefix="coxd-board-health-")
 os.environ.pop("COXD_OWNER_USER", None)
 os.environ.pop("COXD_PROXY_SECRET", None)
 
+import sqlite3  # noqa: E402
+
 import board  # noqa: E402
 import store  # noqa: E402
 from starlette.testclient import TestClient  # noqa: E402
@@ -51,6 +53,24 @@ check("factory payload carries health",
       client.get("/api/factory").json()["health"]["warn"] is True)
 later = store.health_summary(now=time.time() + 2 * 86400)
 check("old give-ups age out", later["lock_giveups_24h"] == 0)
+
+# A write that outlasts the (shrunken) retry budget gives up; the panel shows it.
+store.create_task("task-test-1", "repo-test", "brief", "/tmp/wt")
+store.BUSY_MS, store.RETRY_TRIES, store.RETRY_BUDGET_S = 100, 2, 0.3
+store.RETRY_BASE_S = store.RETRY_MAX_S = 0.05
+before = client.get("/api/health").json()["lock_giveups_24h"]
+holder = sqlite3.connect(store.db_path(), timeout=0)
+holder.execute("BEGIN IMMEDIATE")
+try:
+    store.set_state("task-test-1", "working", "x")
+    raised = False
+except sqlite3.OperationalError:
+    raised = True
+holder.rollback()
+holder.close()
+d = client.get("/api/health").json()
+check("write past the budget raises", raised)
+check("give-up counted on /api/health", d["lock_giveups_24h"] == before + 1 and d["warn"])
 
 html = client.get("/").text
 check("panel markup present", "Orchestrator health" in html and 'id=shealth' in html

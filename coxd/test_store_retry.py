@@ -46,6 +46,7 @@ store.create_task("task-test-1", "repo-test", "brief", "/tmp/wt")
 store.BUSY_MS = 300           # each attempt waits 0.3 s inside sqlite
 store.RETRY_BASE_S = 0.1
 store.RETRY_MAX_S = 0.4
+store.RETRY_BUDGET_S = 0.0   # tries alone bound the test
 
 # 1. Lock held ~2.5 s by another connection: the write waits, then succeeds, no exception.
 t = hold_lock(2.5)
@@ -79,6 +80,16 @@ check("gives up with OperationalError when lock outlasts retries", gave_up)
 check("give-up counted", store.health_summary()["lock_giveups_24h"] == 1)
 check("state unchanged after give-up", store.get_task("task-test-1")["state"] == "working")
 store.RETRY_TRIES = 5
+
+# 2b. Budget: even with few tries, retrying continues until RETRY_BUDGET_S has passed.
+store.RETRY_TRIES = 1
+store.RETRY_BUDGET_S = 1.5
+t = hold_lock(1.0)
+store.set_state("task-test-1", "working", "budget")
+t.join()
+check("retry budget outlasts the try count", store.get_task("task-test-1")["reason"] == "budget")
+store.RETRY_TRIES = 5
+store.RETRY_BUDGET_S = 0.0
 
 # 3. Non-lock OperationalError is not retried.
 calls = []
