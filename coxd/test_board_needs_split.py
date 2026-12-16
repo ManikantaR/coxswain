@@ -182,7 +182,7 @@ def test_board_needs_split() -> None:
     store.set_state("split-test-7", "working")
     _set_all_event_ts("split-test-7", now - 60)
 
-    # 8. Non-needs_human pr_ready task -> needs_kind None, counts in needs_owner
+    # 8. Non-needs_human pr_ready task -> needs_kind None, not in needs_you (own "ready" group)
     store.create_task("split-test-8", "repo-test", "brief", "/tmp/wt-8")
     store.set_state("split-test-8", "pr_ready")
     _set_all_event_ts("split-test-8", now - 60)
@@ -239,7 +239,7 @@ def test_board_needs_split() -> None:
     )
     check(
         "pr_ready task -> needs_kind is None and retry_in_s is None",
-        r8["needs_kind"] is None and r8["retry_in_s"] is None and r8["needs_you"] is True,
+        r8["needs_kind"] is None and r8["retry_in_s"] is None and r8["needs_you"] is False,
     )
 
     p_all = _payload_at(now, show_archived=True)
@@ -251,8 +251,8 @@ def test_board_needs_split() -> None:
 
     # Header counts:
     # auto-retry: split-test-1, split-test-2 => 2
-    # needs_owner: split-test-3, split-test-4, split-test-5, split-test-6, split-test-8 => 5
-    # needs_you: 7
+    # needs_owner: split-test-3, split-test-4, split-test-5, split-test-6 => 4
+    # needs_you: 6
     auto_retry_rows = sum(1 for r in p["tasks"] if r["needs_kind"] == "auto-retry")
     owner_rows = sum(
         1 for r in p["tasks"] if r["needs_you"] and r["needs_kind"] != "auto-retry"
@@ -262,23 +262,21 @@ def test_board_needs_split() -> None:
         p["retrying_soon"] == auto_retry_rows == 2,
     )
     check(
-        "needs_owner matches non-auto-retry needs_you rows including pr_ready (5)",
-        p["needs_owner"] == owner_rows == 5,
+        "needs_owner matches non-auto-retry needs_you rows (4)",
+        p["needs_owner"] == owner_rows == 4,
     )
     check(
         "needs_owner + retrying_soon == needs_you",
-        p["needs_owner"] + p["retrying_soon"] == p["needs_you"] == 7,
+        p["needs_owner"] + p["retrying_soon"] == p["needs_you"] == 6,
     )
 
     # HTML checks via TestClient
     client = TestClient(board.app, base_url="http://localhost:8791")
     html_resp = client.get("/")
     check(
-        "GET / contains Needs you:, Retrying soon:, id=pr, and Auto-retry in",
+        "GET / contains the status strip and Auto-retry in",
         html_resp.status_code == 200
-        and "Needs you:" in html_resp.text
-        and "Retrying soon:" in html_resp.text
-        and "id=pr" in html_resp.text
+        and "id=sstrip" in html_resp.text
         and "Auto-retry in" in html_resp.text,
     )
 
