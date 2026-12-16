@@ -27,6 +27,7 @@ import agycompare
 import agyusage
 import autoarchive
 import automerge
+import ci_backpressure
 import ci_parity
 import decisions
 import factory
@@ -747,6 +748,9 @@ def _tasks_payload(show_archived: bool = False) -> dict:
     levels: dict[str, str] = {}  # one registry read per repo per poll
     budgets: dict[str, float] = {}  # one registry read per repo per poll
     parity: dict[str, dict | None] = {}  # gate-vs-CI check, once per repo per poll
+    ci_holds = ci_backpressure.all_holds()  # in-memory; no gh call
+    hold_by_slug = {h["slug"]: h for h in ci_holds}
+    hold_by_repo: dict[str, dict | None] = {}  # one slug lookup per repo per poll
     q_rows = [r for r in _agy_queue_cached() if r.get("files")]
     q_by_id = {r["id"]: r for r in q_rows}
     with timing_mod.timed("payload.events", quiet=True):
@@ -828,10 +832,22 @@ def _tasks_payload(show_archived: bool = False) -> dict:
             needs_kind = "auto-retry" if retry_s is not None else "owner"
         else:
             needs_kind = None
+        ci_hold = None
+        if hold_by_slug and not arch and (
+                t["state"] == "queued" or ci_backpressure.is_waiting(t["id"])):
+            if t["repo"] not in hold_by_repo:
+                try:
+                    hold_by_repo[t["repo"]] = hold_by_slug.get(
+                        ci_backpressure.slug_for(t.get("repo_path")) or "")
+                except Exception:  # noqa: BLE001 - display-only; fail open
+                    hold_by_repo[t["repo"]] = None
+            held = hold_by_repo[t["repo"]]
+            ci_hold = held["text"] if held else None
         rows.append({
             "id": t["id"], "title": task_title(t), "repo": t["repo"],
             "state": t["state"], "reason": t["reason"],
-            "status_text": _status_text(t, last_status, evs),
+            "status_text": ci_hold or _status_text(t, last_status, evs),
+            "ci_hold": ci_hold,
             "cost": t["cost"], "budget": budget,
             "ci_parity": (lambda p: None if not p or p["ok"] else p)(parity[t["repo"]]),
             "over_budget": scorecard.over_budget(t["cost"], budget),
@@ -896,7 +912,7 @@ def _tasks_payload(show_archived: bool = False) -> dict:
     with timing_mod.timed("payload.spend", quiet=True):
         spend_now = spend.status()  # cost_ledger: the one authoritative month total
     t_agg = time.perf_counter()
-    out = {"tasks": rows, "stages": STAGES,
+    out = {"tasks": rows, "stages": STAGES, "ci_holds": ci_holds,
             "agy_queue": _agy_queue_view(q_rows),
             "tz": tz,
             "needs_you": sum(r["needs_you"] for r in rows),
@@ -1342,9 +1358,22 @@ async def api_repos(_: Request) -> JSONResponse:
     return JSONResponse({"repos": repos.list_repos()})
 
 
+def _ci_payload(get_ci) -> dict:
+    """The cached CI payload with each repo's back-pressure hold attached (`hold`)."""
+    payload = get_ci()
+    holds = {h["slug"]: h for h in ci_backpressure.all_holds()}
+    repos_list = payload.get("repos") if isinstance(payload, dict) else None
+    if not isinstance(repos_list, list):
+        return payload
+    # Copy: the cached payload is shared and must not be mutated from the request thread.
+    return {**payload, "repos": [
+        {**r, "hold": holds[r["slug"]]} if isinstance(r, dict) and r.get("slug") in holds else r
+        for r in repos_list]}
+
+
 async def api_ci(_: Request) -> JSONResponse:
     import ci_view
-    return JSONResponse(await asyncio.to_thread(ci_view.get_ci))
+    return JSONResponse(await asyncio.to_thread(_ci_payload, ci_view.get_ci))
 
 
 async def api_issues(req: Request) -> JSONResponse:
@@ -1917,7 +1946,7 @@ function applyFilters(tasks,f){const sk=t=>typeof statusKey==='function'?statusK
 function filterCounts(tasks,f){const vis=tasks.filter(t=>f.archived||!t.archived),ln=t=>t.lane==='agy'?'agy':'claude',inR=t=>!f.repos.length||f.repos.includes(t.repo),inL=t=>f.lane==='all'||ln(t)===f.lane,sk=t=>typeof statusKey==='function'?statusKey(t):(t.archived?null:t.state==='waiting_quota'?'quota':t.state==='pr_ready'?'ready':t.state==='waiting_agy'?'agy':t.state==='needs_human'||t.state==='needs_choice'||t.needs_you?'needs':t.state==='queued'?'queued':t.active||['planning','provisioning','working','gating','fixing','reviewing','shipping','ci-watching'].includes(t.state)?'running':null),inS=t=>!f.status||(f.status==='stalled'?(!t.archived&&!!t.stalled):sk(t)===f.status);const lane={all:0,claude:0,agy:0},repos={},status={running:0,queued:0,needs:0,ready:0,agy:0,quota:0,stalled:0};for(const t of vis){if(inR(t)){lane.all++;lane[ln(t)]++}if(inL(t)&&t.repo)repos[t.repo]=(repos[t.repo]||0)+1;if(inR(t)&&inL(t)){const k=sk(t);if(k&&k in status)status[k]++;if(!t.archived&&t.stalled)status.stalled++}}return{total:vis.length,shown:vis.filter(t=>inR(t)&&inL(t)&&inS(t)).length,lane,repos,status,needs_you:vis.filter(t=>t.needs_you).length,needs_owner:vis.filter(t=>t.needs_you&&t.needs_kind!=='auto-retry').length,retrying_soon:vis.filter(t=>t.needs_kind==='auto-retry').length,active:vis.filter(t=>t.active).length,stalled:vis.filter(t=>t.stalled).length}}
 function parseFilters(search){const p=new URLSearchParams(search||''),l=p.get('lane'),st=p.get('status');return{lane:l==='claude'||l==='agy'?l:'all',repos:Array.from(new Set((p.get('repo')||'').split(',').map(x=>x.trim()).filter(Boolean))),archived:p.get('archived')==='1',status:['running','queued','needs','ready','agy','quota','stalled'].includes(st)?st:null}}
 function buildQuery(f){const q=[];if(f.lane&&f.lane!=='all')q.push('lane='+encodeURIComponent(f.lane));if(f.repos&&f.repos.length)q.push('repo='+f.repos.map(encodeURIComponent).join(','));if(f.status&&['running','queued','needs','ready','agy','quota','stalled'].includes(f.status))q.push('status='+encodeURIComponent(f.status));if(f.archived)q.push('archived=1');return q.length?'?'+q.join('&'):''}
-function cardKey(t){return JSON.stringify([t.title,t.status_text,t.issue_num,(typeof expanded!=='undefined'&&expanded.has(t.id)),t.lane,t.agy_pickup,t.claude_split,t.claude_total,t.auto_fixed,t.waiting_since&&Math.floor(Date.now()/60000),t.agy_status&&[t.agy_status.ts,Math.floor(Date.now()/10000)],t.state,t.reason,t.archived,t.archived_at,t.archive_kind,t.cost,t.over_budget,t.outcome,t.plan_cost,t.plan_md&&t.plan_md.length,t.models,t.last,t.issue_url,t.resume_at,t.agy_round,t.quota_wait_at,t.timing&&[t.timing.started_at,t.timing.queued_at,t.timing.finished_at,t.timing.in_progress,t.timing.review_rounds,Math.floor((t.timing.paused_quota_s||0)/60)],t.agy_cmd,t.agy_wait,t.agy_usage,t.needs_you,t.choice,t.pr_url,t.deployable,t.merged_at,t.deployed_at,t.last_deploy_at,t.auto_archive_at,(t.state==='landed'&&!t.archived?Math.floor(Date.now()/60000):0),(typeof AA_HOURS!=='undefined'?AA_HOURS:null),t.approve_auto,t.automerge_at,t.archivable,t.resumable,t.stage,t.stages,t.active,t.stalled,t.idle_minutes,t.needs_kind,t.retry_in_s!=null?(t.retry_in_s>=60?Math.round(t.retry_in_s/60):t.retry_in_s):null,t.budget,t.repo])}
+function cardKey(t){return JSON.stringify([t.title,t.status_text,t.ci_hold,t.issue_num,(typeof expanded!=='undefined'&&expanded.has(t.id)),t.lane,t.agy_pickup,t.claude_split,t.claude_total,t.auto_fixed,t.waiting_since&&Math.floor(Date.now()/60000),t.agy_status&&[t.agy_status.ts,Math.floor(Date.now()/10000)],t.state,t.reason,t.archived,t.archived_at,t.archive_kind,t.cost,t.over_budget,t.outcome,t.plan_cost,t.plan_md&&t.plan_md.length,t.models,t.last,t.issue_url,t.resume_at,t.agy_round,t.quota_wait_at,t.timing&&[t.timing.started_at,t.timing.queued_at,t.timing.finished_at,t.timing.in_progress,t.timing.review_rounds,Math.floor((t.timing.paused_quota_s||0)/60)],t.agy_cmd,t.agy_wait,t.agy_usage,t.needs_you,t.choice,t.pr_url,t.deployable,t.merged_at,t.deployed_at,t.last_deploy_at,t.auto_archive_at,(t.state==='landed'&&!t.archived?Math.floor(Date.now()/60000):0),(typeof AA_HOURS!=='undefined'?AA_HOURS:null),t.approve_auto,t.automerge_at,t.archivable,t.resumable,t.stage,t.stages,t.active,t.stalled,t.idle_minutes,t.needs_kind,t.retry_in_s!=null?(t.retry_in_s>=60?Math.round(t.retry_in_s/60):t.retry_in_s):null,t.budget,t.repo])}
 function cardBusy(el){const a=document.activeElement;if(a&&el.contains(a)){const n=String(a.tagName||'').toUpperCase();if(n==='INPUT'||n==='TEXTAREA'||n==='SELECT'||a.isContentEditable)return true}const rn=el.querySelector('.rsnote');if(rn&&String(rn.value||'')!=='')return true;const sc=el.querySelector('.spconf');if(sc&&!sc.hidden)return true;if(el.querySelector('.ovm:not([hidden])'))return true;return !!(el.querySelector('.agyb[data-copied]')||el.querySelector('.cidb[data-copied]'))}
 // Inbox view (issue #176): one first-match-wins group per task. pr_ready and waiting_agy
 // get their own labelled groups; needs_you is needs_human and needs_choice ('needs').
@@ -2014,7 +2043,7 @@ function renderFactory(f){if(!f)return;FACTORY_PAUSED=!!f.paused;document.getEle
 function agyChoiceHtml(c){const chips=c.findings.map(f=>'<li><span class="chip sev-'+esc(f.severity)+'">'+esc(f.severity)+'</span> '+esc(f.summary)+(f.file?' <code>'+esc(f.file)+(f.line?':'+esc(String(f.line)):'')+'</code>':'')+'</li>').join('');const dis=c.capped?' disabled title="'+esc(c.cap_reason||'')+'"':'';const cost=c.claude_cost!=null?'uses Claude quota, about $'+c.claude_cost.toFixed(2)+' last time':'uses Claude quota';return '<div class=agychoice><b>Review findings</b> (round '+c.round+')<ul>'+(chips||'<li>none listed</li>')+'</ul><div class=retryrow>'+(c.send_enabled?'<button class=agyc data-choice=send'+dis+'>Send to agy<br><small>you run agy-next again</small></button>':'')+'<button class=agyc data-choice=claude'+dis+'>Let Claude fix<br><small>'+esc(cost)+'</small></button></div>'+(c.capped?'<div class=meta>'+esc(c.cap_reason)+'</div>':'')+(c.send_enabled?'':'<div class=meta>agy gets only the reviewed plan; fixes are done by Claude</div>')+'</div>'}
 function render(s){LAST=s;const all=s.tasks;if(all.length&&showArchived){const have=new Set(all.map(t=>t.repo));let dropped=false;for(const r of Array.from(REPOS))if(!have.has(r)){REPOS.delete(r);dropped=true}if(dropped)syncUrl()}const F=curF(),C=filterCounts(all,F);s=Object.assign({},s,{tasks:applyFilters(all,F),needs_you:C.needs_you,needs_owner:C.needs_owner,retrying_soon:C.retrying_soon,active:C.active,stalled:C.stalled});GOT=true;clearTimeout(offT);{const sp=s.spend,sl=document.getElementById('spline');if(sp){sl.hidden=false;sl.classList.toggle('over',!!sp.banner);sl.textContent='$'+sp.mtd.toFixed(2)+' this month'+(sp.banner&&sp.limit!=null?' · over $'+String(+Number(sp.limit).toFixed(2))+' alert':'')+' ›'}else{sl.hidden=true}}STAGES=s.stages||STAGES;renderFactory(s.factory);renderSpend(s.model_spend,s.phase_bars,s.cost_trend,s.agy_spend);document.getElementById('spdet').hidden=document.getElementById('mspend').hidden;renderScorecard(s.scorecard);renderOutcomes(s.outcomes);renderAgyCompare(s.agy_compare);renderNextUp(nextUpRest(s.agy_queue,s.tasks));{const pd=document.getElementById('spii'),q=s.pii;if(q){pd.textContent=q.text;pd.style.color=q.level==='ok'?'':(q.level==='due'?'#e0b040':'#e07070')}else{pd.textContent='—';pd.style.color=''}}{if(s.tz)TZ=s.tz;const n=s.intake,el=document.getElementById('sintake');if(n&&n.at){const k=Number(n.taken)||0;el.textContent='Last checked '+fmt({hour:'numeric',minute:'2-digit',hourCycle:'h12'},n.at)+' · took '+k+' issue'+(k===1?'':'s')+(n.blocked?' · blocked ('+n.blocked+')':'')}else{el.textContent='not checked yet'}}renderStrip(C,F);setTabBadge('inbox',C.needs_owner);setTabBadge('archived',s.archived);document.querySelector('#pa b').textContent=s.active;
 renderFilters(C,F,s);
-if(s.tz)TZ=s.tz;if(s.auto_archive_hours!=null)AA_HOURS=s.auto_archive_hours;const rk=LANE+'|'+(STATUS||'')+'|'+Array.from(REPOS).sort().join(',');const k=JSON.stringify(s.tasks.map(t=>[rk,t.id,t.title,t.status_text,t.issue_num,expanded.has(t.id),t.archived,t.plan_cost,t.timing&&[t.timing.started_at,t.timing.queued_at,t.timing.finished_at,t.timing.in_progress,t.timing.review_rounds,Math.floor((t.timing.paused_quota_s||0)/60)],t.lane,t.agy_pickup,t.claude_split,t.claude_total,t.waiting_since&&Math.floor(Date.now()/60000),t.agy_status&&[t.agy_status.ts,Math.floor(Date.now()/10000)],t.state,t.reason,t.cost,t.over_budget,t.outcome,t.plan_md&&t.plan_md.length,t.models,t.last,t.issue_url,t.resume_at,t.agy_round,t.quota_wait_at,t.agy_cmd,t.agy_wait,t.agy_usage,t.automerge_at,inboxGroup(t),s.agy_queue,t.pr_url,t.deployable,t.merged_at,t.deployed_at,t.last_deploy_at,t.auto_archive_at,(t.state==='landed'&&!t.archived?Math.floor(Date.now()/60000):0),s.auto_archive_hours,t.archived_at,t.archive_kind,t.stalled,t.idle_minutes,t.needs_kind,t.retry_in_s!=null?(t.retry_in_s>=60?Math.round(t.retry_in_s/60):t.retry_in_s):null,recentAll]));if(k===sig){for(const id of open){const el=document.querySelector('.card[data-id="'+CSS.escape(id)+'"] .feed');if(el)loadFeed(id,el)}return}sig=k;
+if(s.tz)TZ=s.tz;if(s.auto_archive_hours!=null)AA_HOURS=s.auto_archive_hours;const rk=LANE+'|'+(STATUS||'')+'|'+Array.from(REPOS).sort().join(',');const k=JSON.stringify(s.tasks.map(t=>[rk,t.id,t.title,t.status_text,t.ci_hold,t.issue_num,expanded.has(t.id),t.archived,t.plan_cost,t.timing&&[t.timing.started_at,t.timing.queued_at,t.timing.finished_at,t.timing.in_progress,t.timing.review_rounds,Math.floor((t.timing.paused_quota_s||0)/60)],t.lane,t.agy_pickup,t.claude_split,t.claude_total,t.waiting_since&&Math.floor(Date.now()/60000),t.agy_status&&[t.agy_status.ts,Math.floor(Date.now()/10000)],t.state,t.reason,t.cost,t.over_budget,t.outcome,t.plan_md&&t.plan_md.length,t.models,t.last,t.issue_url,t.resume_at,t.agy_round,t.quota_wait_at,t.agy_cmd,t.agy_wait,t.agy_usage,t.automerge_at,inboxGroup(t),s.agy_queue,t.pr_url,t.deployable,t.merged_at,t.deployed_at,t.last_deploy_at,t.auto_archive_at,(t.state==='landed'&&!t.archived?Math.floor(Date.now()/60000):0),s.auto_archive_hours,t.archived_at,t.archive_kind,t.stalled,t.idle_minutes,t.needs_kind,t.retry_in_s!=null?(t.retry_in_s>=60?Math.round(t.retry_in_s/60):t.retry_in_s):null,recentAll]));if(k===sig){for(const id of open){const el=document.querySelector('.card[data-id="'+CSS.escape(id)+'"] .feed');if(el)loadFeed(id,el)}return}sig=k;
 const changed=new Set();for(const t of s.tasks){if(prevState.has(t.id)&&prevState.get(t.id)!==t.state)changed.add(t.id);prevState.set(t.id,t.state)}
 const b=document.getElementById('board');if(!s.tasks.length){cardKeys.clear();if(C.total===0){b.innerHTML='<div class=empty>No tasks yet.</div>'}else{b.innerHTML='<div class=empty>No tasks match these filters <button id=clr type=button>Clear</button></div>';document.getElementById('clr').onclick=clearFilters}return}const cards=[];for(const t of s.tasks){let h='';
 const issueNum=t.issue_num!=null?t.issue_num:(t.issue_url?t.issue_url.split('/').pop():null);
@@ -2052,7 +2081,7 @@ h+='<div class="card'+(t.needs_you?' needs':'')+(changed.has(t.id)?' flash':'')+
 '<div class=meta>'+metaParts+'</div>'+
 (t.stalled?'<div class=meta><span class="chip warn">No activity for '+esc(fmtIdle(t.idle_minutes))+'</span></div>':'')+
 compactPipe(t.stage,t.stages)+
-(stxt?'<div class=stxt>'+esc(stxt)+'</div>':'')+
+(t.ci_hold?'<div class="stxt cihold" style="color:var(--warn,#b8860b)">'+esc(t.ci_hold)+'</div>':(stxt?'<div class=stxt>'+esc(stxt)+'</div>':''))+
 prim+
 '<div class=cdet'+(isExp?'':' hidden')+'>'+
 vpipe(t.stage,t.models,t.stages,t.agy_round?{1:'round '+t.agy_round}:null,t.lane==='claude'&&!!t.stages)+
@@ -2199,6 +2228,7 @@ for(const repo of rs){const st=repo.verdict&&repo.verdict.state;const hasQ=Array
 for(const repo of fullRepos){const sum=repo.summary||{};const slugOk=typeof repo.slug==='string'&&/^[\\w.-]+\\/[\\w.-]+$/.test(repo.slug);
 const hdr=slugOk?ciLink('https://github.com/'+repo.slug+'/actions',repo.slug):esc(repo.slug);
 h+='<div class=card><div class=row style="flex-wrap:wrap">'+ciVerdictPill(repo.verdict)+'<b>'+hdr+'</b>'+(!repo.runners_visible?'<span class=pill>runners not visible</span>':repo.hosted?'<span class=pill>GitHub-hosted</span>':'')+'</div>';
+if(repo.hold&&repo.hold.text){h+='<div class="cinote cihold">'+esc(repo.hold.text)+'</div>'}
 if(repo.verdict&&repo.verdict.reason){h+='<div class=meta style="margin-top:4px">'+esc(repo.verdict.reason)+'</div>'}
 if(repo.ci_note){h+='<div class=cinote>'+esc(repo.ci_note)+'</div>'}
 if(Array.isArray(repo.quarantine_expired)){for(const q of repo.quarantine_expired){h+='<div class=cinote>Quarantine expired '+esc(String(q.expiry))+': '+esc(String(q.test_id))+' - fix the test or remove the entry via a reviewed PR</div>'}}

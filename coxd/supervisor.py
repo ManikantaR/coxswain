@@ -18,6 +18,7 @@ import agy_handoff
 import autoarchive
 import automerge
 import board
+import ci_backpressure
 import factory
 import intake
 import landed
@@ -263,6 +264,8 @@ def _auto_retry_scan(worker_model: str, review_model: str, effort: str,
             break  # respect the concurrency cap; retry on a later pass
         if t["state"] != "needs_human" or tid in _running or store.is_archived(t):
             continue
+        if ci_backpressure.is_held(t.get("repo_path")):
+            continue  # repo's CI queue is deep: retry on a later pass
         if t.get("repo") in busy:
             continue  # same repo already has a running task; retry on a later pass
         if not triage.due(t, now):
@@ -348,6 +351,7 @@ async def _runner(concurrency: int, worker_model: str, review_model: str,
             busy = _busy_repos()
             global _last_started_repo
             capped: dict[str | None, bool] = {}  # one cap check per repo per tick
+            ci_held: dict[str | None, bool] = {}  # one CI back-pressure check per repo per tick
             for t in fair_order(store.queued_tasks(), _last_started_repo):
                 if len(_running) >= concurrency:
                     break
@@ -375,6 +379,10 @@ async def _runner(concurrency: int, worker_model: str, review_model: str,
                     capped[t.get("repo")] = _over_cap(t.get("repo"))
                 if capped[t.get("repo")]:
                     continue  # over its daily cost cap: waits for tomorrow, others run
+                if t.get("repo") not in ci_held:
+                    ci_held[t.get("repo")] = ci_backpressure.is_held(t.get("repo_path"))
+                if ci_held[t.get("repo")]:
+                    continue  # repo's CI queue is deep: waits, other repos still run
                 _claim = "fixing" if (
                     (t.get("reason") == board.HUMAN_RESUME and t.get("session_id"))
                     or (t.get("reason") in (_AUTO_RESUME, quota.QUOTA_RESUME)
@@ -403,6 +411,16 @@ async def _runner(concurrency: int, worker_model: str, review_model: str,
                         _run_one(t["id"], worker_model, review_model, effort))
         _auto_retry_scan(worker_model, review_model, effort, concurrency=concurrency)
         await asyncio.sleep(1)
+
+
+async def _ci_hold_loop(interval_s: float = 60) -> None:
+    """Keep the per-repo CI back-pressure state fresh (read-only against GitHub)."""
+    while True:
+        try:
+            await asyncio.to_thread(ci_backpressure.refresh)
+        except Exception as e:  # noqa: BLE001 - a gh/board hiccup must not kill the loop
+            print(f"ci hold refresh failed: {type(e).__name__}")
+        await asyncio.sleep(interval_s)
 
 
 async def _cleanup_loop(concurrency: int = 2) -> None:
@@ -513,6 +531,7 @@ async def serve(host: str | None = None, port: int = 8791, concurrency: int = 2,
                              _runner(concurrency, worker_model, review_model, effort),
                              _cleanup_loop(concurrency),
                              _agy_queue_loop(),
+                             _ci_hold_loop(),
                              _prune_loop(),
                              _auto_archive_loop(),
                              _post_grade_loop(),

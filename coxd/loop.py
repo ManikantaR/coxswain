@@ -17,6 +17,7 @@ from pathlib import Path
 
 import agy_handoff
 import autofix
+import ci_backpressure
 import evidence
 import gate
 import lane
@@ -580,8 +581,28 @@ async def _gate_review_ship(task_id: str, wt: Path, repo: str, entry: dict,
     return await _ship_tail(task_id, wt, emit)
 
 
+_CI_HOLD_POLL_S = 30
+
+
+async def _await_ci_release(task_id: str, repo_path: str, emit) -> None:
+    """CI back-pressure: park before the push / PR while the repo's CI queue is deep
+    (more PRs would only deepen it). Tasks already in CI are unaffected; nothing is
+    cancelled or rerun. Cancellation (board stop) interrupts the sleep."""
+    if not ci_backpressure.is_held(repo_path):
+        return
+    emit("ci-hold", {"reason": "ci-queue-deep"})
+    ci_backpressure.mark_waiting(task_id, True)
+    try:
+        while ci_backpressure.is_held(repo_path):
+            await asyncio.sleep(_CI_HOLD_POLL_S)
+    finally:
+        ci_backpressure.mark_waiting(task_id, False)
+    emit("ci-hold-release", {})
+
+
 async def _ship_tail(task_id: str, wt: Path, emit) -> str:
     t = store.get_task(task_id)
+    await _await_ci_release(task_id, t["repo_path"], emit)
     # --- ship: control plane pushes + opens the PR (workers can't) ----------
     store.set_state(task_id, "shipping")
     import ship
