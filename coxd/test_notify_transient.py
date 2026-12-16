@@ -192,7 +192,7 @@ def test_error_result_text_groups_login() -> None:
     calls, rec = _recorder()
     with _patch(loop, "_now", lambda: 6_000_000.0), \
             _patch(loop.notify, "notify_async", rec):
-        for i, (reason, kind) in enumerate((("worker-error", "wr"), ("review-error", "r")), 1):
+        for i, reason in enumerate(("worker-error", "review-error"), 1):
             tid = f"task-test-errres-{i}"
             _task(tid)
             store.set_state(tid, "working")
