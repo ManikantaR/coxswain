@@ -276,8 +276,21 @@ def mark_waiting(task_id: str, waiting: bool) -> None:
 
 
 def is_waiting(task_id: str) -> bool:
+    """True only while the task is still parked at the hold. The mark is self-healing: a
+    stop, archive, retry or any other state change drops it."""
     with _LOCK:
-        return task_id in _WAITING
+        if task_id not in _WAITING:
+            return False
+    try:
+        import store
+        t = store.get_task(task_id)
+        parked = bool(t) and t.get("state") == "queued" and t.get("reason") == CI_HOLD_RESUME \
+            and not store.is_archived(t)
+    except Exception:  # noqa: BLE001
+        parked = True
+    if not parked:
+        mark_waiting(task_id, False)
+    return parked
 
 
 def is_held(repo_path_or_slug: str | None) -> bool:

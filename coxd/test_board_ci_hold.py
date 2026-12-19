@@ -47,7 +47,7 @@ def test_task_rows_and_ci_holds():
 
 def test_pre_ship_waiting_task_shows_hold():
     store.create_task("ha2", "repo-a", "b", "/wt", repo_path="/srv/a")
-    store.set_state("ha2", "reviewing")
+    store.set_state("ha2", "queued", cb.CI_HOLD_RESUME)
     assert _row(board._tasks_payload(), "ha2")["ci_hold"] is None
     cb.mark_waiting("ha2", True)
     assert _row(board._tasks_payload(), "ha2")["ci_hold"] == TEXT
@@ -82,10 +82,10 @@ def test_waiting_task_never_stalled_or_paged(monkeypatch):
     assert board._stall_info(t, store.events("hs1"), far, False)[0] is True
     pings = []
     monkeypatch.setattr(watchdog.notify, "notify_async", lambda *a, **k: pings.append(a))
-    cb.mark_waiting("hs1", True)
+    monkeypatch.setattr(cb, "is_waiting", lambda tid: tid == "hs1")
     assert board._stall_info(t, store.events("hs1"), far, False) == (False, None)
     assert "hs1" not in watchdog.check_stalls(now=far) and pings == []
     row = _row(board._tasks_payload(), "hs1")
     assert row["stalled"] is False and row["status_text"] == TEXT
-    cb.mark_waiting("hs1", False)
+    monkeypatch.setattr(cb, "is_waiting", lambda tid: False)
     assert "hs1" in watchdog.check_stalls(now=far)

@@ -207,6 +207,7 @@ async def _run_one_ship(task_id: str) -> None:
     except Exception as e:  # a crashing task must not take down the supervisor
         store.set_state(task_id, "needs_human", "coxd-error")
         store.append_event(task_id, "error", {"error": str(e)})
+        loop._alert_needs_human(task_id)  # after the error event: it decides hold vs page
     finally:
         _user_stopped.discard(task_id)
 
@@ -417,6 +418,7 @@ async def _runner(concurrency: int, worker_model: str, review_model: str,
                 # have been archived/stopped from the board meanwhile.
                 if not store.cas_state(t["id"], "queued", _claim):
                     continue
+                ci_backpressure.mark_waiting(t["id"], False)  # claimed: no longer parked
                 busy.add(t.get("repo"))
                 _last_started_repo = t.get("repo")
                 # An orphan reclaimed for auto-resume (session preserved) continues

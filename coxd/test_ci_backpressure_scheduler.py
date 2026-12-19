@@ -166,3 +166,15 @@ def test_parked_tasks_free_slots_for_other_repos(monkeypatch):
     assert shipped == ["a1"]                      # resumed into ship after release
     assert worked.count("a1") == 1                # work not redone
     assert store.get_task("b1")["state"] == "queued"  # still held
+
+
+def test_stale_waiting_mark_cleared_on_stop_and_retry():
+    store.create_task("a9", "repo-a", "b", "/wt", repo_path=PATH_A)
+    store.set_state("a9", "queued", cb.CI_HOLD_RESUME)
+    cb.mark_waiting("a9", True)
+    assert cb.is_waiting("a9")
+    store.set_state("a9", "needs_human", "stopped-by-user")  # stopped
+    assert not cb.is_waiting("a9")
+    cb.mark_waiting("a9", True)
+    store.set_state("a9", "queued", None)  # retried
+    assert not cb.is_waiting("a9")
