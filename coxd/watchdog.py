@@ -14,6 +14,7 @@ import os
 import time
 
 import board
+import ci_backpressure
 import notify
 import pii_health
 import registry
@@ -34,6 +35,8 @@ def check_stalls(now: float | None = None) -> list[str]:
     for t in store.list_tasks():
         if t["state"] not in _ACTIVE:
             continue
+        if ci_backpressure.is_waiting(t["id"]):
+            continue  # parked at the CI hold: waiting by design, never paged
         evs = store.events(t["id"])
         if not evs or evs[-1]["kind"] == "stall-alert":
             continue

@@ -20,6 +20,7 @@ from pathlib import Path
 
 import agy_handoff
 import autofix
+import ci_backpressure
 import evidence
 import gate
 import lane
@@ -586,8 +587,37 @@ async def _gate_review_ship(task_id: str, wt: Path, repo: str, entry: dict,
     return await _ship_tail(task_id, wt, emit)
 
 
+def _park_for_ci_hold(task_id: str, repo_path: str, emit) -> bool:
+    """CI back-pressure: while the repo's CI queue is deep, park the task at the
+    pre-ship point (state `queued`, reason CI_HOLD_RESUME) and give up the running slot,
+    so other repos keep running. Once the hold lifts the runner resumes it straight into
+    `_ship_tail` (see `ship_resume`); no work is redone. Nothing is cancelled or rerun."""
+    if not ci_backpressure.is_held(repo_path):
+        return False
+    store.set_state(task_id, "queued", ci_backpressure.CI_HOLD_RESUME)
+    ci_backpressure.mark_waiting(task_id, True)
+    emit("ci-hold", {"reason": "ci-queue-deep"})
+    return True
+
+
+async def ship_resume(task_id: str) -> str:
+    """Resume a task parked by `_park_for_ci_hold`: straight into the ship tail."""
+    t = store.get_task(task_id)
+    if t is None:
+        raise ValueError(f"unknown task {task_id}")
+    ci_backpressure.mark_waiting(task_id, False)
+    store.append_event(task_id, "ci-hold-release", {})
+
+    def emit(kind: str, data: dict) -> None:
+        store.append_event(task_id, kind, data)
+
+    return await _ship_tail(task_id, Path(t["worktree"]), emit)
+
+
 async def _ship_tail(task_id: str, wt: Path, emit) -> str:
     t = store.get_task(task_id)
+    if _park_for_ci_hold(task_id, t["repo_path"], emit):
+        return "queued"
     # --- ship: control plane pushes + opens the PR (workers can't) ----------
     store.set_state(task_id, "shipping")
     import ship

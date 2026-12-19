@@ -523,6 +523,7 @@ def _refresh(ts: float) -> dict:
                 runs_error=fetched["runs_error"],
             )
             shaped["ci_note"] = ci_note
+            shaped["name"] = name
             shaped["quarantine_expired"] = q_expired
             for row in shaped["running"]:
                 row["task_id"] = _match_task_id(task_map, slug, row.get("prs") or ())
@@ -548,6 +549,7 @@ def _refresh(ts: float) -> dict:
                 "verdict": compute_verdict(summary, [], False, False, err),
                 "runs_error": err,
                 "ci_note": ci_note,
+                "name": name,
                 "quarantine_expired": q_expired,
             }
         shaped_repos.append(shaped)

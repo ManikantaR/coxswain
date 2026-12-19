@@ -18,6 +18,7 @@ import agy_handoff
 import autoarchive
 import automerge
 import board
+import ci_backpressure
 import factory
 import intake
 import landed
@@ -192,6 +193,25 @@ async def _run_one(task_id: str, worker_model: str, review_model: str,
         _user_stopped.discard(task_id)
 
 
+async def _run_one_ship(task_id: str) -> None:
+    """Resume a task parked at the pre-ship point by CI back-pressure (see
+    `loop._park_for_ci_hold`): straight into the ship tail, no new work. Same crash
+    posture as `_run_one`."""
+    _stopped_by_human.discard(task_id)
+    try:
+        await loop.ship_resume(task_id)
+    except quota.QuotaWait as q:
+        quota.park(task_id, q.reset_at, q.stage)
+    except asyncio.CancelledError:
+        _record_cancel(task_id)
+    except Exception as e:  # a crashing task must not take down the supervisor
+        store.set_state(task_id, "needs_human", "coxd-error")
+        store.append_event(task_id, "error", {"error": str(e)})
+        loop._alert_needs_human(task_id)  # after the error event: it decides hold vs page
+    finally:
+        _user_stopped.discard(task_id)
+
+
 def _latest_resume_note(task_id: str) -> str:
     notes = [e["data"].get("note", "") for e in store.events(task_id)
              if e["kind"] == "resume-request"]
@@ -266,6 +286,8 @@ def _auto_retry_scan(worker_model: str, review_model: str, effort: str,
             break  # respect the concurrency cap; retry on a later pass
         if t["state"] != "needs_human" or tid in _running or store.is_archived(t):
             continue
+        if ci_backpressure.is_held(t.get("repo_path")):
+            continue  # repo's CI queue is deep: retry on a later pass
         if t.get("repo") in busy:
             continue  # same repo already has a running task; retry on a later pass
         if not triage.due(t, now):
@@ -353,6 +375,7 @@ async def _runner(concurrency: int, worker_model: str, review_model: str,
             busy = _busy_repos()
             global _last_started_repo
             capped: dict[str | None, bool] = {}  # one cap check per repo per tick
+            ci_held: dict[str | None, bool] = {}  # one CI back-pressure check per repo per tick
             for t in fair_order(store.queued_tasks(), _last_started_repo):
                 if len(_running) >= concurrency:
                     break
@@ -380,20 +403,30 @@ async def _runner(concurrency: int, worker_model: str, review_model: str,
                     capped[t.get("repo")] = _over_cap(t.get("repo"))
                 if capped[t.get("repo")]:
                     continue  # over its daily cost cap: waits for tomorrow, others run
-                _claim = "fixing" if (
-                    (t.get("reason") == board.HUMAN_RESUME and t.get("session_id"))
-                    or (t.get("reason") in (_AUTO_RESUME, quota.QUOTA_RESUME)
-                        and t.get("session_id"))) else "working"
+                if t.get("repo") not in ci_held:
+                    ci_held[t.get("repo")] = ci_backpressure.is_held(t.get("repo_path"))
+                if ci_held[t.get("repo")]:
+                    continue  # repo's CI queue is deep: waits, other repos still run
+                if t.get("reason") == ci_backpressure.CI_HOLD_RESUME:
+                    _claim = "shipping"  # parked at the pre-ship point: straight to ship
+                else:
+                    _claim = "fixing" if (
+                        (t.get("reason") == board.HUMAN_RESUME and t.get("session_id"))
+                        or (t.get("reason") in (_AUTO_RESUME, quota.QUOTA_RESUME)
+                            and t.get("session_id"))) else "working"
                 # Claim atomically: the supersede lookup above awaited, so the card may
                 # have been archived/stopped from the board meanwhile.
                 if not store.cas_state(t["id"], "queued", _claim):
                     continue
+                ci_backpressure.mark_waiting(t["id"], False)  # claimed: no longer parked
                 busy.add(t.get("repo"))
                 _last_started_repo = t.get("repo")
                 # An orphan reclaimed for auto-resume (session preserved) continues
                 # its SDK session; everything else — fresh dispatches AND board /retry,
                 # which clears the reason — starts from the brief.
-                if t.get("reason") == board.HUMAN_RESUME and t.get("session_id"):
+                if t.get("reason") == ci_backpressure.CI_HOLD_RESUME:
+                    _running[t["id"]] = asyncio.create_task(_run_one_ship(t["id"]))
+                elif t.get("reason") == board.HUMAN_RESUME and t.get("session_id"):
                     note = _latest_resume_note(t["id"])
                     _running[t["id"]] = asyncio.create_task(
                         _run_one_resume(t["id"], worker_model, review_model, effort,
@@ -408,6 +441,16 @@ async def _runner(concurrency: int, worker_model: str, review_model: str,
                         _run_one(t["id"], worker_model, review_model, effort))
         _auto_retry_scan(worker_model, review_model, effort, concurrency=concurrency)
         await asyncio.sleep(1)
+
+
+async def _ci_hold_loop(interval_s: float = 60) -> None:
+    """Keep the per-repo CI back-pressure state fresh (read-only against GitHub)."""
+    while True:
+        try:
+            await asyncio.to_thread(ci_backpressure.refresh)
+        except Exception as e:  # noqa: BLE001 - a gh/board hiccup must not kill the loop
+            print(f"ci hold refresh failed: {type(e).__name__}")
+        await asyncio.sleep(interval_s)
 
 
 async def _cleanup_loop(concurrency: int = 2) -> None:
@@ -506,6 +549,7 @@ async def _serve_all(server, concurrency, worker_model, review_model, effort) ->
                              _runner(concurrency, worker_model, review_model, effort),
                              _cleanup_loop(concurrency),
                              _agy_queue_loop(),
+                             _ci_hold_loop(),
                              _prune_loop(),
                              _auto_archive_loop(),
                              _post_grade_loop(),
