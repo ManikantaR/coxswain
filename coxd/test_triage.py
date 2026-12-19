@@ -114,8 +114,9 @@ def run():
     assert all(k in ns for k in ("pr-body", "commit:", "diff:", "Merge main into"))
     assert triage.triage("pii-block")["retry"] is False
     store.create_task("acme-4", "acme-widgets", "b", "/wt")
+    n_sent = len(sent)
     loop._terminal("acme-4", "needs_human", "worker-error")
-    assert "retrying once automatically in ~10 min" in sent[-1][1]
+    assert len(sent) == n_sent  # ping held while the one-shot auto-retry is pending
 
     digest = watchdog.summary_text()
     assert triage.triage("pii-block")["next_step"] in digest

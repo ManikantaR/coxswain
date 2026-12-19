@@ -408,6 +408,9 @@ class ReviewOutcome:
     findings: list[dict]
     cost: float | None
     quota_reset_at: float | None = None
+    # Error text for a typed review-error (SDK exception / error result), so the alert
+    # layer can recognise e.g. an expired login. Never set for a real verdict.
+    error: str | None = None
 
 
 async def review(diff: str, model: str, emit: Emit, effort: str = "medium",
@@ -443,13 +446,15 @@ async def review(diff: str, model: str, emit: Emit, effort: str = "medium",
                 result = msg
     except Exception as e:  # SDK raises on max-turns / transport faults — type it, don't crash
         emit("review-error", {"err": str(e)[:200]})
-        return ReviewOutcome("review-error", None, [], None, quota_reset_at=quota_reset_at)
+        return ReviewOutcome("review-error", None, [], None, quota_reset_at=quota_reset_at,
+                             error=str(e)[:500])
     if result is not None:
         emit("result", result_payload(result, model, with_usage=True))
     quota_reset_at = quota_reset_at or quota.reset_from_result(result)
     if result is None or result.is_error or getattr(result, "api_error_status", None):
         return ReviewOutcome("review-error", None, [], result.total_cost_usd if result else None,
-                             quota_reset_at=quota_reset_at)
+                             quota_reset_at=quota_reset_at,
+                             error=str(getattr(result, "result", None) or "")[:500] or None)
     # Primary path: output_format/--json-schema enforces the shape at the API layer, so
     # structured_output is valid regardless of how much prose the model wrote around it
     # (the #103 bug — a stray brace in the reasoning text broke the naive slice below).

@@ -9,10 +9,13 @@ if the board (or coxd) restarts, the db is the truth and sessions resume.
 
 from __future__ import annotations
 
+import functools
 import json
 import os
+import random
 import re
 import sqlite3
+import threading
 import time
 from pathlib import Path
 
@@ -26,10 +29,73 @@ def db_path() -> Path:
 _SCHEMA_READY: set[tuple[str, int]] = set()  # (db path, inode) already set up in this process
 
 
-def _conn() -> sqlite3.Connection:
+# --- lock-contention handling -------------------------------------------------------
+# Under heavy host load a write can hit "database is locked". Each connection waits up to
+# BUSY_MS inside sqlite; writes additionally retry (bounded, with jitter) so a lock wait
+# never crashes the process or fails a task. Module-level so tests can shrink them.
+BUSY_MS = int(os.environ.get("COXD_DB_BUSY_MS", "30000"))
+RETRY_TRIES = 5            # minimum attempts per write
+RETRY_BUDGET_S = 60.0      # ...and keep retrying until at least this long has passed
+RETRY_BASE_S = 0.25        # backoff: base * 2**n (+ jitter), capped at RETRY_MAX_S
+RETRY_MAX_S = 2.0
+HEALTH_KEEP_DAYS = 30
+
+
+def _is_locked(e: BaseException) -> bool:
+    if not isinstance(e, sqlite3.OperationalError):
+        return False
+    m = str(e).lower()
+    return "locked" in m or "busy" in m
+
+
+def _retry_locked(fn):
+    """Run fn(); on a sqlite 'locked'/'busy' error count a lock wait, back off with jitter
+    and retry — at least RETRY_TRIES attempts and at least RETRY_BUDGET_S seconds in total.
+    Any other error is raised at once. Past both limits record a give-up and re-raise."""
+    start = time.monotonic()
+    attempt = 0
+    while True:
+        try:
+            result = fn()
+        except sqlite3.OperationalError as e:
+            if not _is_locked(e):
+                raise
+            record_health("lock_wait", str(e)[:100])
+            if attempt >= RETRY_TRIES - 1 and time.monotonic() - start >= RETRY_BUDGET_S:
+                record_health("lock_giveup", str(e)[:100])
+                raise
+            delay = min(RETRY_MAX_S, RETRY_BASE_S * (2 ** min(attempt, 10)))
+            time.sleep(delay * (0.5 + random.random() / 2))
+            attempt += 1
+            continue
+        if attempt:
+            _flush_health()  # the lock just cleared: land any counts that could not be written
+        return result
+
+
+def _retry_writes(fn):
+    """Decorator: run a whole write function under _retry_locked. Each write function is
+    a single transaction (or one transaction plus idempotent follow-ups kept outside), so a
+    retry re-runs it from a fresh connection."""
+    @functools.wraps(fn)
+    def wrapper(*a, **kw):
+        return _retry_locked(lambda: fn(*a, **kw))
+    return wrapper
+
+
+def _conn(busy_ms: int | None = None) -> sqlite3.Connection:
     p = db_path()
     p.parent.mkdir(parents=True, exist_ok=True)
     c = sqlite3.connect(p, timeout=30)
+    c.execute(f"PRAGMA busy_timeout={int(BUSY_MS if busy_ms is None else busy_ms)}")
+    try:
+        return _setup(c, p)
+    except BaseException:
+        c.close()
+        raise
+
+
+def _setup(c: sqlite3.Connection, p: Path) -> sqlite3.Connection:
     c.row_factory = sqlite3.Row
     try:  # schema/migrations run once per process per db file, not on every query
         st = p.stat()
@@ -60,6 +126,9 @@ def _conn() -> sqlite3.Connection:
         CREATE TABLE IF NOT EXISTS notify_log(
             ts REAL, task_id TEXT, title TEXT, priority TEXT,
             reason TEXT, channels TEXT, silent INTEGER);
+        CREATE TABLE IF NOT EXISTS health_events(
+            ts REAL, kind TEXT, detail TEXT);
+        CREATE INDEX IF NOT EXISTS health_ts ON health_events(ts);
         CREATE INDEX IF NOT EXISTS cost_ts ON cost_ledger(ts);
         CREATE INDEX IF NOT EXISTS ev_task ON events(task_id, seq);
         CREATE INDEX IF NOT EXISTS notify_ts ON notify_log(ts);
@@ -93,6 +162,90 @@ def _conn() -> sqlite3.Connection:
     except OSError:
         pass
     return c
+
+
+# --- orchestrator health counters ---------------------------------------------------
+_PENDING: list[tuple[float, str, str | None]] = []  # health rows not yet persisted
+_PENDING_LOCK = threading.Lock()
+_HEALTH_KINDS = ("lock_wait", "lock_giveup", "restart", "crash")
+
+
+def _flush_health() -> None:
+    """Best-effort write of queued health rows. Never raises, never retries, and uses a
+    short busy timeout: it runs exactly when the db may be locked, so a failure just leaves
+    the rows queued for the next attempt."""
+    with _PENDING_LOCK:
+        batch = list(_PENDING)
+        del _PENDING[:]
+    if not batch:
+        return
+    try:
+        c = _conn(busy_ms=250)
+        try:
+            with c:
+                c.executemany("INSERT INTO health_events(ts,kind,detail) VALUES(?,?,?)", batch)
+                c.execute("DELETE FROM health_events WHERE ts<?",
+                          (time.time() - HEALTH_KEEP_DAYS * 86400,))
+        finally:
+            c.close()
+    except Exception:  # noqa: BLE001 - health bookkeeping must never fail a caller
+        with _PENDING_LOCK:
+            _PENDING[:0] = batch[-200:]  # keep order, bounded
+
+
+def record_health(kind: str, detail: str | None = None, ts: float | None = None) -> None:
+    """Record a health event (lock_wait / lock_giveup / restart / crash). Best-effort:
+    swallows every error; rows that cannot be written now are queued and flushed later."""
+    try:
+        with _PENDING_LOCK:
+            _PENDING.append((time.time() if ts is None else ts, kind, detail))
+        _flush_health()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def health_summary(now: float | None = None) -> dict:
+    """Orchestrator health counters for the board / `/api/health`."""
+    now = time.time() if now is None else now
+    d1, d7 = now - 86400, now - 7 * 86400
+    with _PENDING_LOCK:
+        rows = list(_PENDING)
+    out = {"restarts_24h": 0, "restarts_7d": 0, "last_restart_ts": None,
+           "last_restart_reason": None, "lock_waits_24h": 0, "lock_giveups_24h": 0,
+           "last_crash_ts": None, "last_crash_reason": None}
+    try:
+        c = _conn()
+        try:
+            def n(kind: str, since: float) -> int:
+                return c.execute("SELECT COUNT(*) FROM health_events WHERE kind=? AND ts>=? "
+                                 "AND ts<=?", (kind, since, now)).fetchone()[0]
+            out["restarts_24h"], out["restarts_7d"] = n("restart", d1), n("restart", d7)
+            out["lock_waits_24h"] = n("lock_wait", d1)
+            out["lock_giveups_24h"] = n("lock_giveup", d1)
+            for kind, k in (("restart", "last_restart"), ("crash", "last_crash")):
+                r = c.execute("SELECT ts, detail FROM health_events WHERE kind=? AND ts<=? "
+                              "ORDER BY ts DESC LIMIT 1", (kind, now)).fetchone()
+                if r:
+                    out[k + "_ts"], out[k + "_reason"] = r["ts"], r["detail"]
+        finally:
+            c.close()
+    except sqlite3.Error:
+        pass
+    for ts, kind, detail in rows:  # counts that are still queued (db was locked)
+        if ts > now:
+            continue
+        if kind == "lock_wait" and ts >= d1:
+            out["lock_waits_24h"] += 1
+        elif kind == "lock_giveup" and ts >= d1:
+            out["lock_giveups_24h"] += 1
+        elif kind == "restart" and ts >= d7:
+            out["restarts_7d"] += 1
+            out["restarts_24h"] += 1 if ts >= d1 else 0
+            if out["last_restart_ts"] is None or ts >= out["last_restart_ts"]:
+                out["last_restart_ts"], out["last_restart_reason"] = ts, detail
+        elif kind == "crash" and (out["last_crash_ts"] is None or ts >= out["last_crash_ts"]):
+            out["last_crash_ts"], out["last_crash_reason"] = ts, detail
+    return out
 
 
 def _migrated(c: sqlite3.Connection, key: str) -> bool:
@@ -209,6 +362,7 @@ def has_meta(key: str) -> bool:
         return bool(c.execute("SELECT 1 FROM meta WHERE key=?", (key,)).fetchone())
 
 
+@_retry_writes
 def set_meta(key: str) -> None:
     """Record a migration/marker key in the `meta` table (idempotent)."""
     with _conn() as c:
@@ -247,6 +401,13 @@ def size_of_labels(labels) -> str | None:
     return None
 
 
+@_retry_writes
+def _fill_size(task_id: str, size: str) -> int:
+    with _conn() as c:
+        return c.execute("UPDATE tasks SET size=? WHERE id=? AND size IS NULL",
+                         (size, task_id)).rowcount
+
+
 def backfill_task_sizes(fetch_labels, size_of=None) -> int:
     """Backfill NULL `tasks.size` via `fetch_labels(slug, number)`.
 
@@ -270,12 +431,7 @@ def backfill_task_sizes(fetch_labels, size_of=None) -> int:
             sz = resolve(labels)
             if sz is None:
                 continue
-            with _conn() as c:
-                cur = c.execute(
-                    "UPDATE tasks SET size=? WHERE id=? AND size IS NULL",
-                    (sz, r["id"]),
-                )
-                filled += cur.rowcount
+            filled += _fill_size(r["id"], sz)
         except Exception:  # noqa: BLE001 - one failing lookup must not abort backfill
             continue
     return filled
@@ -288,21 +444,30 @@ def create_task(task_id: str, repo: str, brief: str, worktree: str,
     the captain's raw one-liner, kept separate so ship.py titles the PR from the
     real intent, not the prepended rules heading."""
     now = time.time()
-    with _conn() as c:
-        c.execute(
-            "INSERT OR REPLACE INTO tasks"
-            "(id,repo,repo_path,brief,intent,state,worktree,created,updated,lane,size,title) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-            (task_id, repo, repo_path, brief, intent or brief, "queued", worktree, now, now,
-             lane, size, title),
-        )
+
+    @_retry_writes
+    def _insert() -> None:
+        with _conn() as c:
+            c.execute(
+                "INSERT OR REPLACE INTO tasks"
+                "(id,repo,repo_path,brief,intent,state,worktree,created,updated,lane,size,title) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (task_id, repo, repo_path, brief, intent or brief, "queued", worktree, now, now,
+                 lane, size, title),
+            )
+
+    _insert()
     append_event(task_id, "created", {"repo": repo})
 
 
 def set_state(task_id: str, state: str, reason: str | None = None) -> None:
-    with _conn() as c:
-        c.execute("UPDATE tasks SET state=?, reason=?, updated=? WHERE id=?",
-                  (state, reason, time.time(), task_id))
+    @_retry_writes
+    def _update() -> None:
+        with _conn() as c:
+            c.execute("UPDATE tasks SET state=?, reason=?, updated=? WHERE id=?",
+                      (state, reason, time.time(), task_id))
+
+    _update()
     append_event(task_id, "state", {"state": state, "reason": reason})
 
 
@@ -315,13 +480,18 @@ def cas_state(task_id: str, expect: str, state: str, reason: str | None = None,
     if expect_reason is not ...:
         sql += " AND reason IS ?"
         args.append(expect_reason)
-    with _conn() as c:
-        ok = c.execute(sql, args).rowcount == 1
+    @_retry_writes
+    def _update() -> bool:
+        with _conn() as c:
+            return c.execute(sql, args).rowcount == 1
+
+    ok = _update()
     if ok:
         append_event(task_id, "state", {"state": state, "reason": reason})
     return ok
 
 
+@_retry_writes
 def set_plan(task_id: str, plan_md: str, base_sha: str | None) -> None:
     """agy-handoff lane: the Claude plan (markdown) and the base SHA the agy branch
     was cut from."""
@@ -330,12 +500,14 @@ def set_plan(task_id: str, plan_md: str, base_sha: str | None) -> None:
                   (plan_md, base_sha, time.time(), task_id))
 
 
+@_retry_writes
 def set_pr_url(task_id: str, url: str) -> None:
     with _conn() as c:
         c.execute("UPDATE tasks SET pr_url=?, updated=? WHERE id=?",
                   (url, time.time(), task_id))
 
 
+@_retry_writes
 def set_greenlight_tier(task_id: str, tier: str | None,
                         reasons: list[str] | None = None) -> None:
     """Store the tier and its reasons (JSON) so landed.is_clean_merge can tell a
@@ -381,6 +553,7 @@ def approve_auto_merge(repo: str) -> bool:
     return registry.approve_auto_merge(repo)
 
 
+@_retry_writes
 def set_post_grade(task_id: str, grade: str, reason: str, ts: float | None = None,
                    reset_repo: str | None = None) -> bool:
     """Record the 7-day post-landing grade (reverted / follow-up-fix / clean) on the task
@@ -406,6 +579,7 @@ def set_post_grade(task_id: str, grade: str, reason: str, ts: float | None = Non
     return True
 
 
+@_retry_writes
 def reset_streak(repo: str) -> None:
     """Zero the repo's current clean streak; best_streak is history and is kept."""
     with _conn() as c:
@@ -421,13 +595,29 @@ def record_merge(repo: str, clean: bool, task_id: str | None = None,
     With task_id it is idempotent: the dedupe check, the counter update and the
     'streak' event share one transaction, so a re-run (or a crash after the update)
     never double-counts. Returns the current streak."""
+    @_retry_writes
+    def _db() -> tuple[int, bool]:
+        return _record_merge_tx(repo, clean, task_id, foreign_commits)
+
+    n, deduped = _db()
+    if deduped:
+        return n
+    if task_id is not None:
+        import status
+        status.refresh_for_task(task_id)
+    return n
+
+
+def _record_merge_tx(repo: str, clean: bool, task_id: str | None,
+                     foreign_commits: bool | None) -> tuple[int, bool]:
+    """One record_merge transaction → (streak, deduped)."""
     with _conn() as c:
         if task_id is not None and c.execute(
                 "SELECT 1 FROM events WHERE task_id=? AND kind='streak'",
                 (task_id,)).fetchone():
             r = c.execute("SELECT clean_streak FROM repo_streaks WHERE repo=?",
                           (repo,)).fetchone()
-            return int(r[0]) if r else 0
+            return (int(r[0]) if r else 0), True
         flag = 1 if clean else 0
         c.execute(
             "INSERT INTO repo_streaks(repo,clean_streak,best_streak,updated) VALUES(?,?,?,?) "
@@ -444,12 +634,10 @@ def record_merge(repo: str, clean: bool, task_id: str | None = None,
                        json.dumps({"clean": clean, "streak": n,
                                    **({"foreign_commits": foreign_commits}
                                       if foreign_commits is not None else {})})))
-    if task_id is not None:
-        import status
-        status.refresh_for_task(task_id)
-    return n
+    return n, False
 
 
+@_retry_writes
 def set_resume_at(task_id: str, ts: float | None) -> None:
     """When a task parked at `waiting_quota` may continue (epoch seconds)."""
     with _conn() as c:
@@ -463,12 +651,14 @@ def waiting_quota_tasks() -> list[dict]:
             "SELECT * FROM tasks WHERE state='waiting_quota' ORDER BY created")]
 
 
+@_retry_writes
 def set_session(task_id: str, session_id: str | None) -> None:
     with _conn() as c:
         c.execute("UPDATE tasks SET session_id=?, updated=? WHERE id=?",
                   (session_id, time.time(), task_id))
 
 
+@_retry_writes
 def add_cost(task_id: str, delta: float | None) -> None:
     if not delta:
         return
@@ -480,6 +670,7 @@ def add_cost(task_id: str, delta: float | None) -> None:
                   (task_id, now, delta))
 
 
+@_retry_writes
 def set_summary(task_id: str, summary: str | None) -> None:
     """The worker's own final wrap-up text — feeds the PR body (see ship.py)."""
     if not summary:
@@ -489,12 +680,14 @@ def set_summary(task_id: str, summary: str | None) -> None:
                   (summary, time.time(), task_id))
 
 
+@_retry_writes
 def set_gate_steps(task_id: str, steps: dict | None, test_output: str | None = None) -> None:
     with _conn() as c:
         c.execute("UPDATE tasks SET gate_steps=?, test_output=?, updated=? WHERE id=?",
                   (json.dumps(steps or {}), test_output, time.time(), task_id))
 
 
+@_retry_writes
 def set_review(task_id: str, verdict: str | None, findings: list[dict] | None) -> None:
     with _conn() as c:
         c.execute("UPDATE tasks SET review_verdict=?, review_findings=?, updated=? WHERE id=?",
@@ -521,8 +714,12 @@ def archive_task(task_id: str, only_state: str | None = None) -> bool:
     if only_state is not None:
         sql += " AND state=? AND archived_at IS NULL"
         args.append(only_state)
-    with _conn() as c:
-        ok = c.execute(sql, args).rowcount == 1
+    @_retry_writes
+    def _update() -> bool:
+        with _conn() as c:
+            return c.execute(sql, args).rowcount == 1
+
+    ok = _update()
     if ok:
         import status  # lazy: status imports store
         status.refresh_for_task(task_id)
@@ -530,9 +727,13 @@ def archive_task(task_id: str, only_state: str | None = None) -> bool:
 
 
 def unarchive_task(task_id: str) -> None:
-    with _conn() as c:
-        c.execute("UPDATE tasks SET archived_at=NULL, updated=? WHERE id=?",
-                  (time.time(), task_id))
+    @_retry_writes
+    def _update() -> None:
+        with _conn() as c:
+            c.execute("UPDATE tasks SET archived_at=NULL, updated=? WHERE id=?",
+                      (time.time(), task_id))
+
+    _update()
     append_event(task_id, "unarchived", {})  # lets auto-archive restart its clock
     import status  # lazy: status imports store
     status.refresh_for_task(task_id)
@@ -542,9 +743,13 @@ _STATUS_KINDS = {"created", "state", "deployed", "streak"}
 
 
 def append_event(task_id: str, kind: str, data: dict | None = None) -> None:
-    with _conn() as c:
-        c.execute("INSERT INTO events(task_id,ts,kind,data) VALUES(?,?,?,?)",
-                  (task_id, time.time(), kind, json.dumps(data or {})))
+    @_retry_writes
+    def _insert() -> None:
+        with _conn() as c:
+            c.execute("INSERT INTO events(task_id,ts,kind,data) VALUES(?,?,?,?)",
+                      (task_id, time.time(), kind, json.dumps(data or {})))
+
+    _insert()
     if kind in _STATUS_KINDS:
         import status  # lazy: status imports store
         status.refresh_for_task(task_id)
@@ -556,13 +761,17 @@ def log_notify(title: str, priority: str, reason: str | None, channels: list[str
     When task_id is set, also appends a `notify-sent` event on that task."""
     ch = list(channels)
     is_silent = bool(silent)
-    with _conn() as c:
-        c.execute(
-            "INSERT INTO notify_log(ts,task_id,title,priority,reason,channels,silent) "
-            "VALUES(?,?,?,?,?,?,?)",
-            (time.time(), task_id, title, priority, reason, json.dumps(ch),
-             1 if is_silent else 0),
-        )
+    @_retry_writes
+    def _insert() -> None:
+        with _conn() as c:
+            c.execute(
+                "INSERT INTO notify_log(ts,task_id,title,priority,reason,channels,silent) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (time.time(), task_id, title, priority, reason, json.dumps(ch),
+                 1 if is_silent else 0),
+            )
+
+    _insert()
     if task_id:
         append_event(task_id, "notify-sent", {
             "title": title,
@@ -737,6 +946,7 @@ def data_stamp() -> tuple:
     return tuple(out)
 
 
+@_retry_writes
 def add_rule_suggestion(repo: str, text: str, source: str, evidence: str = "",
                         session_id: str = "") -> int:
     """Record a machine-discovered candidate rule (pending captain review). Never
@@ -814,6 +1024,7 @@ def get_rule_suggestion(sid: int) -> dict | None:
     return dict(r) if r else None
 
 
+@_retry_writes
 def decide_rule_suggestion(sid: int, status: str) -> None:
     """status is 'approved' or 'rejected' — rejected rows are kept for audit and
     never resurfaced (status filter in list_rule_suggestions excludes them). The
