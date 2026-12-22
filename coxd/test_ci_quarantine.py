@@ -255,7 +255,7 @@ class FakePr:
 def _patch_triage(monkeypatch, pr, gh):
     monkeypatch.setattr(ci_triage, "_run", pr.run)
     monkeypatch.setattr(ci_triage, "_fetch_run_logs", pr.fetch)
-    monkeypatch.setattr(ci_triage, "_diff_touches_e2e", lambda wt: False)
+    monkeypatch.setattr(ci_triage, "_diff_files", lambda wt: [])
     monkeypatch.setattr(ci_triage, "_MAX_WAIT_S", 0.05)
     monkeypatch.setattr(ci_triage, "_RERUN_START_WAIT_S", 0.02)
     monkeypatch.setattr(ci_triage, "_POLL_INTERVAL_S", 0.01)
@@ -370,3 +370,81 @@ def test_run_links_deduplicated_on_create(monkeypatch):
     g = _fresh(monkeypatch)
     q.upsert_issue(SLUG, TID, "sig", [RUN, RUN], now=NOW)
     assert g.issues[1]["body"].count("runs/101") == 1
+
+
+# ---- rerun guard: failing file vs the PR's own diff ------------------------------------
+
+UNTOUCHED = "e2e/checkout-a.spec.ts"
+OTHER = "e2e/cart-b.spec.ts"
+TIMEOUT_LOG = f"FAIL  {UNTOUCHED} > flow\nError: Hook timed out in 60000ms\n"
+
+
+def _run_guard(monkeypatch, log, diff, second_log="", green_after=1):
+    gh = _fresh(monkeypatch)
+    pr = FakePr(log, second_log, green_after=green_after)
+    _patch_triage(monkeypatch, pr, gh)
+    monkeypatch.setattr(ci_triage, "_diff_files", lambda wt: diff)
+    events = []
+    res = ci_triage.watch_and_triage(
+        f"https://github.com/{SLUG}/pull/5", SLUG, Path("."),
+        on_event=lambda k, d: events.append((k, d)))
+    return res, pr, events
+
+
+def test_timeout_in_untouched_spec_reruns_when_diff_touches_another_spec(monkeypatch):
+    (out, _), pr, events = _run_guard(monkeypatch, TIMEOUT_LOG, [OTHER])
+    assert out in ("green", "flaky-cleared") and len(pr.reruns) == 1
+    assert events and events[0][0] == "ci-rerun-guard"
+    assert events[0][1]["reason"] == "rerun_allowed: failing file not in diff"
+
+
+def test_failure_in_spec_the_diff_touches_is_not_rerun(monkeypatch):
+    (out, detail), pr, events = _run_guard(monkeypatch, TIMEOUT_LOG, [UNTOUCHED, OTHER])
+    assert out == "needs_human" and len(pr.reruns) == 0
+    reason = f"blocked: failing file in diff: {UNTOUCHED}"
+    assert reason in detail and events[0][1]["reason"] == reason
+
+
+def test_no_identifiable_file_and_diff_touches_tests_is_not_rerun(monkeypatch):
+    log = "FAIL  some suite name\nError: Hook timed out in 60000ms\n"
+    (out, detail), pr, events = _run_guard(monkeypatch, log, [OTHER])
+    assert out == "needs_human" and len(pr.reruns) == 0
+    assert "not auto-retrying" in detail
+    assert events and events[0][1]["reason"].startswith("blocked:")
+
+
+def test_no_identifiable_file_and_diff_touches_no_tests_reruns(monkeypatch):
+    log = "FAIL  some suite name\nError: Hook timed out in 60000ms\n"
+    (out, _), pr, events = _run_guard(monkeypatch, log, ["src/app.ts"])
+    assert out in ("green", "flaky-cleared") and len(pr.reruns) == 1
+    assert events == []
+
+
+def test_second_failure_on_same_sha_with_guard_allowing_is_needs_human(monkeypatch):
+    (out, _), pr, _ = _run_guard(monkeypatch, TIMEOUT_LOG, [OTHER],
+                                 second_log=TIMEOUT_LOG, green_after=None)
+    assert out == "needs_human" and len(pr.reruns) == 1
+
+
+def test_guard_still_requires_a_known_flake_signature(monkeypatch):
+    log = f"FAIL  {UNTOUCHED} > flow\nAssertionError: expected 1 got 2\n"
+    (out, detail), pr, _ = _run_guard(monkeypatch, log, [OTHER])
+    assert out == "needs_human" and "known flake signature" in detail
+    assert len(pr.reruns) == 0
+
+
+def test_failing_files_from_stack_line_pytest_id_and_prefix():
+    log = ("FAIL  suite one\nError: Hook timed out in 60000ms\n"
+           "  at afterAll (/home/runner/work/r/r/e2e/stack-c.spec.ts:12:3)\n")
+    f = ci_triage._failing_files(log, q.extract_failures(log))
+    assert "/home/runner/work/r/r/e2e/stack-c.spec.ts" in f
+    log2 = "FAILED tests/test_x.py::test_y - AssertionError: boom\n"
+    assert ci_triage._failing_files(log2, q.extract_failures(log2)) == {"tests/test_x.py"}
+    log3 = "FAIL  ./e2e/d.spec.ts > t\n"
+    assert ci_triage._failing_files(log3, q.extract_failures(log3)) == {"e2e/d.spec.ts"}
+    # runner-workspace prefix still matches the repo-relative diff path
+    assert ci_triage._guard_decision(["e2e/stack-c.spec.ts"], f)[0] is False
+    assert ci_triage._guard_decision(["e2e/other.spec.ts"], f)[0] is True
+    # vendored frames are not the failing file
+    log4 = "Error: Hook timed out in 1ms\n at x (node_modules/vitest/dist/a.js:1:1)\n"
+    assert ci_triage._failing_files(log4, []) == set()

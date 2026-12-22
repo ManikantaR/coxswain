@@ -639,8 +639,12 @@ async def _ship_tail(task_id: str, wt: Path, emit) -> str:
         if slug:
             store.set_state(task_id, "ci-watching")
             emit("ci-watch", {"pr_url": url})
+            guard_events: list = []  # collected on the worker thread, emitted here
             ci_outcome, detail = await asyncio.to_thread(
-                ci_triage.watch_and_triage, url, slug, wt)
+                ci_triage.watch_and_triage, url, slug, wt, True,
+                lambda k, d: guard_events.append((k, d)))
+            for k, d in guard_events:
+                emit(k, d)
             emit("ci-triage", {"outcome": ci_outcome, "detail": detail})
             if ci_outcome == "needs_human" and detail == "ci-checks-unavailable":
                 # GitHub can report the conflict a moment after the poll gave up: look
@@ -656,8 +660,12 @@ async def _ship_tail(task_id: str, wt: Path, emit) -> str:
                 if rb_outcome == "rebased":
                     # Post-rebase triage must not re-enter the rebase (one attempt only);
                     # a second "conflict" stops as merge-conflict below.
+                    guard_events = []
                     ci_outcome, detail = await asyncio.to_thread(
-                        ci_triage.watch_and_triage, url, slug, wt, False)
+                        ci_triage.watch_and_triage, url, slug, wt, False,
+                        lambda k, d: guard_events.append((k, d)))
+                    for k, d in guard_events:
+                        emit(k, d)
                     emit("ci-triage", {"outcome": ci_outcome, "detail": detail})
                 elif rb_outcome == "rebase-conflict":
                     cur = store.get_task(task_id)
