@@ -59,9 +59,12 @@ else
   esac
 fi
 
-if [ "$next" = 1 ]; then
-  if [ -n "${CLAUDECODE:-}" ] || [ -n "${CLAUDE_CODE_ENTRYPOINT:-}" ]; then
-    echo "agy-next --next must be started by a person in a plain terminal, not from an AI coding tool" >&2
+# agy must only be run by a person in their own terminal: refuse when launched from an AI
+# coding tool (single task, --next, and --prune that would run). Children started by --next
+# skip this only when the variable names their actual parent process.
+if [ "$dry" = 0 ] && { [ -n "${CLAUDECODE:-}" ] || [ -n "${CLAUDE_CODE_ENTRYPOINT:-}" ]; }; then
+  if [ -z "${AGY_NEXT_PARENT_PID:-}" ] || [ "${AGY_NEXT_PARENT_PID}" != "$PPID" ]; then
+    echo "agy-next must be started by a person in a plain terminal, not from an AI coding tool" >&2
     exit 2
   fi
 fi
@@ -94,6 +97,8 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/agy-next.XXXXXX")
 # Keep agy's raw stream of every run (for "why was it denied?"); newest 20 kept.
 RUNS=${AGY_NEXT_RUNS:-$HOME/.local/state/agy-next/runs}
 lock_dir=""
+glock_dir="$RUNS/.lock-global"
+glock_held=0
 keep_stream() {
   [ -s "$tmp/agy.out" ] || return 0
   mkdir -p "$RUNS" && cp "$tmp/agy.out" "$RUNS/${tid:-unknown}-$(date +%Y%m%d-%H%M%S).jsonl" 2>/dev/null || true
@@ -104,9 +109,76 @@ cleanup() {
   if [ -n "$lock_dir" ]; then
     rmdir "$lock_dir" 2>/dev/null || true
   fi
+  if [ "$glock_held" = 1 ]; then
+    local owner_pid
+    owner_pid=$(cut -d' ' -f1 "$glock_dir/owner" 2>/dev/null || true)
+    if [ "$owner_pid" = "$$" ]; then
+      rm -f "$glock_dir/owner"
+      rmdir "$glock_dir" 2>/dev/null || true
+    fi
+    glock_held=0
+  fi
   rm -rf "$tmp"
 }
 trap cleanup EXIT
+
+# Global lock: only one agy run at a time across terminals. $glock_dir/owner holds "<pid> <task>".
+# glock_check: 0 = free, 1 = held by a live run, 2 = stale (dead pid). Sets glock_pid/glock_task.
+glock_pid="" glock_task=""
+glock_check() {
+  local i=0 line=""
+  [ -d "$glock_dir" ] || return 0
+  while [ "$i" -lt 10 ]; do
+    line=$(cat "$glock_dir/owner" 2>/dev/null || true)
+    [ -n "$line" ] && break
+    [ -d "$glock_dir" ] || return 0
+    sleep 0.1 </dev/null
+    i=$((i + 1))
+  done
+  glock_pid=${line%% *}
+  glock_task=${line#* }
+  [ "$glock_task" != "$line" ] || glock_task=unknown
+  case $glock_pid in
+    ''|*[!0-9]*) return 1 ;; # unreadable owner: treat as held, never steal
+  esac
+  if kill -0 "$glock_pid" 2>/dev/null; then
+    return 1
+  fi
+  return 2
+}
+glock_busy_msg() {
+  echo "agy-next: another agy run is in progress (task ${glock_task:-unknown}, pid ${glock_pid:-unknown}); only one agy run at a time" >&2
+}
+take_global_lock() { # <task_id>
+  local rc=0
+  mkdir -p "$RUNS"
+  if ! mkdir "$glock_dir" 2>/dev/null; then
+    glock_check || rc=$?
+    case $rc in
+      0) ;; # vanished meanwhile; retry below
+      2)
+        echo "agy-next: taking over stale lock from dead pid $glock_pid (task $glock_task)" >&2
+        rm -rf "$glock_dir"
+        ;;
+      *) glock_busy_msg; exit 1 ;;
+    esac
+    if ! mkdir "$glock_dir" 2>/dev/null; then
+      glock_check || true
+      glock_busy_msg
+      exit 1
+    fi
+  fi
+  glock_held=1
+  printf '%s %s\n' "$$" "$1" > "$glock_dir/owner"
+}
+check_global_lock() { # --next: never takes or deletes the lock
+  local rc=0
+  glock_check || rc=$?
+  case $rc in
+    1) glock_busy_msg; exit 1 ;;
+    2) echo "agy-next: stale lock from dead pid $glock_pid (task $glock_task); the next run will take it over" >&2 ;;
+  esac
+}
 
 prune_all() { # <quiet|loud> <dry|nodry> [exclude_tid]
   local mode=$1 dry_mode=$2 exclude_tid=${3:-}
@@ -324,6 +396,7 @@ run_next() {
   local ans rc secs child_args
 
   while true; do
+    check_global_lock
     if ! curl -fsS -m 15 "${COXD_URL%/}/api/agy/queue" -o "$tmp/queue.json" </dev/null; then
       echo "agy-next: could not fetch queue from ${COXD_URL%/}/api/agy/queue" >&2
       exit 1
@@ -440,7 +513,7 @@ PY
     child_args=("$chosen_id" --model "$chosen_model")
     [ "$sandbox" = 1 ] || child_args+=(--no-sandbox)
     set +e
-    AGY_NEXT_RL_FILE="$rl_file" "$0" "${child_args[@]}"
+    AGY_NEXT_PARENT_PID=$$ AGY_NEXT_RL_FILE="$rl_file" "$0" "${child_args[@]}"
     rc=$?
     set -e
 
@@ -481,6 +554,7 @@ if ! mkdir "$RUNS/.lock-$tid" 2>/dev/null; then
   exit 1
 fi
 lock_dir="$RUNS/.lock-$tid"
+take_global_lock "$tid"
 
 # Refuse to run while the Antigravity app holds saved "always allow" approvals: agy adds
 # them to every run and they can be far broader than our allow-list (e.g. command(gh)).

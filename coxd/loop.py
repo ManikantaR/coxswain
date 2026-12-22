@@ -10,16 +10,23 @@ is a typed retryable state, never cached as a verdict (the Run-B fix).
 from __future__ import annotations
 
 import asyncio
+import inspect
+import json
+import os
 import subprocess
+import threading
+import time
 from pathlib import Path
 
 import agy_handoff
 import autofix
+import ci_backpressure
 import evidence
 import gate
 import lane
 import notify
 import quota
+import ready_digest
 import registry
 import review_actions
 import roles
@@ -242,6 +249,7 @@ async def run_task(task_id: str, worker_model: str | None = None,
     if wr.quota_reset_at:  # cut off by the usage limit — park, don't fail (quota.py)
         raise quota.QuotaWait(wr.quota_reset_at, "implement")
     if wr.is_error or not wr.session_id:
+        _record_failure_text(task_id, wr.summary)
         return _terminal(task_id, "needs_human", "worker-error")
 
     entry = registry.get_or_scout(repo, wt)
@@ -519,6 +527,7 @@ async def _gate_review_ship(task_id: str, wt: Path, repo: str, entry: dict,
     if r.outcome == "reviewed":
         store.set_review(task_id, r.verdict, r.findings)
     if r.outcome == "review-error":
+        _record_failure_text(task_id, getattr(r, "error", None))
         return _terminal(task_id, "needs_human", "review-error")  # retryable — NOT a verdict
     if r.outcome == "reviewed" and _review_capped(task_id) and (
             r.verdict == "reject" or (r.verdict == "fix" and r.findings)):
@@ -568,6 +577,7 @@ async def _gate_review_ship(task_id: str, wt: Path, repo: str, entry: dict,
         if r.outcome == "reviewed":
             store.set_review(task_id, r.verdict, r.findings)
         if r.outcome == "review-error":
+            _record_failure_text(task_id, getattr(r, "error", None))
             return _terminal(task_id, "needs_human", "review-error")
         if r.verdict != "approve":
             if r.outcome == "reviewed" and _review_capped(task_id):
@@ -577,8 +587,37 @@ async def _gate_review_ship(task_id: str, wt: Path, repo: str, entry: dict,
     return await _ship_tail(task_id, wt, emit)
 
 
+def _park_for_ci_hold(task_id: str, repo_path: str, emit) -> bool:
+    """CI back-pressure: while the repo's CI queue is deep, park the task at the
+    pre-ship point (state `queued`, reason CI_HOLD_RESUME) and give up the running slot,
+    so other repos keep running. Once the hold lifts the runner resumes it straight into
+    `_ship_tail` (see `ship_resume`); no work is redone. Nothing is cancelled or rerun."""
+    if not ci_backpressure.is_held(repo_path):
+        return False
+    store.set_state(task_id, "queued", ci_backpressure.CI_HOLD_RESUME)
+    ci_backpressure.mark_waiting(task_id, True)
+    emit("ci-hold", {"reason": "ci-queue-deep"})
+    return True
+
+
+async def ship_resume(task_id: str) -> str:
+    """Resume a task parked by `_park_for_ci_hold`: straight into the ship tail."""
+    t = store.get_task(task_id)
+    if t is None:
+        raise ValueError(f"unknown task {task_id}")
+    ci_backpressure.mark_waiting(task_id, False)
+    store.append_event(task_id, "ci-hold-release", {})
+
+    def emit(kind: str, data: dict) -> None:
+        store.append_event(task_id, kind, data)
+
+    return await _ship_tail(task_id, Path(t["worktree"]), emit)
+
+
 async def _ship_tail(task_id: str, wt: Path, emit) -> str:
     t = store.get_task(task_id)
+    if _park_for_ci_hold(task_id, t["repo_path"], emit):
+        return "queued"
     # --- ship: control plane pushes + opens the PR (workers can't) ----------
     store.set_state(task_id, "shipping")
     import ship
@@ -721,6 +760,7 @@ async def _agy_continue(task_id: str, t: dict, emit) -> str:
     if r.outcome == "reviewed":
         store.set_review(task_id, r.verdict, r.findings)
     if r.outcome == "review-error":
+        _record_failure_text(task_id, getattr(r, "error", None))
         return _terminal(task_id, "needs_human", "review-error")
     if r.verdict == "approve":
         return await _ship_tail(task_id, wt, emit)
@@ -739,9 +779,9 @@ async def _agy_continue(task_id: str, t: dict, emit) -> str:
             agy_handoff.record_claude_round(task_id, "review")
             return await _agy_claude_fix(task_id, t, wt, cfg, emit, source="review")
         store.set_state(task_id, "needs_choice", "review-findings")
-        notify.notify_async("coxd · needs your choice (agy)",
-                            f"{task_id}: review has findings — Send to agy or Let Claude fix",
-                            priority="high")
+        _notify_async("coxd · needs your choice (agy)",
+                      f"{task_id}: review has findings — Send to agy or Let Claude fix",
+                      "high", task_id=task_id, reason="review-findings")
         return "needs_choice"
     return _terminal(task_id, "needs_human", "review-findings")
 
@@ -769,6 +809,7 @@ async def _agy_claude_fix(task_id: str, t: dict, wt: Path, cfg: dict, emit,
     if wr.quota_reset_at:
         raise quota.QuotaWait(wr.quota_reset_at, "fix")
     if wr.is_error or not wr.session_id:
+        _record_failure_text(task_id, wr.summary)
         return _terminal(task_id, "needs_human", "worker-error")
     entry = registry.get_or_scout(t["repo"], wt)
     return await _gate_review_ship(task_id, wt, t["repo"], entry, cfg["worker_model"],
@@ -951,16 +992,127 @@ async def _resume_fix(task_id: str, wt: Path, model: str, emit, feedback: str,
     return False
 
 
+def _notify_async(title: str, message: str, priority: str = "default", *,
+                  task_id: str | None = None, reason: str | None = None) -> None:
+    fn = notify.notify_async
+    try:
+        params = inspect.signature(fn).parameters
+        accepts_meta = (
+            "task_id" in params
+            or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+        )
+    except (TypeError, ValueError):
+        accepts_meta = True
+    if accepts_meta:
+        fn(title, message, priority, task_id=task_id, reason=reason)
+    else:
+        fn(title, message, priority)
+
+
+def _lead_mode() -> str:
+    """Routing mode for lead-handleable needs_human alerts: silent (default), off, or high."""
+    raw = (os.environ.get("COXD_NOTIFY_LEAD_REASONS") or "").strip().lower()
+    return raw if raw in ("silent", "off", "high") else "silent"
+
+
+_login_lock = threading.Lock()
+
+
+def _now() -> float:
+    return time.time()
+
+
+def _login_alert_path() -> Path:
+    return registry.home() / "login_alert.json"
+
+
+def _login_alert_claim(now: float | None = None) -> bool:
+    """True (and records the time) if a 'login expired' alert may be sent now, i.e.
+    none went out in the last LOGIN_ALERT_INTERVAL_S. Persisted so a restart or a
+    burst of tasks cannot re-page. Claimed before sending so concurrent tasks can't
+    double-send."""
+    import triage
+    now = _now() if now is None else now
+    with _login_lock:
+        p = _login_alert_path()
+        last = 0.0
+        try:
+            last = float(json.loads(p.read_text()).get("last_sent", 0))
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+        if 0 <= now - last < triage.LOGIN_ALERT_INTERVAL_S:
+            return False
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_name(p.name + ".tmp")
+            tmp.write_text(json.dumps({"last_sent": now}))
+            os.replace(tmp, p)
+        except OSError:
+            pass  # can't persist: still send (better one extra page than none)
+        return True
+
+
+def _login_alert(now: float | None = None) -> bool:
+    if not _login_alert_claim(now):
+        return False
+    notify.notify_async(
+        "coxd · coxd login expired",
+        "Claude login has expired on the host. Run `claude login` there, then "
+        "resume the affected tasks.",
+        priority="high")
+    return True
+
+
+def _record_failure_text(task_id: str, text: str | None) -> None:
+    """Persist the error text of a worker/review error result as an `error` event, so
+    the alert layer can recognise an expired login (see triage.is_login_failure)."""
+    text = (text or "").strip()
+    if text:
+        try:
+            store.append_event(task_id, "error", {"error": text[:500]})
+        except Exception:  # best effort: never mask the real failure
+            pass
+
+
+def _alert_needs_human(task_id: str) -> None:
+    """The AFK ping for a task now in needs_human. Held while the one-shot auto-retry
+    is still pending (it pages only if the retry also fails); login failures collapse
+    into one rate-limited 'login expired' message."""
+    try:
+        import triage
+        t = store.get_task(task_id)
+        if not t or t.get("state") != "needs_human":
+            return
+        reason = t.get("reason")
+        evs = store.events(task_id)
+        retryable = bool(triage.triage(reason)["retry"]) or reason == "coxd-error"
+        if triage.is_login_failure(
+                reason, triage.current_attempt_events(evs) if retryable else []):
+            if t.get("lane") != AGY_LANE:
+                _login_alert()
+            return
+        if triage.retry_pending(t, evs):
+            return  # held: the auto-retry (~10 min) goes first; its failure pings
+        title = f"coxd · needs you ({reason})"
+        msg = f"{task_id} ({t['repo']})\n{triage.next_step_line(t)}"
+        if triage.owner_only(reason):
+            _notify_async(title, msg, "high", task_id=task_id, reason=reason)
+        else:
+            mode = _lead_mode()
+            if mode == "high":
+                _notify_async(title, msg, "high", task_id=task_id, reason=reason)
+            elif mode == "silent" and t.get("lane") != AGY_LANE:
+                _notify_async(title, msg, "low", task_id=task_id, reason=reason)
+    except Exception:  # an alert must never break a task
+        pass
+
+
 def _terminal(task_id: str, state: str, reason: str | None) -> str:
     store.set_state(task_id, state, reason)
-    if state in ("pr_ready", "needs_human"):  # the AFK ping
+    if state == "pr_ready":  # the AFK ping
         t = store.get_task(task_id)
-        if state == "pr_ready":
-            if t and t.get("lane") != AGY_LANE:
-                notify.notify_async("coxd · ready to merge", f"{task_id} ({t['repo']})")
-        else:
-            import triage
-            notify.notify_async(f"coxd · needs you ({reason})",
-                                f"{task_id} ({t['repo']})\n{triage.next_step_line(t)}",
-                                priority="high")
+        if t and t.get("lane") != AGY_LANE:
+            ready_digest.record(task_id)
+    elif state == "needs_human":
+        _alert_needs_human(task_id)
     return state

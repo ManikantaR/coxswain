@@ -62,6 +62,8 @@ def _setup_env(tmp_path: Path, real_chown: str) -> tuple[dict[str, str], Path, P
         "COXD_CACHE_DIR": str(work_dir / ".cache"),
         "COXD_WORKER_TMPDIR": str(work_dir.parent / "wtmp"),
         "COXD_GIT_PERMS": str(stub_lib),
+        # Hermetic: never inherit the host's real marker path from the ambient env.
+        "COXD_OWNER_MARKER": str(coxd_home / ".owner-repair-uidgid"),
     }
     return env, log_path, work_dir, claude_dir, coxd_home
 

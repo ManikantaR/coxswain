@@ -299,7 +299,7 @@ def test_pause_sleeps_90_between_tasks_only(tmp_path):
     assert len(sleep_n.read_text().splitlines()) == 90
 
 
-def test_ai_tool_guard_blocks_next_but_not_single_task(tmp_path):
+def test_ai_tool_guard_blocks_next_and_single_task(tmp_path):
     rows = [_row("task-test-1", issue=1, title="First task")]
     env, _, srv, marker, _, _ = _setup_next(tmp_path, "echo hi > new.txt\n", rows)
     try:
@@ -310,13 +310,13 @@ def test_ai_tool_guard_blocks_next_but_not_single_task(tmp_path):
             assert "plain terminal" in r.stderr
             assert not marker.exists()
 
-        # Single-task invocation is unaffected by CLAUDECODE / CLAUDE_CODE_ENTRYPOINT
-        ok_env = {**env, "CLAUDECODE": "1", "CLAUDE_CODE_ENTRYPOINT": "cli"}
-        r_single = subprocess.run(
-            [str(SCRIPT), "T1"], env=ok_env, input="y\n",
-            capture_output=True, text=True,
-        )
-        assert r_single.returncode == 0, r_single.stderr
+            r_single = subprocess.run(
+                [str(SCRIPT), "T1"], env=bad_env, input="y\n",
+                capture_output=True, text=True,
+            )
+            assert r_single.returncode == 2
+            assert "plain terminal" in r_single.stderr
+            assert not marker.exists()
     finally:
         srv.shutdown()
 

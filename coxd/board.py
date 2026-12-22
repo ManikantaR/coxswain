@@ -25,7 +25,9 @@ from zoneinfo import ZoneInfo
 import agy_handoff
 import agycompare
 import agyusage
+import autoarchive
 import automerge
+import ci_backpressure
 import ci_parity
 import decisions
 import factory
@@ -61,7 +63,7 @@ _STATE_STAGE = {"queued": 0, "provisioning": 0, "working": 0, "gating": 1,
                 "planning": 0, "waiting_agy": 0, "needs_choice": 2}
 _ACTIVE = {"planning", "provisioning", "working", "gating", "fixing", "reviewing", "shipping",
           "ci-watching"}
-_NEEDS_YOU = {"pr_ready", "needs_human", "waiting_agy", "needs_choice"}
+_NEEDS_YOU = {"needs_human", "needs_choice"}
 # Terminal, resolved states eligible for silent age-based archiving — never
 # pr_ready/needs_human, those always need a human look regardless of age.
 _ARCHIVABLE = store.ARCHIVABLE
@@ -567,6 +569,24 @@ def _plan_claude_models(evs: list[dict], plan_model: str | None) -> dict[str, st
 _is_archived = store.is_archived
 
 
+def _is_active_task(t: dict, arch: bool | None = None) -> bool:
+    """True if the task is non-archived and in a running (`_ACTIVE`) state."""
+    if arch is None:
+        arch = _is_archived(t)
+    return not arch and t["state"] in _ACTIVE
+
+
+def _active_count(tasks: list[dict] | None = None) -> int:
+    """Count of non-archived tasks currently in an active running state.
+
+    Shared by `_tasks_payload()["active"]`, `_factory_payload()["active_count"]`,
+    and `api_restart` so deploy tooling and the board always agree.
+    """
+    if tasks is None:
+        tasks = store.list_tasks()
+    return sum(1 for t in tasks if _is_active_task(t))
+
+
 _DEPLOY_CACHE: dict[str, tuple[float, bool]] = {}
 _DEPLOY_CACHE_TTL_S = 30.0
 
@@ -694,6 +714,8 @@ def _stall_info(t: dict, evs: list[dict], now: float, arch: bool) -> tuple[bool,
     """Return (stalled, idle_minutes) for a task without mutating state."""
     if arch or t["state"] not in _ACTIVE:
         return (False, None)
+    if ci_backpressure.is_waiting(t["id"]):
+        return (False, None)  # parked at the CI hold: waiting by design, never "stalled"
     threshold = _stall_minutes()
     if threshold == 0:
         return (False, None)
@@ -728,6 +750,9 @@ def _tasks_payload(show_archived: bool = False) -> dict:
     levels: dict[str, str] = {}  # one registry read per repo per poll
     budgets: dict[str, float] = {}  # one registry read per repo per poll
     parity: dict[str, dict | None] = {}  # gate-vs-CI check, once per repo per poll
+    ci_holds = ci_backpressure.all_holds()  # in-memory; no gh call
+    hold_by_slug = {h["slug"]: h for h in ci_holds}
+    hold_by_repo: dict[str, dict | None] = {}  # one slug lookup per repo per poll
     q_rows = [r for r in _agy_queue_cached() if r.get("files")]
     q_by_id = {r["id"]: r for r in q_rows}
     with timing_mod.timed("payload.events", quiet=True):
@@ -744,6 +769,7 @@ def _tasks_payload(show_archived: bool = False) -> dict:
     timing_mod.record("step", "payload.deploy_times", (time.perf_counter() - t_rows) * 1000.0,
                       quiet=True)
     t_rows = time.perf_counter()
+    aa_hours = autoarchive.configured_hours()
     for t in all_tasks:
         evs = evs_by_id[t["id"]]
         arch = _is_archived(t)
@@ -808,10 +834,22 @@ def _tasks_payload(show_archived: bool = False) -> dict:
             needs_kind = "auto-retry" if retry_s is not None else "owner"
         else:
             needs_kind = None
+        ci_hold = None
+        if hold_by_slug and not arch and (
+                t["state"] == "queued" or ci_backpressure.is_waiting(t["id"])):
+            if t["repo"] not in hold_by_repo:
+                try:
+                    hold_by_repo[t["repo"]] = hold_by_slug.get(
+                        ci_backpressure.slug_for(t.get("repo_path")) or "")
+                except Exception:  # noqa: BLE001 - display-only; fail open
+                    hold_by_repo[t["repo"]] = None
+            held = hold_by_repo[t["repo"]]
+            ci_hold = held["text"] if held else None
         rows.append({
             "id": t["id"], "title": task_title(t), "repo": t["repo"],
             "state": t["state"], "reason": t["reason"],
-            "status_text": _status_text(t, last_status, evs),
+            "status_text": ci_hold or _status_text(t, last_status, evs),
+            "ci_hold": ci_hold,
             "cost": t["cost"], "budget": budget,
             "ci_parity": (lambda p: None if not p or p["ok"] else p)(parity[t["repo"]]),
             "over_budget": scorecard.over_budget(t["cost"], budget),
@@ -828,7 +866,7 @@ def _tasks_payload(show_archived: bool = False) -> dict:
             "agy_tokens": info["agy_tokens"] if info else None,
             "agy_pickup": info["pickup"] if info else None,
             "waiting_since": info["waiting_since"] if info else None,
-            "active": not arch and t["state"] in _ACTIVE, "stalled": stalled, "idle_minutes": idle_minutes, "needs_you": not arch and t["state"] in _NEEDS_YOU,
+            "active": _is_active_task(t, arch), "stalled": stalled, "idle_minutes": idle_minutes, "needs_you": not arch and t["state"] in _NEEDS_YOU,
             "needs_kind": needs_kind, "retry_in_s": retry_s,
             "issue_url": issue_match.group(0) if issue_match else None,
             "issue_num": int(issue_match.group(1)) if issue_match else None,
@@ -854,7 +892,9 @@ def _tasks_payload(show_archived: bool = False) -> dict:
             "automerge_at": automerge.window_deadline(t, evs),
             "deployable": deployable,
             **({"merged_at": merged_at, "deployed_at": deployed_at,
-                "last_deploy_at": repo_last_deploy} if t["state"] == "landed" else {}),
+                "last_deploy_at": repo_last_deploy,
+                "auto_archive_at": autoarchive.auto_archive_at(t, evs, aa_hours)}
+               if t["state"] == "landed" else {}),
             "last": last_status,
             "timing": timing,
             "models": (info["models"] if is_agy else
@@ -874,7 +914,7 @@ def _tasks_payload(show_archived: bool = False) -> dict:
     with timing_mod.timed("payload.spend", quiet=True):
         spend_now = spend.status()  # cost_ledger: the one authoritative month total
     t_agg = time.perf_counter()
-    out = {"tasks": rows, "stages": STAGES,
+    out = {"tasks": rows, "stages": STAGES, "ci_holds": ci_holds,
             "agy_queue": _agy_queue_view(q_rows),
             "tz": tz,
             "needs_you": sum(r["needs_you"] for r in rows),
@@ -883,6 +923,7 @@ def _tasks_payload(show_archived: bool = False) -> dict:
             "active": sum(r["active"] for r in rows),
             "stalled": sum(r["stalled"] for r in rows),
             "archived": archived_count, "archive_days": _ARCHIVE_DAYS,
+            "auto_archive_hours": aa_hours,
             "model_spend": stepspend.month_spend(all_evs, tz, now, ledger_total=spend_now["mtd"]),
             "agy_spend": agyusage.month(all_evs, tz, now),
             "phase_bars": {
@@ -893,7 +934,8 @@ def _tasks_payload(show_archived: bool = False) -> dict:
             "outcomes": scorecard.outcomes_by_month(all_tasks, evs_by_id, now, tz),
             "agy_compare": agycompare.build(all_tasks, evs_by_id),
             "cost_trend": scorecard.weekly_cost_per_landed(all_tasks, evs_by_id, now, tz, weeks=8),
-            "factory": factory.status(), "intake": intake.status(), "pii": pii_health.pill(), "spend": spend_now}
+            "factory": {**factory.status(), "alerts_7d": store.notify_counts(7),
+                        "health": health_payload()}, "intake": intake.status(), "pii": pii_health.pill(), "spend": spend_now}
     timing_mod.record("step", "payload.aggregates", (time.perf_counter() - t_agg) * 1000.0,
                       quiet=True)
     return out
@@ -911,7 +953,7 @@ _PAYLOAD_MEMO: dict[bool, tuple[float, tuple, dict]] = {}  # show_archived -> (t
 def _memo_stamp() -> tuple:
     """Change marker for everything the payload reads from disk: the db (+WAL) and the
     small state files under the coxd home (registry entries, factory flag, pii, ...)."""
-    parts: list = [store.data_stamp()]
+    parts: list = [_AGY_STATUS_GEN, store.data_stamp()]
     home = registry.home()
     for d in (home, home / "repos", home / "pii"):
         try:
@@ -984,6 +1026,7 @@ async def api_agy_queue(_: Request) -> JSONResponse:
 # memory (lost on restart — the next post refills it), never used for a state transition.
 _AGY_STATUS: dict[str, dict] = {}
 _AGY_EVENT_AT: dict[str, float] = {}
+_AGY_STATUS_GEN = 0  # bumped per post: in-memory only, so the payload memo's db stamp can't see it
 AGY_EVENT_EVERY_S = 60
 _AGY_STATUS_MAX_BODY = 4096
 _AGY_ACTION_MAX = 120
@@ -1008,6 +1051,7 @@ def _agy_status_clean(body) -> tuple[dict | None, str]:
 
 async def api_task_agy_status(req: Request) -> JSONResponse:
     """The human's agy-next script reports one short progress line for the card."""
+    global _AGY_STATUS_GEN
     tid = req.path_params["tid"]
     t = store.get_task(tid)
     if t is None or t.get("lane") != "agy-handoff":
@@ -1029,6 +1073,7 @@ async def api_task_agy_status(req: Request) -> JSONResponse:
     now = time.time()
     st["ts"] = now
     _AGY_STATUS[tid] = st
+    _AGY_STATUS_GEN += 1
     if now - _AGY_EVENT_AT.get(tid, 0.0) >= AGY_EVENT_EVERY_S:
         _AGY_EVENT_AT[tid] = now
         store.append_event(tid, "agy-status", {k: st[k] for k in ("step", "action", "elapsed_s", "tokens")})
@@ -1088,6 +1133,15 @@ async def api_task_retry(req: Request) -> JSONResponse:
     return JSONResponse({"ok": True})
 
 
+def _agy_running_block(t: dict) -> JSONResponse | None:
+    if t["state"] == "waiting_agy" and agy_handoff.agy_active(store.events(t["id"])):
+        return JSONResponse(
+            {"error": "agy is running this card on the owner's machine; stop it there first"},
+            status_code=409,
+        )
+    return None
+
+
 async def api_task_stop(req: Request) -> JSONResponse:
     """Cancel an in-flight task in place — the missing option before today (see
     2026-07-27: a mistaken /retry on a task that already had a green PR raced
@@ -1100,6 +1154,8 @@ async def api_task_stop(req: Request) -> JSONResponse:
     if not t:
         return JSONResponse({"error": "unknown task"}, status_code=404)
     if t["state"] in ("queued", "waiting_agy"):  # not running on a worker: just dequeue
+        if blocked := _agy_running_block(t):
+            return blocked
         reason = "stopped-while-queued" if t["state"] == "queued" else "stopped-while-waiting"
         if not store.dequeue_task(tid, reason):
             return JSONResponse({"error": "task already started"}, status_code=409)
@@ -1215,6 +1271,8 @@ async def api_task_archive(req: Request) -> JSONResponse:
         )
         return JSONResponse({"error": msg}, status_code=400)
     if t["state"] in ("queued", "waiting_agy"):  # leave play so it can never start
+        if blocked := _agy_running_block(t):
+            return blocked
         reason = "archived-while-queued" if t["state"] == "queued" else "archived-while-waiting"
         if not store.dequeue_task(tid, reason):
             return JSONResponse({"error": "task already started"}, status_code=409)
@@ -1233,13 +1291,28 @@ async def api_task_unarchive(req: Request) -> JSONResponse:
     return JSONResponse({"ok": True})
 
 
+def health_payload() -> dict:
+    """Orchestrator health for the board panel and `/api/health` (the lead's heartbeat):
+    restarts, last restart/crash, sqlite lock waits and give-ups. `warn` is true when any
+    write gave up on a lock in the last 24 h."""
+    h = store.health_summary()
+    return {**h, "warn": h["lock_giveups_24h"] > 0}
+
+
+async def api_health(_: Request) -> JSONResponse:
+    return JSONResponse(await asyncio.to_thread(health_payload))
+
+
 def _factory_payload() -> dict:
     import quota
     return {
         **factory.status(),
+        "active_count": _active_count(),
         "quota_blocked_until": quota.blocked_until(),
         "host": os.environ.get("COXD_HOST_LABEL") or socket.gethostname(),
         "role": os.environ.get("COXD_ROLE") or "primary",
+        "alerts_7d": store.notify_counts(7),
+        "health": health_payload(),
     }
 
 
@@ -1268,13 +1341,14 @@ async def api_restart(_: Request) -> JSONResponse:
     and fresh credentials from disk). Refuses while any task is active: an
     in-flight SDK session would be orphaned mid-call, exactly what happened
     tonight requiring a manual worktree inspection + re-queue afterward."""
-    payload = await asyncio.to_thread(_tasks_payload)
-    if payload["active"] > 0:
+    active = await asyncio.to_thread(_active_count)
+    if active > 0:
         return JSONResponse(
-            {"error": f"{payload['active']} task(s) still active — wait for them "
+            {"error": f"{active} task(s) still active — wait for them "
                       "to finish or they'll be orphaned mid-session"}, status_code=409)
     import os
     import sys
+    os.environ["COXD_RESTART_REASON"] = "manual restart (board)"
     asyncio.get_event_loop().call_later(
         0.3, lambda: os.execv(sys.executable, [sys.executable] + sys.argv))
     return JSONResponse({"ok": True, "restarting": True})
@@ -1301,9 +1375,22 @@ async def api_repos(_: Request) -> JSONResponse:
     return JSONResponse({"repos": repos.list_repos()})
 
 
+def _ci_payload(get_ci) -> dict:
+    """The cached CI payload with each repo's back-pressure hold attached (`hold`)."""
+    payload = get_ci()
+    holds = {h["slug"]: h for h in ci_backpressure.all_holds()}
+    repos_list = payload.get("repos") if isinstance(payload, dict) else None
+    if not isinstance(repos_list, list):
+        return payload
+    # Copy: the cached payload is shared and must not be mutated from the request thread.
+    return {**payload, "repos": [
+        {**r, "hold": holds[r["slug"]]} if isinstance(r, dict) and r.get("slug") in holds else r
+        for r in repos_list]}
+
+
 async def api_ci(_: Request) -> JSONResponse:
     import ci_view
-    return JSONResponse(await asyncio.to_thread(ci_view.get_ci))
+    return JSONResponse(await asyncio.to_thread(_ci_payload, ci_view.get_ci))
 
 
 async def api_issues(req: Request) -> JSONResponse:
@@ -1669,6 +1756,7 @@ app = Starlette(middleware=[Middleware(_TimingMiddleware), Middleware(_GuardMidd
     Route("/api/task/{tid}/events", api_events),
     Route("/api/repos", api_repos),
     Route("/api/ci", api_ci),
+    Route("/api/health", api_health),
     Route("/api/issues", api_issues),
     Route("/api/dispatch", api_dispatch, methods=["POST"]),
     Route("/api/task/{tid}/plan", api_task_plan),
@@ -1734,7 +1822,7 @@ button:focus-visible,a:focus-visible,[role=menuitem]:focus-visible{outline:2px s
 .rmore{justify-self:start;margin-top:2px}
 .idrow{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.slug{font-family:ui-monospace,monospace;font-size:12px;color:var(--dim);background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:4px 8px;max-width:100%;overflow:hidden;text-overflow:ellipsis}.cidb{margin-top:0;padding:4px 10px;font-size:12px}
 button.danger{background:#2b1213;border-color:#7a2628;color:var(--bad)}.spconf button.danger{background:#b3261e;border-color:#b3261e;color:#fff}.spmsg{font-size:12px;color:var(--dim)}
-.agychoice ul{margin:6px 0;padding-left:18px}.chip{border-radius:8px;padding:1px 7px;font-size:11px;color:#fff;background:#888}.chip.sev-critical{background:#c0392b}.chip.sev-major{background:#d68910}.chip.sev-minor{background:#7f8c8d}.chip.budget{background:#b8860b;color:#fff}.chip.warn{background:#2a2110;color:var(--warn);border:1px solid #5a4310}#pst{color:var(--warn);border-color:#5a4310}#pst[hidden]{display:none}.lane{border-radius:4px;padding:1px 6px;font-size:10px;font-weight:700;letter-spacing:.5px;color:#fff;background:#555}.lane.agy{background:#138d90}.agybox{border:1px solid #138d90;border-radius:8px;padding:8px 10px;margin-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}.agybox code{flex:1 1 200px;min-width:0;overflow-x:auto;font-family:ui-monospace,monospace;font-size:13px;padding:6px 8px;background:#0006;border-radius:6px;margin:0;user-select:all}.agyplan{white-space:normal;max-height:300px;overflow:auto;padding:6px;border:1px solid #444;margin-top:6px;font-size:12px}.agyplan pre{background:#0006;padding:6px;overflow:auto}.agyc{font-size:15px;padding:10px 16px;flex:1}.agyc small{font-size:11px;opacity:.8}
+.agychoice ul{margin:6px 0;padding-left:18px}.chip{border-radius:8px;padding:1px 7px;font-size:11px;color:#fff;background:#888}.chip.sev-critical{background:#c0392b}.chip.sev-major{background:#d68910}.chip.sev-minor{background:#7f8c8d}.chip.budget{background:#b8860b;color:#fff}#hlthrow.warn .meta,#hlthrow.warn b{color:var(--warn)}.chip.warn{background:#2a2110;color:var(--warn);border:1px solid #5a4310}#pst{color:var(--warn);border-color:#5a4310}#pst[hidden]{display:none}.lane{border-radius:4px;padding:1px 6px;font-size:10px;font-weight:700;letter-spacing:.5px;color:#fff;background:#555}.lane.agy{background:#138d90}.agybox{border:1px solid #138d90;border-radius:8px;padding:8px 10px;margin-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}.agybox code{flex:1 1 200px;min-width:0;overflow-x:auto;font-family:ui-monospace,monospace;font-size:13px;padding:6px 8px;background:#0006;border-radius:6px;margin:0;user-select:all}.agyplan{white-space:normal;max-height:300px;overflow:auto;padding:6px;border:1px solid #444;margin-top:6px;font-size:12px}.agyplan pre{background:#0006;padding:6px;overflow:auto}.agyc{font-size:15px;padding:10px 16px;flex:1}.agyc small{font-size:11px;opacity:.8}
 #scwrap{border-bottom:1px solid var(--line);background:var(--panel)}#scorecard summary{cursor:pointer;font-weight:600;user-select:none}
 #agycmp{border-bottom:1px solid var(--line);background:var(--panel)}#agycmpd summary{cursor:pointer;font-weight:600;user-select:none}.acgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px;margin-top:8px}.acblk{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px}.acblk h4{margin:0 0 6px;font-size:12px;text-transform:uppercase;color:var(--dim)}.actbl{width:100%;border-collapse:collapse;font-size:12px}.actbl th,.actbl td{padding:3px 6px;border-bottom:1px solid var(--line);text-align:right}.actbl th:first-child,.actbl td:first-child{text-align:left;color:var(--dim)}.acspark{display:inline-flex;gap:2px;vertical-align:middle}.acdot{display:inline-block;width:8px;height:8px;border-radius:2px}.acdot.ac-ok{background:var(--ok)}.acdot.ac-fix{background:var(--warn)}.acdot.ac-bad{background:var(--bad)}.achint-ok{background:#0f2417;color:var(--ok);border-color:var(--ok)}.achint-warn{background:#2a2110;color:var(--warn);border-color:var(--warn)}.achint-dim{background:var(--bg);color:var(--dim);border-color:var(--line)}
 .pill.oc{padding:0 8px;font-size:11px}.oc-success{color:#7ddc9a;border-color:#2e6b44}.oc-flawed{color:#e0b040;border-color:#7a5f1c}.oc-blocked{color:#e07070;border-color:#7a2f2f}.oc-manual{color:#6cb6ff;border-color:#2c5a86}.octbl td.ocu{color:var(--dim)}.sctbl{width:100%;border-collapse:collapse;font-size:12px;margin-top:8px}.sctbl th,.sctbl td{text-align:right;padding:4px 6px;border-bottom:1px solid var(--line)}.sctbl th:first-child,.sctbl td:first-child,.sctbl th:nth-child(2),.sctbl td:nth-child(2){text-align:left}.sctbl tr.sctot td{font-weight:600;border-top:2px solid var(--line)}
@@ -1770,7 +1858,7 @@ header>#hostchip{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsi
 .conn{display:inline-flex;align-items:center;gap:6px}.cdot{width:8px;height:8px;border-radius:50%;background:var(--dim);flex:0 0 auto}.conn.ok .cdot{background:var(--ok)}.conn.warn .cdot{background:var(--warn)}.conn.bad .cdot{background:var(--bad)}.conn.warn{color:var(--warn)}.conn.bad{color:var(--bad)}
 #sysb{width:44px;height:44px;min-height:44px;padding:0;font-size:20px;line-height:1;border-radius:10px}
 #spline{display:block;width:100%;margin:0;border:0;border-bottom:1px solid var(--line);border-radius:0;background:var(--panel);color:var(--dim);text-align:left;padding:0 16px;min-height:36px;font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}#spline[hidden]{display:none}#spline.over{color:var(--bad);font-weight:600}
-#frow{display:flex;gap:8px;align-items:center;flex-wrap:wrap;max-width:820px;margin:0 auto;padding:8px 16px 0}#frow>*{margin-top:0}#frow button.pill{padding:3px 12px}#frow [hidden]{display:none}#lseg{display:inline-flex;border:1px solid var(--line);border-radius:999px;overflow:hidden}#lseg button{background:transparent;border:0;border-radius:0;color:var(--dim);padding:3px 12px;font-size:12.5px;cursor:pointer}#lseg button+button{border-left:1px solid var(--line)}#lseg button[aria-pressed=true],.rc[aria-pressed=true]{background:#1f3a5a;color:#cfe6ff}#rwrap{flex:1 1 100%;min-width:0}#rchips{display:flex;flex-wrap:nowrap;gap:6px;overflow-x:auto;scrollbar-width:none;padding-right:28px;-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 28px),transparent);mask-image:linear-gradient(to right,#000 calc(100% - 28px),transparent)}#rchips::-webkit-scrollbar{display:none}#rchips:empty{display:none}.rc{flex:0 0 auto;white-space:nowrap;background:transparent;border:1px solid var(--line);border-radius:999px;color:var(--dim);padding:3px 12px;font-size:12.5px;cursor:pointer}#fsum{max-width:820px;margin:0 auto;padding:6px 16px 0;color:var(--dim);font-size:12.5px}#fsum[hidden]{display:none}#fsum button,#clr{background:none;border:0;color:#6cb6ff;cursor:pointer;padding:0 2px;font-size:inherit;text-decoration:underline}
+#frow{display:flex;gap:8px;align-items:center;flex-wrap:wrap;max-width:820px;margin:0 auto;padding:8px 16px 0}#frow>*{margin-top:0}#frow button.pill{padding:3px 12px}#frow [hidden]{display:none}#sstrip{display:flex;flex-wrap:wrap;gap:6px;align-items:center;flex:1 1 100%;min-width:0}.sc{margin-top:0;white-space:nowrap;background:var(--panel);border:1px solid var(--line);border-radius:999px;color:var(--dim);padding:3px 10px;font-size:12.5px;cursor:pointer}.sc b{color:var(--fg)}.sc-warn{color:var(--warn);border-color:#5a4310}.sc-warn b{color:var(--warn)}.sc-ok{color:var(--ok);border-color:#1f4d2b}.sc-ok b{color:var(--ok)}.sc-work{color:#6cb6ff;border-color:#264c7a}.sc-work b{color:#6cb6ff}.sc[aria-pressed=true],#pst[aria-pressed=true]{background:#1f3a5a;color:#cfe6ff;border-color:#2c5a86}.sc[aria-pressed=true] b,#pst[aria-pressed=true] b{color:#fff}#lseg{display:inline-flex;border:1px solid var(--line);border-radius:999px;overflow:hidden}#lseg button{background:transparent;border:0;border-radius:0;color:var(--dim);padding:3px 12px;font-size:12.5px;cursor:pointer}#lseg button+button{border-left:1px solid var(--line)}#lseg button[aria-pressed=true],.rc[aria-pressed=true]{background:#1f3a5a;color:#cfe6ff}#rwrap{flex:1 1 100%;min-width:0}#rchips{display:flex;flex-wrap:nowrap;gap:6px;overflow-x:auto;scrollbar-width:none;padding-right:28px;-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 28px),transparent);mask-image:linear-gradient(to right,#000 calc(100% - 28px),transparent)}#rchips::-webkit-scrollbar{display:none}#rchips:empty{display:none}.rc{flex:0 0 auto;white-space:nowrap;background:transparent;border:1px solid var(--line);border-radius:999px;color:var(--dim);padding:3px 12px;font-size:12.5px;cursor:pointer}#fsum{max-width:820px;margin:0 auto;padding:6px 16px 0;color:var(--dim);font-size:12.5px}#fsum[hidden]{display:none}#fsum button,#clr{background:none;border:0;color:#6cb6ff;cursor:pointer;padding:0 2px;font-size:inherit;text-decoration:underline}
 #spdet{border-bottom:1px solid var(--line);background:var(--panel)}#spdet[hidden]{display:none}#spdet>summary{cursor:pointer;user-select:none;max-width:820px;margin:0 auto;padding:10px 16px;color:var(--dim);font-size:12.5px}#mspend{border-bottom:0}
 #spendbody,#scbody,#agycmpbody,.pipe,pre{overflow-x:auto;max-width:100%}
 .drow{flex-wrap:wrap}.drow input{min-width:0}.acgrid{grid-template-columns:repeat(auto-fit,minmax(min(300px,100%),1fr))}
@@ -1793,12 +1881,14 @@ header>#hostchip{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsi
 @media(min-width:900px){#tabs{top:52px;right:auto;bottom:0;width:180px;height:auto;padding:12px 8px;flex-direction:column;justify-content:flex-start;gap:4px;border-top:0;border-right:1px solid var(--line)}#tabs a{flex:0 0 auto;flex-direction:row;justify-content:flex-start;gap:10px;padding:0 12px;min-height:44px;border-radius:8px;font-size:14px}#tabs a.on{background:var(--bg)}.tbadge{position:static;margin-left:auto}#app{margin-left:180px;padding-bottom:0}#toast{bottom:20px}}
 </style></head><body>
 <div id=foff hidden>⏸ FACTORY OFF — nothing new will start; running tasks finish</div>
-<header><h1>▟ coxd</h1><span class="pill conn warn" id=conn><i class=cdot></i><span id=ctext>connecting…</span></span><span class=pill id=hostchip hidden></span><span class=pill id=pa>running <b>0</b><span id=pcap></span></span><span class=pill id=pst hidden>stalled <b>0</b></span><span class=spacer></span><button id=nb>+ Dispatch</button><button id=sysb aria-label="System" aria-haspopup=dialog aria-expanded=false aria-controls=syspanel>⋯</button></header>
+<header><h1>▟ coxd</h1><span class="pill conn warn" id=conn><i class=cdot></i><span id=ctext>connecting…</span></span><span class=pill id=hostchip hidden></span><span class=pill id=pa>running <b>0</b><span id=pcap></span></span><span class=spacer></span><button id=nb>+ Dispatch</button><button id=sysb aria-label="System" aria-haspopup=dialog aria-expanded=false aria-controls=syspanel>⋯</button></header>
 <div id=sys hidden><div id=sysbd></div><div id=syspanel role=dialog aria-modal=true aria-label="System">
 <div class=sh><b>System</b><span class=spacer></span><button id=sysx aria-label="Close">✕</button></div>
 <div class=srow><div><b>Factory</b><div class=meta id=ftxt>…</div></div><button id=fsw role=switch aria-checked=false aria-label="Factory on/off" title="Factory ON = picks up queued work. OFF = starts nothing new; running tasks finish."><i></i></button></div>
 <div class=sconf id=fconf hidden><span id=fconfq></span><button id=fno>Cancel</button><button id=fyes class=go>Confirm</button></div>
 <div class=smsg id=fmsg></div>
+<div class=srow><div><b>Alerts sent (7 d)</b><div class=meta id=salerts>none</div></div></div>
+<div class=srow id=hlthrow><div><b>Orchestrator health</b><div class=meta id=shealth>…</div></div></div>
 <div class=srow><div><b>Intake</b><div class=meta id=sintake>not checked yet</div></div></div>
 <div class=srow><div><b>Privacy denylist</b><div class=meta id=spii>—</div></div></div>
 <div class=srow><div><b>Restart coxd</b><div class=meta>Restarts the coxd process in place.</div></div><button id=rb>↻ Restart…</button></div>
@@ -1808,7 +1898,7 @@ header>#hostchip{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsi
 <div id=app>
 <button id=spline hidden></button>
 <div id=v-inbox class=view>
-<div id=frow><span class=pill id=pn>Needs you: <b>0</b></span><span class=pill id=pr hidden>Retrying soon: <b>0</b></span><div id=lseg role=group aria-label="Filter by lane"></div><div id=rwrap><div id=rchips role=group aria-label="Filter by repo"></div></div></div>
+<div id=frow><div id=sstrip role=group aria-label="Filter by status"></div><div id=lseg role=group aria-label="Filter by lane"></div><div id=rwrap><div id=rchips role=group aria-label="Filter by repo"></div></div></div>
 <div id=fsum hidden><span id=fsumt></span> · <button id=fclr type=button>Clear filters</button></div>
 <section id=dp hidden><div class=dform>
 <select id=drepo><option value="">— pick a repo —</option></select>
@@ -1855,7 +1945,8 @@ function compactPipe(st,names){const ST=names||STAGES;let dots='';for(let k=0;k<
 function vpipe(st,models,names,notes,planFirst){models=models||{};notes=notes||{};const ST=names||STAGES,AG=!!names&&!planFirst;let h='<div class=vpipe>';for(let k=0;k<ST.length;k++){let c,ic;if(k<st.i){c='done';ic='✓'}else if(k===st.i){c=st.status==='done'?'done':st.status==='error'?'error':'active';ic=st.status==='error'?'✕':(c==='done'?'✓':k+1)}else{c='';ic=k+1}const lbl=STAGE_LABEL[ST[k]]||ST[k];const mdl=AG&&k===1?'you'+(notes[1]?' · '+notes[1]:''):(models[k]||'');if(k>0)h+='<span class="seg'+(k<=st.i||(st.status==='done'&&k===st.i)?' on':'')+'"></span>';h+='<div class="step vstep '+c+'"'+(AG?'':' data-stage="'+(planFirst?k-1:k)+'" title="'+esc(planFirst?(k?STAGE_TIP[k-1]:PLAN_TIP):STAGE_TIP[k])+'"')+'><span class=dot>'+ic+'</span><span class=vlbl>'+esc(lbl)+'</span>'+(mdl?'<span class="mdl vmodel">'+esc(mdl)+'</span>':'')+'</div>'}return h+'</div>'}
 function prNumOf(u){const m=u&&String(u).match(/\\/pull\\/(\\d+)/);return m?m[1]:null}
 function cardAge(t){const m=t.timing;if(!m||typeof m!=='object')return '';if(t.state==='queued'&&num(m.queued_at))return 'queued '+dur(Date.now()/1000-m.queued_at);if(m.in_progress&&num(m.started_at)&&t.state!=='waiting_quota')return dur(Date.now()/1000-m.started_at);if(num(m.finished_at))return ago(m.finished_at);if(num(m.started_at))return ago(m.started_at);if(num(m.queued_at))return ago(m.queued_at);return ''}
-let LANE='all',REPOS=new Set(),showArchived=false,LAST=null;
+function archiveText(t,hours,nowSec){if(!hours||hours<=0||!t||t.auto_archive_at==null)return 'Auto-archive off';const rem=t.auto_archive_at-nowSec;if(rem<=0)return 'Auto-archives soon';if(rem<3600)return 'Auto-archives in ~'+Math.max(1,Math.round(rem/60))+'m';return 'Auto-archives in ~'+Math.round(rem/3600)+'h'}
+let LANE='all',REPOS=new Set(),STATUS=null,showArchived=false,LAST=null;
 function mdHtml(src){const out=[];let code=false,list=false;const inl=x=>esc(x).replace(/`([^`]+)`/g,'<code style="display:inline;padding:0;margin:0;background:none">$1</code>').replace(/[*][*]([^*]+)[*][*]/g,'<b>$1</b>');
 for(const ln of String(src||'').split('\\n')){if(/^```/.test(ln)){if(code){out.push('</pre>');code=false}else{if(list){out.push('</ul>');list=false}out.push('<pre>');code=true}continue}
 if(code){out.push(esc(ln)+'\\n');continue}
@@ -1869,16 +1960,17 @@ function copyDone(btn,txt){if(btn.dataset.lbl===undefined)btn.dataset.lbl=btn.te
 async function copyCmd(btn){try{await navigator.clipboard.writeText(btn.dataset.cmd);copyDone(btn,'Copied ✓')}catch(e){const code=btn.parentNode&&btn.parentNode.querySelector('code');if(code){const r=document.createRange();r.selectNodeContents(code);const sl=getSelection();sl.removeAllRanges();sl.addRange(r)}copyDone(btn,'selected — press Ctrl/Cmd+C')}}
 // Per-card render key + "is the user mid-edit in this card" guard (issue #173): the board updates
 // cards in place, and never replaces one the user is typing in.
-function applyFilters(tasks,f){return tasks.filter(t=>(f.archived||!t.archived)&&(f.lane==='all'||(t.lane==='agy'?'agy':'claude')===f.lane)&&(!f.repos.length||f.repos.includes(t.repo)))}
-function filterCounts(tasks,f){const vis=tasks.filter(t=>f.archived||!t.archived),ln=t=>t.lane==='agy'?'agy':'claude',inR=t=>!f.repos.length||f.repos.includes(t.repo),inL=t=>f.lane==='all'||ln(t)===f.lane;const lane={all:0,claude:0,agy:0},repos={};for(const t of vis){if(inR(t)){lane.all++;lane[ln(t)]++}if(inL(t)&&t.repo)repos[t.repo]=(repos[t.repo]||0)+1}return{total:vis.length,shown:vis.filter(t=>inR(t)&&inL(t)).length,lane,repos,needs_you:vis.filter(t=>t.needs_you).length,needs_owner:vis.filter(t=>t.needs_you&&t.needs_kind!=='auto-retry').length,retrying_soon:vis.filter(t=>t.needs_kind==='auto-retry').length,active:vis.filter(t=>t.active).length,stalled:vis.filter(t=>t.stalled).length}}
-function parseFilters(search){const p=new URLSearchParams(search||''),l=p.get('lane');return{lane:l==='claude'||l==='agy'?l:'all',repos:Array.from(new Set((p.get('repo')||'').split(',').map(x=>x.trim()).filter(Boolean))),archived:p.get('archived')==='1'}}
-function buildQuery(f){const q=[];if(f.lane&&f.lane!=='all')q.push('lane='+encodeURIComponent(f.lane));if(f.repos&&f.repos.length)q.push('repo='+f.repos.map(encodeURIComponent).join(','));if(f.archived)q.push('archived=1');return q.length?'?'+q.join('&'):''}
-function cardKey(t){return JSON.stringify([t.title,t.status_text,t.issue_num,(typeof expanded!=='undefined'&&expanded.has(t.id)),t.lane,t.agy_pickup,t.claude_split,t.claude_total,t.auto_fixed,t.waiting_since&&Math.floor(Date.now()/60000),t.agy_status&&[t.agy_status.ts,Math.floor(Date.now()/10000)],t.state,t.reason,t.archived,t.archived_at,t.archive_kind,t.cost,t.over_budget,t.outcome,t.plan_cost,t.plan_md&&t.plan_md.length,t.models,t.last,t.issue_url,t.resume_at,t.agy_round,t.quota_wait_at,t.timing&&[t.timing.started_at,t.timing.queued_at,t.timing.finished_at,t.timing.in_progress,t.timing.review_rounds,Math.floor((t.timing.paused_quota_s||0)/60)],t.agy_cmd,t.agy_wait,t.agy_usage,t.needs_you,t.choice,t.pr_url,t.deployable,t.merged_at,t.deployed_at,t.last_deploy_at,t.approve_auto,t.automerge_at,t.archivable,t.resumable,t.stage,t.stages,t.active,t.stalled,t.idle_minutes,t.needs_kind,t.retry_in_s!=null?(t.retry_in_s>=60?Math.round(t.retry_in_s/60):t.retry_in_s):null,t.budget,t.repo])}
+function statusKey(t){if(t.archived)return null;if(t.state==='waiting_quota')return 'quota';const g=typeof inboxGroup==='function'?inboxGroup(t):(t.state==='pr_ready'?'ready':t.state==='waiting_agy'?'mac':t.state==='needs_human'||t.state==='needs_choice'||t.needs_you?'needs':t.state==='queued'?'queued':t.active||['planning','provisioning','working','gating','fixing','reviewing','shipping','ci-watching'].includes(t.state)?'running':'recent');return g==='mac'?'agy':g==='recent'?null:g}
+function applyFilters(tasks,f){const sk=t=>typeof statusKey==='function'?statusKey(t):(t.archived?null:t.state==='waiting_quota'?'quota':t.state==='pr_ready'?'ready':t.state==='waiting_agy'?'agy':t.state==='needs_human'||t.state==='needs_choice'||t.needs_you?'needs':t.state==='queued'?'queued':t.active||['planning','provisioning','working','gating','fixing','reviewing','shipping','ci-watching'].includes(t.state)?'running':null);return tasks.filter(t=>(f.archived||!t.archived)&&(f.lane==='all'||(t.lane==='agy'?'agy':'claude')===f.lane)&&(!f.repos.length||f.repos.includes(t.repo))&&(!f.status||(f.status==='stalled'?(!t.archived&&!!t.stalled):sk(t)===f.status)))}
+function filterCounts(tasks,f){const vis=tasks.filter(t=>f.archived||!t.archived),ln=t=>t.lane==='agy'?'agy':'claude',inR=t=>!f.repos.length||f.repos.includes(t.repo),inL=t=>f.lane==='all'||ln(t)===f.lane,sk=t=>typeof statusKey==='function'?statusKey(t):(t.archived?null:t.state==='waiting_quota'?'quota':t.state==='pr_ready'?'ready':t.state==='waiting_agy'?'agy':t.state==='needs_human'||t.state==='needs_choice'||t.needs_you?'needs':t.state==='queued'?'queued':t.active||['planning','provisioning','working','gating','fixing','reviewing','shipping','ci-watching'].includes(t.state)?'running':null),inS=t=>!f.status||(f.status==='stalled'?(!t.archived&&!!t.stalled):sk(t)===f.status);const lane={all:0,claude:0,agy:0},repos={},status={running:0,queued:0,needs:0,ready:0,agy:0,quota:0,stalled:0};for(const t of vis){if(inR(t)){lane.all++;lane[ln(t)]++}if(inL(t)&&t.repo)repos[t.repo]=(repos[t.repo]||0)+1;if(inR(t)&&inL(t)){const k=sk(t);if(k&&k in status)status[k]++;if(!t.archived&&t.stalled)status.stalled++}}return{total:vis.length,shown:vis.filter(t=>inR(t)&&inL(t)&&inS(t)).length,lane,repos,status,needs_you:vis.filter(t=>t.needs_you).length,needs_owner:vis.filter(t=>t.needs_you&&t.needs_kind!=='auto-retry').length,retrying_soon:vis.filter(t=>t.needs_kind==='auto-retry').length,active:vis.filter(t=>t.active).length,stalled:vis.filter(t=>t.stalled).length}}
+function parseFilters(search){const p=new URLSearchParams(search||''),l=p.get('lane'),st=p.get('status');return{lane:l==='claude'||l==='agy'?l:'all',repos:Array.from(new Set((p.get('repo')||'').split(',').map(x=>x.trim()).filter(Boolean))),archived:p.get('archived')==='1',status:['running','queued','needs','ready','agy','quota','stalled'].includes(st)?st:null}}
+function buildQuery(f){const q=[];if(f.lane&&f.lane!=='all')q.push('lane='+encodeURIComponent(f.lane));if(f.repos&&f.repos.length)q.push('repo='+f.repos.map(encodeURIComponent).join(','));if(f.status&&['running','queued','needs','ready','agy','quota','stalled'].includes(f.status))q.push('status='+encodeURIComponent(f.status));if(f.archived)q.push('archived=1');return q.length?'?'+q.join('&'):''}
+function cardKey(t){return JSON.stringify([t.title,t.status_text,t.ci_hold,t.issue_num,(typeof expanded!=='undefined'&&expanded.has(t.id)),t.lane,t.agy_pickup,t.claude_split,t.claude_total,t.auto_fixed,t.waiting_since&&Math.floor(Date.now()/60000),t.agy_status&&[t.agy_status.ts,Math.floor(Date.now()/10000)],t.state,t.reason,t.archived,t.archived_at,t.archive_kind,t.cost,t.over_budget,t.outcome,t.plan_cost,t.plan_md&&t.plan_md.length,t.models,t.last,t.issue_url,t.resume_at,t.agy_round,t.quota_wait_at,t.timing&&[t.timing.started_at,t.timing.queued_at,t.timing.finished_at,t.timing.in_progress,t.timing.review_rounds,Math.floor((t.timing.paused_quota_s||0)/60)],t.agy_cmd,t.agy_wait,t.agy_usage,t.needs_you,t.choice,t.pr_url,t.deployable,t.merged_at,t.deployed_at,t.last_deploy_at,t.auto_archive_at,(t.state==='landed'&&!t.archived?Math.floor(Date.now()/60000):0),(typeof AA_HOURS!=='undefined'?AA_HOURS:null),t.approve_auto,t.automerge_at,t.archivable,t.resumable,t.stage,t.stages,t.active,t.stalled,t.idle_minutes,t.needs_kind,t.retry_in_s!=null?(t.retry_in_s>=60?Math.round(t.retry_in_s/60):t.retry_in_s):null,t.budget,t.repo])}
 function cardBusy(el){const a=document.activeElement;if(a&&el.contains(a)){const n=String(a.tagName||'').toUpperCase();if(n==='INPUT'||n==='TEXTAREA'||n==='SELECT'||a.isContentEditable)return true}const rn=el.querySelector('.rsnote');if(rn&&String(rn.value||'')!=='')return true;const sc=el.querySelector('.spconf');if(sc&&!sc.hidden)return true;if(el.querySelector('.ovm:not([hidden])'))return true;return !!(el.querySelector('.agyb[data-copied]')||el.querySelector('.cidb[data-copied]'))}
-// Inbox view (issue #176): one first-match-wins group per task. pr_ready and waiting_agy are
-// needs_you states server-side but get their own labelled groups; the rest of needs_you is 'needs'.
+// Inbox view (issue #176): one first-match-wins group per task. pr_ready and waiting_agy
+// get their own labelled groups; needs_you is needs_human and needs_choice ('needs').
 const GROUPS=[['needs','Needs you'],['ready','Ready to merge'],['mac','Waiting on your Mac'],['running','Running'],['queued','Queued'],['recent','Recent']];
-function inboxGroup(t){if(t.archived)return 'recent';if(t.state==='pr_ready')return 'ready';if(t.state==='waiting_agy')return 'mac';if(t.needs_you)return 'needs';if(t.state==='queued')return 'queued';if(t.active)return 'running';return 'recent'}
+function inboxGroup(t){if(t.archived)return 'recent';if(t.state==='pr_ready')return 'ready';if(t.state==='waiting_agy')return 'mac';if(t.state==='needs_human'||t.state==='needs_choice'||t.needs_you)return 'needs';if(t.state==='queued')return 'queued';if(t.active||['planning','provisioning','working','gating','fixing','reviewing','shipping','ci-watching'].includes(t.state))return 'running';return 'recent'}
 // agy "Ready to run" commands live on the task card; the strip only keeps rows with no card of their own.
 function nextUpRest(q,tasks){if(!q)return q;const shown=new Set((tasks||[]).filter(t=>t.state==='waiting_agy'&&t.agy_cmd).map(t=>t.id));return Object.assign({},q,{ready:(q.ready||[]).filter(r=>!shown.has(r.id))})}
 function renderNextUp(q){const el=document.getElementById('nextup');const rdy=(q&&q.ready)||[],wt=(q&&q.waiting)||[];if(!rdy.length&&!wt.length){el.hidden=true;el.innerHTML='';return}el.hidden=false;let h='<div class=nup>';for(const r of rdy){const n=Number(r.files_count)||0;h+='<div class=nuprow><span class="lane agy">AGY</span><b>Ready to run</b><span class=meta>'+esc(r.repo)+(r.issue!=null?' #'+esc(String(r.issue)):'')+(r.title?' · '+esc(r.title):'')+'</span><code>'+esc(r.cmd)+'</code><button class=agyb data-cmd="'+esc(r.cmd)+'">Copy</button><span class=meta>'+esc(r.model)+' · '+n+' files</span></div>'}for(const w of wt){const bl=(w.blocked_by||[]).map(x=>esc(x)).join(', ');h+='<div class=nuprow><span class="lane agy">AGY</span><b>Waiting</b><span class=meta>'+esc(w.repo)+(w.issue!=null?' #'+esc(String(w.issue)):'')+(w.title?' · '+esc(w.title):'')+' · waits for '+bl+' to merge</span></div>'}h+='</div>';el.innerHTML=h;el.querySelectorAll('button[data-cmd]').forEach(b=>b.onclick=()=>copyCmd(b))}
@@ -1927,9 +2019,9 @@ let evs=tagStages(d.events||[]);const fs=feedFilter.get(id);
 let head='';if(fs!=null){evs=evs.filter(e=>e._stage===fs);head='── showing '+(fs<0?'PLAN':STAGES[fs].toUpperCase())+' only — click that step again to show everything ──\\n\\n'}
 el.textContent=head+evs.map(e=>feedLine(e,'['+fmtTime(e.ts)+'] ')).join('\\n').replace(/^\\n/,'')}
 let FACTORY_PAUSED=null;
-let HOST='',GOT=false,offT=null,fsig=null;
+let HOST='',GOT=false,offT=null,fsig=null,ssig=null;
 function setHost(h){HOST=h;const c=document.getElementById('hostchip');c.textContent=h;c.hidden=!h}
-let TZ='America/New_York';
+let TZ='America/New_York',AA_HOURS=24;
 let connState='connecting',lastMsg=0;
 function paintConn(){const c=document.getElementById('conn'),t=document.getElementById('ctext');let cls='warn',tx='connecting…';if(connState==='live'){const age=Math.floor((Date.now()-lastMsg)/1000);if(lastMsg&&age>15){tx='stale '+age+'s'}else{cls='ok';tx='live'}}else if(connState==='offline'){cls='bad';tx='offline'}else if(connState==='reconnecting'){tx='reconnecting…'}c.className='pill conn '+cls;t.textContent=tx}
 function setConn(st){connState=st;paintConn()}
@@ -1959,18 +2051,19 @@ for(const e of document.querySelectorAll('.amcd[data-am]')){const r=parseFloat(e
 function showOffline(){if(GOT)return;sig=null;setConn('offline');const m=document.getElementById('board');m.innerHTML='<div class="empty offline" id=offline-panel><h2>coxd is not running on this machine</h2>'+(HOST?'<div class=meta>host: '+esc(HOST)+'</div>':'')+'<p><button id=retry>Retry</button></p></div>';document.getElementById('retry').onclick=()=>{m.innerHTML='<div class=empty>Loading…</div>';startWatch()}}
 function startWatch(){clearTimeout(offT);offT=setTimeout(showOffline,5000);fetch('/api/factory').then(r=>{if(!r.ok)throw 0;return r.json()}).then(renderFactory).catch(()=>{clearTimeout(offT);showOffline()});connect()}
 function sparkHtml(tr){if(!Array.isArray(tr)||!tr.length)return '';const vals=tr.filter(v=>typeof v==='number'&&isFinite(v));const tip=tr.map((v,i)=>'W-'+(tr.length-1-i)+': '+(typeof v==='number'&&isFinite(v)?'$'+v.toFixed(2):'—')).join(' · ');if(!vals.length)return '<span class="spark meta" title="'+esc(tip)+'">8w $/landed: —</span>';const mx=Math.max(...vals,0.01),w=88,h=18,bw=8,gap=3;const rects=tr.map((v,i)=>{const x=i*(bw+gap);if(typeof v!=='number'||!isFinite(v))return '<rect x="'+x+'" y="'+(h-2)+'" width="'+bw+'" height="2" fill="#2a3140"/>';const bh=Math.max(2,Math.round((v/mx)*(h-2)));return '<rect x="'+x+'" y="'+(h-bh)+'" width="'+bw+'" height="'+bh+'" rx="1" fill="#3b82f6"/>'}).join('');const last=vals[vals.length-1];return '<span class="spark meta" title="'+esc(tip)+'">8w $/landed <svg width="'+w+'" height="'+h+'" viewBox="0 0 '+w+' '+h+'" aria-label="8-week Claude cost per landed task">'+rects+'</svg> $'+last.toFixed(2)+'</span>'}
-function phaseBarsHtml(pb){if(!pb||typeof pb!=='object')return '';const PS=['plan','implement','fix','review'];const rows=[];for(const[plab,pd]of[['month',pb.month],['all-time',pb.all_time]]){if(!pd||typeof pd!=='object')continue;for(const ln of['claude','agy']){const d=pd[ln];if(!d||!(d.total>0))continue;const bp=d.by_phase||{};const tip=PS.map(p=>p+' $'+(bp[p]||0).toFixed(2)).join(' · ');const segs=PS.map(p=>{const v=bp[p]||0;return v>0?'<span class="pb-'+p+'" style="width:'+(v/d.total*100).toFixed(1)+'%"></span>':''}).join('');rows.push('<div class=pbar-row title="'+esc(plab+' · '+ln+': '+tip)+'"><span class=pbar-lbl>'+esc(plab+' · '+ln)+' ($'+d.total.toFixed(2)+')</span><span class=pbar>'+segs+'</span></div>')}}if(!rows.length)return '';return rows.join('')+'<div class=pbar-leg>'+PS.map(p=>'<span><i class="pb-'+p+'"></i>'+esc(p)+'</span>').join('')+'</div>'}
-function renderSpend(sp,pb,tr,ag){const el=document.getElementById('mspend'),hasAg=ag&&ag.runs>0;if(!sp&&!hasAg){el.hidden=true;spSig=null;return}el.hidden=false;const sk=JSON.stringify([sp,pb,tr,ag]);if(sk===spSig)return;spSig=sk;const tip=(sp&&sp.unknown_tip)||UNK_TIP;const fmod=o=>Object.entries(o||{}).map(([m,v])=>(m===UNK_LABEL?'<span class=unk-lbl title="'+esc(tip)+'">'+esc(m)+'</span>':esc(m))+' $'+v.toFixed(2)).join(' · ')||'—';const fm=o=>Object.entries(o||{}).map(([m,v])=>esc(m)+' $'+v.toFixed(2)).join(' · ')||'—';var laneSplit='';if(pb&&pb.month&&pb.month.claude&&pb.month.agy){var clTot=pb.month.claude.total||0;var agBp=pb.month.agy.by_phase||{};var agPR=(agBp.plan||0)+(agBp.review||0);laneSplit=' <span class=meta>· claude lane '+esc(usd(clTot))+' · agy lane (plan+review) '+esc(usd(agPR))+'</span>'}let h=sp?'<b>Spend this month</b> $'+(sp.total||0).toFixed(2)+laneSplit+sparkHtml(tr)+'<div class=meta>by model: '+fmod(sp.by_model)+'</div><div class=meta>by phase: '+fm(sp.by_phase)+'</div>'+phaseBarsHtml(pb):'<b>Spend this month</b>'+laneSplit;if(hasAg)h+='<div class=meta title="≈ API price (paid by subscription)">agy (subscription): '+esc(String(ag.runs))+' runs · '+esc(((ag.tokens||0)/1e6).toFixed(2))+' M tokens · ≈'+esc(usd(ag.est_usd))+'</div>';document.getElementById('spendbody').innerHTML=h}
+function phaseBarsHtml(pb){if(!pb||typeof pb!=='object')return '';const PS=['plan','implement','fix','review'];const LLAB={claude:'Claude on claude-lane tasks',agy:'Claude on agy-lane tasks'};const rows=[];for(const[plab,pd]of[['month',pb.month],['all-time',pb.all_time]]){if(!pd||typeof pd!=='object')continue;for(const ln of['claude','agy']){const d=pd[ln];if(!d||!(d.total>0))continue;const bp=d.by_phase||{};const llab=LLAB[ln]||ln;const tip=PS.map(p=>p+' $'+(bp[p]||0).toFixed(2)).join(' · ');const segs=PS.map(p=>{const v=bp[p]||0;return v>0?'<span class="pb-'+p+'" style="width:'+(v/d.total*100).toFixed(1)+'%"></span>':''}).join('');rows.push('<div class=pbar-row title="'+esc(plab+' · '+llab+': '+tip)+'"><span class=pbar-lbl>'+esc(plab+' · '+llab)+' ($'+d.total.toFixed(2)+')</span><span class=pbar>'+segs+'</span></div>')}}if(!rows.length)return '';return rows.join('')+'<div class=pbar-leg>'+PS.map(p=>'<span><i class="pb-'+p+'"></i>'+esc(p)+'</span>').join('')+'</div>'}
+function renderSpend(sp,pb,tr,ag){const el=document.getElementById('mspend'),hasAg=ag&&ag.runs>0;if(!sp&&!hasAg){el.hidden=true;spSig=null;return}el.hidden=false;const sk=JSON.stringify([sp,pb,tr,ag]);if(sk===spSig)return;spSig=sk;const tip=(sp&&sp.unknown_tip)||UNK_TIP;const fmod=o=>Object.entries(o||{}).map(([m,v])=>(m===UNK_LABEL?'<span class=unk-lbl title="'+esc(tip)+'">'+esc(m)+'</span>':esc(m))+' $'+v.toFixed(2)).join(' · ')||'—';const fm=o=>Object.entries(o||{}).map(([m,v])=>esc(m)+' $'+v.toFixed(2)).join(' · ')||'—';var laneSplit='';if(pb&&pb.month&&pb.month.claude&&pb.month.agy){var clTot=pb.month.claude.total||0;var agBp=pb.month.agy.by_phase||{};var agPR=(agBp.plan||0)+(agBp.review||0);laneSplit=' <span class=meta>· '+esc('Claude on claude-lane tasks')+' '+esc(usd(clTot))+' · '+esc('Claude on agy-lane tasks (plan+review)')+' '+esc(usd(agPR))+'</span>'}const clSpend=(sp&&sp.total)||0,agEst=hasAg?(ag.est_usd||0):0;const totLine=hasAg?usd(clSpend)+' Claude + ≈'+usd(agEst)+' agy est. = '+usd(clSpend+agEst):usd(clSpend)+' Claude';let h=sp?'<b>Spend this month</b> '+esc(totLine)+laneSplit+sparkHtml(tr)+'<div class=meta>by model: '+fmod(sp.by_model)+'</div><div class=meta>by phase: '+fm(sp.by_phase)+'</div>'+phaseBarsHtml(pb):'<b>Spend this month</b> '+esc('≈'+usd(agEst)+' agy est.')+laneSplit;if(hasAg)h+='<div class=meta title="'+esc('≈ API price (paid by subscription)')+'">'+esc('agy subscription (est.):')+' '+esc(String(ag.runs))+' runs · '+esc(((ag.tokens||0)/1e6).toFixed(2))+' M tokens · ≈'+esc(usd(ag.est_usd))+'</div>';document.getElementById('spendbody').innerHTML=h}
 const OUTCOMES=['success','flawed','blocked','manual'];let ocSig=null;
-function renderOutcomes(oc){const body=document.getElementById('ocbody');if(!body)return;if(!oc||typeof oc!=='object'){body.innerHTML='';ocSig=null;return}const sk=JSON.stringify(oc);if(sk===ocSig)return;ocSig=sk;const usd2=v=>'$'+Number(v).toFixed(2);const cell=c=>{if(!c||!c.count)return'0';let x=String(c.count);if(c.total_cost!=null)x+=' · '+usd2(c.total_cost);if(c.cost_unknown)x+=(c.total_cost!=null?' + ':' · ')+c.cost_unknown+' unknown';return x};const sec=(label,rows)=>{if(!Array.isArray(rows)||!rows.length)return'<h4>'+esc(label)+'</h4><div class=meta>no graded tasks</div>';const trs=rows.map(r=>{const cl=r.classes||{};const pl=r.post_landing||{};const plc=pl.pct==null?'-':Number(pl.pct).toFixed(0)+'% ('+(pl.clean||0)+'/'+(pl.graded||0)+')';const cpm=r.cost_per_merged==null?(r.landed&&!r.landed_known?'unknown':'-'):usd2(r.cost_per_merged);return'<tr><td>'+esc(r.repo)+'</td>'+OUTCOMES.map(k=>'<td>'+esc(cell(cl[k]))+'</td>').join('')+'<td>'+esc(String(r.landed||0))+'</td><td>'+esc(cpm)+'</td><td>'+esc(plc)+'</td></tr>'}).join('');return'<h4>'+esc(label)+'</h4><table class="sctbl octbl"><thead><tr><th>Repo</th><th>Success</th><th>Flawed</th><th>Blocked</th><th>Manual</th><th>Landed</th><th>$ / merged PR</th><th>Clean after 7d</th></tr></thead><tbody>'+trs+'</tbody></table>'};body.innerHTML=sec('Outcomes: this month',oc.current)+sec('Outcomes: last month',oc.previous)}
-function renderScorecard(rows){const wrap=document.getElementById('scwrap'),body=document.getElementById('scbody');if(!Array.isArray(rows)||!rows.length){wrap.hidden=true;scSig=null;return}wrap.hidden=false;const sk=JSON.stringify(rows);if(sk===scSig)return;scSig=sk;const pct=(v,p,t)=>v==null?'—':v.toFixed(0)+'%'+(t!=null?' ('+p+'/'+t+')':'');const mon=v=>v==null?'—':'$'+v.toFixed(2);const strk=r=>r.streak_current==null?'—':r.streak_current+'/'+r.streak_best;const trs=rows.map(r=>'<tr'+(r.is_total?' class=sctot':'')+'><td>'+esc(r.repo)+'</td><td>'+esc(r.lane)+'</td><td>'+r.landed+'</td><td>'+r.needs_you+'</td><td>'+esc(pct(r.first_review_pct,r.first_review_passed,r.first_review_total))+'</td><td>'+esc(pct(r.first_gate_pct,r.first_gate_passed,r.first_gate_total))+'</td><td>'+esc(mon(r.median_cost))+'</td><td>'+esc(mon(r.total_cost))+'</td><td>'+esc(strk(r))+'</td><td>'+esc(pct(r.post_clean_pct,r.post_clean,r.post_graded))+'</td></tr>').join('');body.innerHTML='<table class=sctbl><thead><tr><th>Repo</th><th>Lane</th><th>Landed</th><th>Needs you</th><th>1st review</th><th>1st gate</th><th>Median $</th><th>Total $</th><th>Streak</th><th>Clean after 7d</th></tr></thead><tbody>'+trs+'</tbody></table>'}
+function renderOutcomes(oc){const body=document.getElementById('ocbody');if(!body)return;if(!oc||typeof oc!=='object'){body.innerHTML='';ocSig=null;return}const sk=JSON.stringify(oc);if(sk===ocSig)return;ocSig=sk;const usd2=v=>'$'+Number(v).toFixed(2);const unkTip='These tasks have no cost data: agy-lane runs (subscription, not billed per task) and tasks from before usage was recorded';const cell=c=>{if(!c||!c.count)return'0';let x=esc(String(c.count));if(c.total_cost!=null)x+=' · '+esc(usd2(c.total_cost));if(c.cost_unknown)x+=(c.total_cost!=null?' + ':' · ')+'<span title="'+esc(unkTip)+'" class=unk-lbl>'+esc(String(c.cost_unknown)+' unknown')+'</span>';return x};const sec=(label,rows)=>{if(!Array.isArray(rows)||!rows.length)return'<h4>'+esc(label)+'</h4><div class=meta>no graded tasks</div>';const trs=rows.map(r=>{const cl=r.classes||{};const pl=r.post_landing||{};const plc=pl.pct==null?'-':Number(pl.pct).toFixed(0)+'% ('+(pl.clean||0)+'/'+(pl.graded||0)+')';const cpm=r.cost_per_merged==null?(r.landed&&!r.landed_known?'<span title="'+esc(unkTip)+'" class=unk-lbl>unknown</span>':'-'):esc(usd2(r.cost_per_merged));return'<tr><td>'+esc(r.repo)+'</td>'+OUTCOMES.map(k=>'<td>'+cell(cl[k])+'</td>').join('')+'<td>'+esc(String(r.landed||0))+'</td><td>'+cpm+'</td><td>'+esc(plc)+'</td></tr>'}).join('');return'<h4>'+esc(label)+'</h4><table class="sctbl octbl"><thead><tr><th>Repo</th><th>Success</th><th>Flawed</th><th>Blocked</th><th>Manual</th><th>Landed</th><th>$ / merged PR</th><th>Clean after 7d</th></tr></thead><tbody>'+trs+'</tbody></table>'};body.innerHTML=sec('Outcomes: this month',oc.current)+sec('Outcomes: last month',oc.previous)}
+function renderScorecard(rows){const wrap=document.getElementById('scwrap'),body=document.getElementById('scbody');if(!Array.isArray(rows)||!rows.length){wrap.hidden=true;scSig=null;return}wrap.hidden=false;const sk=JSON.stringify(rows);if(sk===scSig)return;scSig=sk;const pct=(v,p,t)=>v==null?'—':v.toFixed(0)+'%'+(t!=null?' ('+p+'/'+t+')':'');const mon=v=>v==null?'—':'$'+v.toFixed(2);const strk=r=>r.streak_current==null?'—':r.streak_current+'/'+r.streak_best;const agTip='Claude cost only; agy runs are on the subscription';const trs=rows.map(r=>{const ct=r.lane==='agy'?' title="'+esc(agTip)+'"':'';return'<tr'+(r.is_total?' class=sctot':'')+'><td>'+esc(r.repo)+'</td><td>'+esc(r.lane)+'</td><td>'+r.landed+'</td><td>'+r.needs_you+'</td><td>'+esc(pct(r.first_review_pct,r.first_review_passed,r.first_review_total))+'</td><td>'+esc(pct(r.first_gate_pct,r.first_gate_passed,r.first_gate_total))+'</td><td'+ct+'>'+esc(mon(r.median_cost))+'</td><td'+ct+'>'+esc(mon(r.total_cost))+'</td><td>'+esc(strk(r))+'</td><td>'+esc(pct(r.post_clean_pct,r.post_clean,r.post_graded))+'</td></tr>'}).join('');body.innerHTML='<table class=sctbl><thead><tr><th>Repo</th><th>Lane</th><th>Landed</th><th>Needs you</th><th>1st review</th><th>1st gate</th><th>Median $</th><th>Total $</th><th>Streak</th><th>Clean after 7d</th></tr></thead><tbody>'+trs+'</tbody></table>'}
 var acSig=null;
-function renderAgyCompare(ac){var sec=document.getElementById('agycmp'),body=document.getElementById('agycmpbody'),hp=document.getElementById('agyhint');if(!sec||!body||!hp)return;if(!ac||typeof ac!=='object'){sec.hidden=true;acSig=null;return}sec.hidden=false;var sk=JSON.stringify(ac);if(sk===acSig)return;acSig=sk;var hint=ac.hint||{};var hText='',hCls='achint-dim';if(hint.state==='ready'){hText=hint.text||('small: '+(hint.approved||0)+'/'+(hint.of||5)+' approved within 1 round, ready for medium');hCls='achint-ok'}else if(hint.state==='not_yet'){hText=hint.text||('small: '+(hint.approved||0)+'/'+(hint.of||5)+' approved within 1 round');hCls='achint-warn'}else{var hn=hint.n!=null?hint.n:0,hneed=hint.need!=null?hint.need:5;hText=hint.text||('small: '+hn+'/'+hneed+' collecting');hCls='achint-dim'}hp.className='pill '+hCls;hp.textContent=hText;var groups=ac.groups||[],byKey={};for(var i=0;i<groups.length;i++){var g=groups[i];if(g)byKey[g.size+':'+g.lane]=g}function fmtPct(v){return v==null?'—':Number(v).toFixed(0)+'%'}function fmtNum1(v){return v==null?'—':Number(v).toFixed(1)}function fmtNum2(v){return v==null?'—':Number(v).toFixed(2)}function fmtUsd(v){return v==null?'—':'$'+Number(v).toFixed(2)}function fmtMin(v){return v==null?'—':Number(v).toFixed(1)+'m'}function fmtSpark(sp){if(!sp||!sp.length)return '—';var out='<span class=acspark>';for(var j=0;j<sp.length;j++){var r=sp[j];var c=r==='approved'?'ac-ok':(r==='needed_fixes'?'ac-fix':'ac-bad');out+='<span class="acdot '+c+'" title="'+esc(r)+'"></span>'}return out+'</span>'}function col(g,v,fn){var fin=g.finished||0;if(v==null)return fin<5?'collecting ('+fin+'/5)':'—';return fn(v)}function colSpark(g){var sp=g.spark;if(sp&&sp.length)return fmtSpark(sp);var fin=g.finished||0;return esc(fin<5?'collecting ('+fin+'/5)':'—')}var sizes=['small','medium'],h='<div class=acgrid>';for(var si=0;si<sizes.length;si++){var sz=sizes[si],cg=byKey[sz+':claude']||{},ag=byKey[sz+':agy']||{};var cCnt=cg.tasks?String(cg.tasks):'—',aCnt=ag.tasks?String(ag.tasks):'—';h+='<div class=acblk><h4>size: '+esc(sz)+'</h4><table class=actbl><thead><tr><th>Metric</th><th>claude</th><th>agy</th></tr></thead><tbody><tr><td>tasks</td><td>'+esc(cCnt)+'</td><td>'+esc(aCnt)+'</td></tr><tr><td>first-pass %</td><td>'+esc(col(cg,cg.first_pass_pct,fmtPct))+'</td><td>'+esc(col(ag,ag.first_pass_pct,fmtPct))+'</td></tr><tr><td>median fix rounds</td><td>'+esc(col(cg,cg.median_fix_rounds,fmtNum1))+'</td><td>'+esc(col(ag,ag.median_fix_rounds,fmtNum1))+'</td></tr><tr><td>crit+major / task</td><td>'+esc(col(cg,cg.crit_major_per_task,fmtNum2))+'</td><td>'+esc(col(ag,ag.crit_major_per_task,fmtNum2))+'</td></tr><tr><td>median Claude $</td><td>'+esc(col(cg,cg.median_claude_usd,fmtUsd))+'</td><td>'+esc(col(ag,ag.median_claude_usd,fmtUsd))+'</td></tr><tr><td>median your minutes</td><td>'+esc(col(cg,cg.median_human_min,fmtMin))+'</td><td>'+esc(col(ag,ag.median_human_min,fmtMin))+'</td></tr><tr><td>recent (last 10)</td><td>'+colSpark(cg)+'</td><td>'+colSpark(ag)+'</td></tr></tbody></table></div>'}h+='</div>';if(ac.unsized){h+='<div class=meta style="margin-top:6px">'+esc(String(ac.unsized))+' unsized task'+(ac.unsized===1?'':'s')+' excluded</div>'}body.innerHTML=h}
-function renderFactory(f){if(!f)return;FACTORY_PAUSED=!!f.paused;document.getElementById('foff').hidden=!f.paused;document.getElementById('pcap').textContent=f.concurrency?' of '+f.concurrency:'';if(f.host)setHost(f.host);document.getElementById('fsw').setAttribute('aria-checked',f.paused?'false':'true');document.getElementById('ftxt').textContent=(f.paused?'OFF — nothing new starts; running tasks finish':'ON — picks up queued work')+(num(f.quota_blocked_until)?' · usage-limit wait until '+clock(f.quota_blocked_until):'')}
+function renderAgyCompare(ac){var sec=document.getElementById('agycmp'),body=document.getElementById('agycmpbody'),hp=document.getElementById('agyhint');if(!sec||!body||!hp)return;if(!ac||typeof ac!=='object'){sec.hidden=true;acSig=null;return}sec.hidden=false;var sk=JSON.stringify(ac);if(sk===acSig)return;acSig=sk;var hint=ac.hint||{};var hText='',hCls='achint-dim';if(hint.state==='ready'){hText=hint.text||('small: '+(hint.approved||0)+'/'+(hint.of||5)+' approved within 1 round, ready for medium');hCls='achint-ok'}else if(hint.state==='not_yet'){hText=hint.text||('small: '+(hint.approved||0)+'/'+(hint.of||5)+' approved within 1 round');hCls='achint-warn'}else{var hn=hint.n!=null?hint.n:0,hneed=hint.need!=null?hint.need:5;hText=hint.text||('small: '+hn+'/'+hneed+' collecting');hCls='achint-dim'}hp.className='pill '+hCls;hp.textContent=hText;var groups=ac.groups||[],byKey={};for(var i=0;i<groups.length;i++){var g=groups[i];if(g)byKey[g.size+':'+g.lane]=g}function fmtPct(v){return v==null?'—':Number(v).toFixed(0)+'%'}function fmtNum1(v){return v==null?'—':Number(v).toFixed(1)}function fmtNum2(v){return v==null?'—':Number(v).toFixed(2)}function fmtUsd(v){return v==null?'—':'$'+Number(v).toFixed(2)}function fmtMin(v){return v==null?'—':Number(v).toFixed(1)+'m'}function fmtSpark(sp){if(!sp||!sp.length)return '—';var out='<span class=acspark>';for(var j=0;j<sp.length;j++){var r=sp[j];var c=r==='approved'?'ac-ok':(r==='needed_fixes'?'ac-fix':'ac-bad');out+='<span class="acdot '+c+'" title="'+esc(r)+'"></span>'}return out+'</span>'}function col(g,v,fn){var fin=g.finished||0;if(v==null)return fin<5?'collecting ('+fin+'/5)':'—';return fn(v)}function colSpark(g){var sp=g.spark;if(sp&&sp.length)return fmtSpark(sp);var fin=g.finished||0;return esc(fin<5?'collecting ('+fin+'/5)':'—')}var waitTip='Time in waiting_agy, needs_choice, pr_ready and needs_human states (includes queue time, not active effort)';var sizes=['small','medium'],h='<div class=acgrid>';for(var si=0;si<sizes.length;si++){var sz=sizes[si],cg=byKey[sz+':claude']||{},ag=byKey[sz+':agy']||{};var cCnt=cg.tasks?String(cg.tasks):'—',aCnt=ag.tasks?String(ag.tasks):'—';h+='<div class=acblk><h4>size: '+esc(sz)+'</h4><table class=actbl><thead><tr><th>Metric</th><th>claude</th><th>agy</th></tr></thead><tbody><tr><td>tasks</td><td>'+esc(cCnt)+'</td><td>'+esc(aCnt)+'</td></tr><tr><td>first-pass %</td><td>'+esc(col(cg,cg.first_pass_pct,fmtPct))+'</td><td>'+esc(col(ag,ag.first_pass_pct,fmtPct))+'</td></tr><tr><td>median fix rounds</td><td>'+esc(col(cg,cg.median_fix_rounds,fmtNum1))+'</td><td>'+esc(col(ag,ag.median_fix_rounds,fmtNum1))+'</td></tr><tr><td>crit+major / task</td><td>'+esc(col(cg,cg.crit_major_per_task,fmtNum2))+'</td><td>'+esc(col(ag,ag.crit_major_per_task,fmtNum2))+'</td></tr><tr><td>median Claude $</td><td>'+esc(col(cg,cg.median_claude_usd,fmtUsd))+'</td><td>'+esc(col(ag,ag.median_claude_usd,fmtUsd))+'</td></tr><tr><td title="'+esc(waitTip)+'"><span class=unk-lbl>'+esc('median time waiting on you')+'</span></td><td>'+esc(col(cg,cg.median_wait_min!=null?cg.median_wait_min:cg.median_human_min,fmtMin))+'</td><td>'+esc(col(ag,ag.median_wait_min!=null?ag.median_wait_min:ag.median_human_min,fmtMin))+'</td></tr><tr><td>recent (last 10)</td><td>'+colSpark(cg)+'</td><td>'+colSpark(ag)+'</td></tr></tbody></table></div>'}h+='</div>';if(ac.unsized){h+='<div class=meta style="margin-top:6px">'+esc(String(ac.unsized))+' unsized task'+(ac.unsized===1?'':'s')+' excluded</div>'}body.innerHTML=h}
+function renderHealth(h){const m=document.getElementById('shealth'),row=document.getElementById('hlthrow');if(!m||!h||typeof h!=='object')return;const n=v=>num(v)?String(v):'0';row.classList.toggle('warn',!!h.warn);m.innerHTML='<div>Restarts: '+esc(n(h.restarts_24h))+' (24 h) · '+esc(n(h.restarts_7d))+' (7 d)</div><div>Last restart: '+(num(h.last_restart_ts)?esc(ago(h.last_restart_ts))+' — '+esc(h.last_restart_reason||'unknown'):'none recorded')+'</div><div>DB lock waits (24 h): '+esc(n(h.lock_waits_24h))+' · gave up: <b>'+esc(n(h.lock_giveups_24h))+'</b></div>'+(h.last_crash_reason?'<div>Last crash: '+esc(h.last_crash_reason)+'</div>':'')}
+function renderFactory(f){if(!f)return;FACTORY_PAUSED=!!f.paused;document.getElementById('foff').hidden=!f.paused;document.getElementById('pcap').textContent=f.concurrency?' of '+f.concurrency:'';if(f.host)setHost(f.host);document.getElementById('fsw').setAttribute('aria-checked',f.paused?'false':'true');document.getElementById('ftxt').textContent=(f.paused?'OFF — nothing new starts; running tasks finish':'ON — picks up queued work')+(num(f.quota_blocked_until)?' · usage-limit wait until '+clock(f.quota_blocked_until):'');renderHealth(f.health);const al=document.getElementById('salerts');if(al&&Array.isArray(f.alerts_7d)){al.innerHTML=f.alerts_7d.length?f.alerts_7d.map(a=>'<div>'+esc(a.title)+' ×'+esc(String(a.n))+'</div>').join(''):'none'}}
 function agyChoiceHtml(c){const chips=c.findings.map(f=>'<li><span class="chip sev-'+esc(f.severity)+'">'+esc(f.severity)+'</span> '+esc(f.summary)+(f.file?' <code>'+esc(f.file)+(f.line?':'+esc(String(f.line)):'')+'</code>':'')+'</li>').join('');const dis=c.capped?' disabled title="'+esc(c.cap_reason||'')+'"':'';const cost=c.claude_cost!=null?'uses Claude quota, about $'+c.claude_cost.toFixed(2)+' last time':'uses Claude quota';return '<div class=agychoice><b>Review findings</b> (round '+c.round+')<ul>'+(chips||'<li>none listed</li>')+'</ul><div class=retryrow>'+(c.send_enabled?'<button class=agyc data-choice=send'+dis+'>Send to agy<br><small>you run agy-next again</small></button>':'')+'<button class=agyc data-choice=claude'+dis+'>Let Claude fix<br><small>'+esc(cost)+'</small></button></div>'+(c.capped?'<div class=meta>'+esc(c.cap_reason)+'</div>':'')+(c.send_enabled?'':'<div class=meta>agy gets only the reviewed plan; fixes are done by Claude</div>')+'</div>'}
-function render(s){LAST=s;const all=s.tasks;if(all.length&&showArchived){const have=new Set(all.map(t=>t.repo));let dropped=false;for(const r of Array.from(REPOS))if(!have.has(r)){REPOS.delete(r);dropped=true}if(dropped)syncUrl()}const F=curF(),C=filterCounts(all,F);s=Object.assign({},s,{tasks:applyFilters(all,F),needs_you:C.needs_you,needs_owner:C.needs_owner,retrying_soon:C.retrying_soon,active:C.active,stalled:C.stalled});GOT=true;clearTimeout(offT);{const sp=s.spend,sl=document.getElementById('spline');if(sp){sl.hidden=false;sl.classList.toggle('over',!!sp.banner);sl.textContent='$'+sp.mtd.toFixed(2)+' this month'+(sp.banner&&sp.limit!=null?' · over $'+String(+Number(sp.limit).toFixed(2))+' alert':'')+' ›'}else{sl.hidden=true}}STAGES=s.stages||STAGES;renderFactory(s.factory);renderSpend(s.model_spend,s.phase_bars,s.cost_trend,s.agy_spend);document.getElementById('spdet').hidden=document.getElementById('mspend').hidden;renderScorecard(s.scorecard);renderOutcomes(s.outcomes);renderAgyCompare(s.agy_compare);renderNextUp(nextUpRest(s.agy_queue,s.tasks));{const pd=document.getElementById('spii'),q=s.pii;if(q){pd.textContent=q.text;pd.style.color=q.level==='ok'?'':(q.level==='due'?'#e0b040':'#e07070')}else{pd.textContent='—';pd.style.color=''}}{if(s.tz)TZ=s.tz;const n=s.intake,el=document.getElementById('sintake');if(n&&n.at){const k=Number(n.taken)||0;el.textContent='Last checked '+fmt({hour:'numeric',minute:'2-digit',hourCycle:'h12'},n.at)+' · took '+k+' issue'+(k===1?'':'s')+(n.blocked?' · blocked ('+n.blocked+')':'')}else{el.textContent='not checked yet'}}document.querySelector('#pn b').textContent=s.needs_owner;{const pr=document.getElementById('pr');if(pr){const n=s.retrying_soon||0;pr.hidden=!n;pr.querySelector('b').textContent=n}}setTabBadge('inbox',s.needs_owner);setTabBadge('archived',s.archived);document.querySelector('#pa b').textContent=s.active;{const pst=document.getElementById('pst');if(pst){const n=s.stalled||0;pst.hidden=!n;pst.querySelector('b').textContent=n}}
+function render(s){LAST=s;const all=s.tasks;if(all.length&&showArchived){const have=new Set(all.map(t=>t.repo));let dropped=false;for(const r of Array.from(REPOS))if(!have.has(r)){REPOS.delete(r);dropped=true}if(dropped)syncUrl()}const F=curF(),C=filterCounts(all,F);s=Object.assign({},s,{tasks:applyFilters(all,F),needs_you:C.needs_you,needs_owner:C.needs_owner,retrying_soon:C.retrying_soon,active:C.active,stalled:C.stalled});GOT=true;clearTimeout(offT);{const sp=s.spend,sl=document.getElementById('spline');if(sp){sl.hidden=false;sl.classList.toggle('over',!!sp.banner);sl.textContent='$'+sp.mtd.toFixed(2)+' this month'+(sp.banner&&sp.limit!=null?' · over $'+String(+Number(sp.limit).toFixed(2))+' alert':'')+' ›'}else{sl.hidden=true}}STAGES=s.stages||STAGES;renderFactory(s.factory);renderSpend(s.model_spend,s.phase_bars,s.cost_trend,s.agy_spend);document.getElementById('spdet').hidden=document.getElementById('mspend').hidden;renderScorecard(s.scorecard);renderOutcomes(s.outcomes);renderAgyCompare(s.agy_compare);renderNextUp(nextUpRest(s.agy_queue,s.tasks));{const pd=document.getElementById('spii'),q=s.pii;if(q){pd.textContent=q.text;pd.style.color=q.level==='ok'?'':(q.level==='due'?'#e0b040':'#e07070')}else{pd.textContent='—';pd.style.color=''}}{if(s.tz)TZ=s.tz;const n=s.intake,el=document.getElementById('sintake');if(n&&n.at){const k=Number(n.taken)||0;el.textContent='Last checked '+fmt({hour:'numeric',minute:'2-digit',hourCycle:'h12'},n.at)+' · took '+k+' issue'+(k===1?'':'s')+(n.blocked?' · blocked ('+n.blocked+')':'')}else{el.textContent='not checked yet'}}renderStrip(C,F);setTabBadge('inbox',C.needs_owner);setTabBadge('archived',s.archived);document.querySelector('#pa b').textContent=s.active;
 renderFilters(C,F,s);
-if(s.tz)TZ=s.tz;const rk=LANE+'|'+Array.from(REPOS).sort().join(',');const k=JSON.stringify(s.tasks.map(t=>[rk,t.id,t.title,t.status_text,t.issue_num,expanded.has(t.id),t.archived,t.plan_cost,t.timing&&[t.timing.started_at,t.timing.queued_at,t.timing.finished_at,t.timing.in_progress,t.timing.review_rounds,Math.floor((t.timing.paused_quota_s||0)/60)],t.lane,t.agy_pickup,t.claude_split,t.claude_total,t.waiting_since&&Math.floor(Date.now()/60000),t.agy_status&&[t.agy_status.ts,Math.floor(Date.now()/10000)],t.state,t.reason,t.cost,t.over_budget,t.outcome,t.plan_md&&t.plan_md.length,t.models,t.last,t.issue_url,t.resume_at,t.agy_round,t.quota_wait_at,t.agy_cmd,t.agy_wait,t.agy_usage,t.automerge_at,inboxGroup(t),s.agy_queue,t.pr_url,t.deployable,t.merged_at,t.deployed_at,t.last_deploy_at,t.archived_at,t.archive_kind,t.stalled,t.idle_minutes,t.needs_kind,t.retry_in_s!=null?(t.retry_in_s>=60?Math.round(t.retry_in_s/60):t.retry_in_s):null,recentAll]));if(k===sig){for(const id of open){const el=document.querySelector('.card[data-id="'+CSS.escape(id)+'"] .feed');if(el)loadFeed(id,el)}return}sig=k;
+if(s.tz)TZ=s.tz;if(s.auto_archive_hours!=null)AA_HOURS=s.auto_archive_hours;const rk=LANE+'|'+(STATUS||'')+'|'+Array.from(REPOS).sort().join(',');const k=JSON.stringify(s.tasks.map(t=>[rk,t.id,t.title,t.status_text,t.ci_hold,t.issue_num,expanded.has(t.id),t.archived,t.plan_cost,t.timing&&[t.timing.started_at,t.timing.queued_at,t.timing.finished_at,t.timing.in_progress,t.timing.review_rounds,Math.floor((t.timing.paused_quota_s||0)/60)],t.lane,t.agy_pickup,t.claude_split,t.claude_total,t.waiting_since&&Math.floor(Date.now()/60000),t.agy_status&&[t.agy_status.ts,Math.floor(Date.now()/10000)],t.state,t.reason,t.cost,t.over_budget,t.outcome,t.plan_md&&t.plan_md.length,t.models,t.last,t.issue_url,t.resume_at,t.agy_round,t.quota_wait_at,t.agy_cmd,t.agy_wait,t.agy_usage,t.automerge_at,inboxGroup(t),s.agy_queue,t.pr_url,t.deployable,t.merged_at,t.deployed_at,t.last_deploy_at,t.auto_archive_at,(t.state==='landed'&&!t.archived?Math.floor(Date.now()/60000):0),s.auto_archive_hours,t.archived_at,t.archive_kind,t.stalled,t.idle_minutes,t.needs_kind,t.retry_in_s!=null?(t.retry_in_s>=60?Math.round(t.retry_in_s/60):t.retry_in_s):null,recentAll]));if(k===sig){for(const id of open){const el=document.querySelector('.card[data-id="'+CSS.escape(id)+'"] .feed');if(el)loadFeed(id,el)}return}sig=k;
 const changed=new Set();for(const t of s.tasks){if(prevState.has(t.id)&&prevState.get(t.id)!==t.state)changed.add(t.id);prevState.set(t.id,t.state)}
 const b=document.getElementById('board');if(!s.tasks.length){cardKeys.clear();if(C.total===0){b.innerHTML='<div class=empty>No tasks yet.</div>'}else{b.innerHTML='<div class=empty>No tasks match these filters <button id=clr type=button>Clear</button></div>';document.getElementById('clr').onclick=clearFilters}return}const cards=[];for(const t of s.tasks){let h='';
 const issueNum=t.issue_num!=null?t.issue_num:(t.issue_url?t.issue_url.split('/').pop():null);
@@ -1993,6 +2086,7 @@ h+='<div class="card one'+(changed.has(t.id)?' flash':'')+'" id="task-'+esc(t.id
 (t.cost?'<span class=meta>'+esc(usd(t.cost))+'</span>':'')+
 wallStr+
 (age?'<span class=meta>'+esc(age)+'</span>':'')+
+(t.state==='landed'&&!t.archived?'<span class="meta aa">'+esc(archiveText(t,AA_HOURS,Date.now()/1000))+'</span>':'')+
 (visArch(t)?archBtn(t):'')+ovHtml(ov)+(t.deployable?'<span class=depmsg></span>':'')+'</div>';
 }else{
 const metaParts=[esc(t.repo),issueNum!=null?(t.issue_url?'<a href="'+esc(t.issue_url)+'" target=_blank rel=noopener class=cilnk>#'+esc(String(issueNum))+'</a>':'#'+esc(String(issueNum))):'',age?esc(age):''].filter(Boolean).join(' · ');
@@ -2007,7 +2101,7 @@ h+='<div class="card'+(t.needs_you?' needs':'')+(changed.has(t.id)?' flash':'')+
 '<div class=meta>'+metaParts+'</div>'+
 (t.stalled?'<div class=meta><span class="chip warn">No activity for '+esc(fmtIdle(t.idle_minutes))+'</span></div>':'')+
 compactPipe(t.stage,t.stages)+
-(stxt?'<div class=stxt>'+esc(stxt)+'</div>':'')+
+(t.ci_hold?'<div class="stxt cihold" style="color:var(--warn,#b8860b)">'+esc(t.ci_hold)+'</div>':(stxt?'<div class=stxt>'+esc(stxt)+'</div>':''))+
 prim+
 '<div class=cdet'+(isExp?'':' hidden')+'>'+
 vpipe(t.stage,t.models,t.stages,t.agy_round?{1:'round '+t.agy_round}:null,t.lane==='claude'&&!!t.stages)+
@@ -2021,7 +2115,7 @@ timingLine(t)+
 (t.pr_url&&(t.archived||t.state!=='pr_ready')?'<div class=meta><a class=cilnk href="'+esc(t.pr_url)+'" target=_blank rel=noopener>Open PR'+(prNum?' #'+esc(prNum):'')+' ↗</a></div>':'')+
 planCardHtml(t)+
 actionRow(t)+
-(!t.archived&&t.active||!t.archived&&t.state==='waiting_agy'?'<div class="sconf spconf" hidden><span>Stop this task now? Committed work is kept and you can resume with a note later.</span><button type=button class=spno>Cancel</button><button type=button class="spyes danger">Stop task</button></div><span class=spmsg></span>':'')+
+(!t.archived&&t.active||!t.archived&&t.state==='waiting_agy'?'<div class="sconf spconf" hidden><span>'+(t.state==='waiting_agy'?'Remove this agy card? Any commits already pushed stay on the branch.':'Stop this task now? Committed work is kept and you can resume with a note later.')+'</span><button type=button class=spno>Cancel</button><button type=button class="spyes danger">'+(t.state==='waiting_agy'?'Remove card':'Stop task')+'</button></div><span class=spmsg></span>':'')+
 (!t.archived&&t.deployable?'<span class=depmsg></span>':'')+
 (!t.archived&&t.state==='pr_ready'&&t.resumable?'<div class=retryrow><button type=button class=rsb title="Review found something? Sends your note to the same session; the fix is gated, re-reviewed and pushed to this same PR.">Send fixes with a note</button><input class=rsnote hidden placeholder="what needs fixing?"><button type=button class=rsgo hidden>Go</button><span class=rsmsg></span></div>':'')+
 (!t.archived&&t.approve_auto?'<div class=retryrow><button type=button class=aab data-repo="'+esc(t.repo)+'" title="This repo earned a clean-merge streak. Approving lets coxd merge its PRs without you — only this button enables it.">Approve auto-merge</button><span class=aamsg></span></div>':'')+
@@ -2029,7 +2123,8 @@ actionRow(t)+
 cards.push([t.id,cardKey(t),h,inboxGroup(t)])}
 // Keyed in-place reconcile (issue #173): replace only cards whose own key changed, and never one the user is editing.
 // Issue #176: one ordered list of group headers + cards; headers are non-card nodes keyed by data-grp.
-const items=[];for(const[gk,gl]of GROUPS){const g=cards.filter(c=>c[3]===gk);if(!g.length)continue;items.push({hdr:gk,text:gl+' ('+g.length+')'});const vis=gk==='recent'&&!recentAll?g.slice(0,RECENT_LIMIT):g;for(const c of vis)items.push({card:c});if(gk==='recent'&&g.length>RECENT_LIMIT)items.push({more:gk,text:recentAll?'Show fewer':'Show all ('+g.length+')'})}
+const grpMap={needs:'needs',ready:'ready',mac:'agy',running:'running',queued:'queued'};
+const items=[];for(const[gk,gl]of GROUPS){const g=cards.filter(c=>c[3]===gk);if(!g.length)continue;const gn=F.status==='stalled'?g.length:(grpMap[gk]?C.status[grpMap[gk]]:g.length);items.push({hdr:gk,text:gl+' ('+gn+')'});const vis=gk==='recent'&&!recentAll?g.slice(0,RECENT_LIMIT):g;for(const c of vis)items.push({card:c});if(gk==='recent'&&g.length>RECENT_LIMIT)items.push({more:gk,text:recentAll?'Show fewer':'Show all ('+g.length+')'})}
 const wantG=new Set(items.filter(i=>i.hdr).map(i=>i.hdr)),wantCards=new Set(items.filter(i=>i.card).map(i=>i.card[0])),wantMore=items.some(i=>i.more);
 for(const n of [...b.childNodes]){if(n.nodeType!==1)continue;if(n.dataset.grp!==undefined){if(!wantG.has(n.dataset.grp))n.remove();continue}if(n.dataset.more!==undefined){if(!wantMore)n.remove();continue}if(!n.classList.contains('card')||!wantCards.has(n.dataset.id)){cardKeys.delete(n.dataset.id);n.remove()}}
 const have=new Map(),haveG=new Map();let haveMore=null;for(const n of b.children){if(n.dataset.grp!==undefined)haveG.set(n.dataset.grp,n);else if(n.dataset.more!==undefined)haveMore=n;else have.set(n.dataset.id,n)}let pending=false,prev=null;
@@ -2068,7 +2163,7 @@ const planb=c.querySelector('.planb');if(planb)planb.onclick=()=>{closeMenus(c,f
 const spb=c.querySelector('.spb'),spconf=c.querySelector('.spconf'),spno=c.querySelector('.spno'),spyes=c.querySelector('.spyes'),spmsg=c.querySelector('.spmsg');
 if(spb&&spconf)spb.onclick=()=>{closeMenus(c,false);spconf.hidden=!spconf.hidden;if(spmsg)spmsg.textContent=''};
 if(spno&&spconf)spno.onclick=()=>{spconf.hidden=true};
-if(spyes)spyes.onclick=async()=>{spyes.disabled=true;spyes.textContent='stopping…';if(spmsg)spmsg.textContent='';try{const r=await(await fetch('/api/task/'+id+'/stop',{method:'POST'})).json();if(r.error){if(spmsg)spmsg.textContent='✗ '+r.error;spyes.disabled=false;spyes.textContent='Stop task'}else{spconf.hidden=true;sig=null}}catch(e){if(spmsg)spmsg.textContent='✗ '+e;spyes.disabled=false;spyes.textContent='Stop task'}};
+if(spyes){const spLbl=spyes.textContent;spyes.onclick=async()=>{spyes.disabled=true;spyes.textContent='stopping…';if(spmsg)spmsg.textContent='';try{const r=await(await fetch('/api/task/'+id+'/stop',{method:'POST'})).json();if(r.error){if(spmsg)spmsg.textContent='✗ '+r.error;spyes.disabled=false;spyes.textContent=spLbl}else{spconf.hidden=true;sig=null}}catch(e){if(spmsg)spmsg.textContent='✗ '+e;spyes.disabled=false;spyes.textContent=spLbl}}}
 const rtb=c.querySelector('.rtb');if(rtb)rtb.onclick=async()=>{closeMenus(c,false);const warn=rtb.dataset.pr?'This task already has an open PR — Retry from scratch starts a SECOND implementation and will likely open a duplicate PR. Merge or close the existing PR first, or use Resume with a note instead. Continue anyway?':'Retry from scratch discards this session\\'s context and starts over from the original brief. Continue?';if(!confirm(warn))return;rtb.disabled=true;rtb.textContent='retrying…';try{const r=await(await fetch('/api/task/'+id+'/retry',{method:'POST'})).json();if(r.error){alert(r.error);rtb.disabled=false;rtb.textContent='Retry from scratch'}else{sig=null}}catch(e){alert(e);rtb.disabled=false;rtb.textContent='Retry from scratch'}};
 const rsb=c.querySelector('.rsb'),rsnote=c.querySelector('.rsnote'),rsgo=c.querySelector('.rsgo'),rsmsg=c.querySelector('.rsmsg');
 if(rsb)rsb.onclick=()=>{rsb.hidden=true;rsnote.hidden=false;rsgo.hidden=false;rsnote.focus()};
@@ -2084,16 +2179,19 @@ document.getElementById('dgo').onclick=async()=>{const body={repo:drepo.value,is
 let es=null;
 function connect(){if(es)es.close();const q=showArchived?'?all=1':'';es=new EventSource('/events'+q);es.onopen=()=>{lastMsg=Date.now();setConn('live')};es.onmessage=e=>{lastMsg=Date.now();setConn('live');render(JSON.parse(e.data))};es.onerror=()=>setConn('reconnecting');
 fetch('/api/tasks'+q).then(r=>r.json()).then(render).catch(()=>{})}
-function curF(){return{lane:LANE,repos:Array.from(REPOS),archived:showArchived}}
+function curF(){return{lane:LANE,repos:Array.from(REPOS),archived:showArchived,status:STATUS}}
 function syncUrl(){try{history.replaceState(null,'',location.pathname+buildQuery(curF())+location.hash)}catch(e){}}
 function refilter(){sig=null;syncUrl();if(LAST)render(LAST)}
 function setLane(l){LANE=l;refilter()}
+function setStatus(k){STATUS=STATUS===k?null:k;refilter()}
 function toggleRepo(r){if(REPOS.has(r))REPOS.delete(r);else REPOS.add(r);refilter()}
 function toggleArchived(){showArchived=!showArchived;sig=null;syncUrl();connect()}
-function clearFilters(){const a=showArchived;LANE='all';REPOS.clear();showArchived=false;if(a){sig=null;syncUrl();connect()}else refilter()}
-function renderFilters(C,F,s){const n=s.archived||0,ls=document.getElementById('lseg'),rc=document.getElementById('rchips'),fs=document.getElementById('fsum');const names=Array.from(new Set(Object.keys(C.repos).concat(F.repos))).sort();const fk=JSON.stringify([C.lane,C.repos,F,n,s.archive_days]);if(fk!==fsig){fsig=fk;const fa=document.activeElement,key=fa&&fa.closest&&fa.closest('#lseg,#rchips')?(fa.dataset.lane?['lane',fa.dataset.lane]:fa.dataset.repo?['repo',fa.dataset.repo]:['arch','']):null,sl=rc.scrollLeft;ls.innerHTML=[['all','All'],['claude','Claude'],['agy','agy']].map(x=>'<button type=button data-lane="'+x[0]+'" aria-pressed="'+(F.lane===x[0])+'">'+x[1]+' <b>'+C.lane[x[0]]+'</b></button>').join('');rc.innerHTML=names.map(r=>'<button type=button class=rc data-repo="'+esc(r)+'" aria-pressed="'+F.repos.includes(r)+'">'+esc(r)+' <b>'+(C.repos[r]||0)+'</b></button>').join('')+(n||showArchived?'<button type=button class="rc arch" data-arch=1 aria-pressed="'+showArchived+'" title="'+esc('landed/failed tasks older than '+s.archive_days+' days ('+(showArchived?'shown':'hidden')+')')+'">Archived <b>'+n+'</b></button>':'');rc.scrollLeft=sl;if(key){const p=key,el=p[0]==='lane'?ls.querySelector('[data-lane="'+p[1]+'"]'):p[0]==='repo'?Array.from(rc.querySelectorAll('[data-repo]')).find(e=>e.dataset.repo===p[1]):rc.querySelector('[data-arch]');if(el)el.focus()}}const on=F.lane!=='all'||F.repos.length>0||F.archived;fs.hidden=!on;if(on)document.getElementById('fsumt').textContent='Showing '+C.shown+' of '+C.total}
-document.getElementById('lseg').onclick=e=>{const b=e.target.closest('button[data-lane]');if(b)setLane(b.dataset.lane)};document.getElementById('rchips').onclick=e=>{const b=e.target.closest('button');if(!b)return;if(b.dataset.arch)toggleArchived();else if(b.dataset.repo!=null)toggleRepo(b.dataset.repo)};document.getElementById('fclr').onclick=clearFilters;
-window.addEventListener('popstate',()=>{const f=parseFilters(location.search),a=showArchived;LANE=f.lane;REPOS=new Set(f.repos);showArchived=f.archived;sig=null;if(a!==showArchived)connect();else if(LAST)render(LAST)});
+function clearFilters(){const a=showArchived;LANE='all';REPOS.clear();STATUS=null;showArchived=false;if(a){sig=null;syncUrl();connect()}else refilter()}
+function stripHtml(C,F){const st=(C&&C.status)||{};const defs=[['needs','Needs you',1,'warn'],['ready','Ready to merge',1,'ok'],['agy','Waiting on agy',0,'warn'],['running','Running',0,'work'],['queued','Queued',0,''],['quota','Quota',0,'warn'],['stalled','Stalled',0,'warn']];let h='';for(const[k,lbl,keep,tone]of defs){const n=Number(st[k])||0,on=F&&F.status===k;if(!n&&!keep&&!on)continue;const cls='sc'+(tone&&n?' sc-'+tone:'');h+='<button type=button class="'+cls+'"'+(k==='stalled'?' id=pst':'')+' data-status="'+k+'" aria-pressed="'+(on?'true':'false')+'">'+lbl+' <b>'+n+'</b></button>'}return h}
+function renderStrip(C,F){const el=document.getElementById('sstrip');if(!el)return;const sk=JSON.stringify([C.status,F.status]);if(sk===ssig)return;ssig=sk;const fa=document.activeElement,key=fa&&fa.closest&&fa.closest('#sstrip')?fa.dataset.status:null;el.innerHTML=stripHtml(C,F);if(key){const b=el.querySelector('[data-status="'+key+'"]');if(b)b.focus()}}
+function renderFilters(C,F,s){const n=s.archived||0,ls=document.getElementById('lseg'),rc=document.getElementById('rchips'),fs=document.getElementById('fsum');const names=Array.from(new Set(Object.keys(C.repos).concat(F.repos))).sort();const fk=JSON.stringify([C.lane,C.repos,F,n,s.archive_days]);if(fk!==fsig){fsig=fk;const fa=document.activeElement,key=fa&&fa.closest&&fa.closest('#lseg,#rchips')?(fa.dataset.lane?['lane',fa.dataset.lane]:fa.dataset.repo?['repo',fa.dataset.repo]:['arch','']):null,sl=rc.scrollLeft;ls.innerHTML=[['all','All'],['claude','Claude'],['agy','agy']].map(x=>'<button type=button data-lane="'+x[0]+'" aria-pressed="'+(F.lane===x[0])+'">'+x[1]+' <b>'+C.lane[x[0]]+'</b></button>').join('');rc.innerHTML=names.map(r=>'<button type=button class=rc data-repo="'+esc(r)+'" aria-pressed="'+F.repos.includes(r)+'">'+esc(r)+' <b>'+(C.repos[r]||0)+'</b></button>').join('')+(n||showArchived?'<button type=button class="rc arch" data-arch=1 aria-pressed="'+showArchived+'" title="'+esc('landed/failed tasks older than '+s.archive_days+' days ('+(showArchived?'shown':'hidden')+')')+'">Archived <b>'+n+'</b></button>':'');rc.scrollLeft=sl;if(key){const p=key,el=p[0]==='lane'?ls.querySelector('[data-lane="'+p[1]+'"]'):p[0]==='repo'?Array.from(rc.querySelectorAll('[data-repo]')).find(e=>e.dataset.repo===p[1]):rc.querySelector('[data-arch]');if(el)el.focus()}}const on=F.lane!=='all'||F.repos.length>0||F.archived||!!F.status;fs.hidden=!on;if(on)document.getElementById('fsumt').textContent='Showing '+C.shown+' of '+C.total}
+document.getElementById('sstrip').onclick=e=>{const b=e.target.closest('button[data-status]');if(b)setStatus(b.dataset.status)};document.getElementById('lseg').onclick=e=>{const b=e.target.closest('button[data-lane]');if(b)setLane(b.dataset.lane)};document.getElementById('rchips').onclick=e=>{const b=e.target.closest('button');if(!b)return;if(b.dataset.arch)toggleArchived();else if(b.dataset.repo!=null)toggleRepo(b.dataset.repo)};document.getElementById('fclr').onclick=clearFilters;
+window.addEventListener('popstate',()=>{const f=parseFilters(location.search),a=showArchived;LANE=f.lane;REPOS=new Set(f.repos);STATUS=f.status;showArchived=f.archived;sig=null;if(a!==showArchived)connect();else if(LAST)render(LAST)});
 // --- session-mined rule suggestions (issue #7) — captain approves/rejects, never auto-applied ---
 async function loadSuggestions(){try{const d=await(await fetch('/api/suggestions')).json();const list=d.suggestions||[],rr=d.rules||{};const sec=document.getElementById('sug'),ul=document.getElementById('suglist');
 const rrepos=Object.keys(rr).filter(r=>(rr[r].rules||[]).length);
@@ -2146,12 +2244,14 @@ const upd=d.generated_at?'updated '+fmtTime(d.generated_at):'';
 let h='<div class=row><b>CI status</b><span class=spacer></span><span class=meta>'+esc(upd)+'</span></div>';
 if(!rs.length){el.innerHTML=h+'<div class=empty>No GitHub repos found.</div>';return}
 const fullRepos=[],hostedQuiet=[];
-for(const repo of rs){const st=repo.verdict&&repo.verdict.state;const hasQ=Array.isArray(repo.queue)&&repo.queue.length>0;if(repo.hosted&&st!=='stuck'&&!hasQ)hostedQuiet.push(repo);else fullRepos.push(repo)}
+for(const repo of rs){const st=repo.verdict&&repo.verdict.state;const hasQ=Array.isArray(repo.queue)&&repo.queue.length>0;const hasX=Array.isArray(repo.quarantine_expired)&&repo.quarantine_expired.length>0;if(repo.hosted&&st!=='stuck'&&!hasQ&&!hasX)hostedQuiet.push(repo);else fullRepos.push(repo)}
 for(const repo of fullRepos){const sum=repo.summary||{};const slugOk=typeof repo.slug==='string'&&/^[\\w.-]+\\/[\\w.-]+$/.test(repo.slug);
 const hdr=slugOk?ciLink('https://github.com/'+repo.slug+'/actions',repo.slug):esc(repo.slug);
 h+='<div class=card><div class=row style="flex-wrap:wrap">'+ciVerdictPill(repo.verdict)+'<b>'+hdr+'</b>'+(!repo.runners_visible?'<span class=pill>runners not visible</span>':repo.hosted?'<span class=pill>GitHub-hosted</span>':'')+'</div>';
+if(repo.hold&&repo.hold.text){h+='<div class="cinote cihold">'+esc(repo.hold.text)+'</div>'}
 if(repo.verdict&&repo.verdict.reason){h+='<div class=meta style="margin-top:4px">'+esc(repo.verdict.reason)+'</div>'}
 if(repo.ci_note){h+='<div class=cinote>'+esc(repo.ci_note)+'</div>'}
+if(Array.isArray(repo.quarantine_expired)){for(const q of repo.quarantine_expired){h+='<div class=cinote>Quarantine expired '+esc(String(q.expiry))+': '+esc(String(q.test_id))+' - fix the test or remove the entry via a reviewed PR</div>'}}
 h+='<div class=cisum>';
 if(repo.runners_visible&&!repo.hosted){h+='<span class=pill>idle <b>'+esc(String(Number(sum.idle)||0))+'</b></span><span class=pill>busy <b>'+esc(String(Number(sum.busy)||0))+'</b></span><span class=pill>offline <b>'+esc(String(Number(sum.offline)||0))+'</b></span>'}
 h+='<span class=pill>running <b>'+esc(String(Number(sum.jobs_running)||0))+'</b></span><span class=pill>waiting <b>'+esc(String(Number(sum.jobs_waiting)||0))+'</b></span></div>';
@@ -2188,7 +2288,7 @@ ciOpen=v==='ci';if(ciTimer){clearInterval(ciTimer);ciTimer=null}if(ciOpen){loadC
 if(v==='spend')document.getElementById('spdet').open=true;
 if(v==='archived')loadArchived();
 if(changed)window.scrollTo(0,0)}
-{const f=parseFilters(location.search);LANE=f.lane;REPOS=new Set(f.repos);showArchived=f.archived}
+{const f=parseFilters(location.search);LANE=f.lane;REPOS=new Set(f.repos);STATUS=f.status;showArchived=f.archived}
 window.addEventListener('hashchange',()=>setView(viewFromHash()));
 window.addEventListener('hashchange',syncTaskHash);
 setView(viewFromHash());

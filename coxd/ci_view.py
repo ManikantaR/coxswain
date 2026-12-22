@@ -16,6 +16,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import ci_parity
+import ci_quarantine
 import ci_triage
 import registry
 import repos
@@ -430,6 +431,7 @@ def shape_repo(
         "verdict": compute_verdict(summary, queue_rows, runners_visible, hosted, runs_error),
         "runs_error": runs_error,
         "ci_note": None,
+        "quarantine_expired": [],
     }
 
 
@@ -505,6 +507,10 @@ def _refresh(ts: float) -> dict:
             continue
         seen.add(slug)
         ci_note = _repo_ci_note(name, path)
+        try:  # expired quarantine entries are flagged, never silently kept
+            q_expired = ci_quarantine.sweep_expired(slug)
+        except Exception:  # noqa: BLE001 - a gh failure must not break the board
+            q_expired = []
         try:
             fetched = fetch_repo(slug)
             shaped = shape_repo(
@@ -517,6 +523,8 @@ def _refresh(ts: float) -> dict:
                 runs_error=fetched["runs_error"],
             )
             shaped["ci_note"] = ci_note
+            shaped["name"] = name
+            shaped["quarantine_expired"] = q_expired
             for row in shaped["running"]:
                 row["task_id"] = _match_task_id(task_map, slug, row.get("prs") or ())
             for row in shaped["queue"]:
@@ -541,6 +549,8 @@ def _refresh(ts: float) -> dict:
                 "verdict": compute_verdict(summary, [], False, False, err),
                 "runs_error": err,
                 "ci_note": ci_note,
+                "name": name,
+                "quarantine_expired": q_expired,
             }
         shaped_repos.append(shaped)
     hosted_repos = [r["slug"] for r in shaped_repos if r.get("hosted")]

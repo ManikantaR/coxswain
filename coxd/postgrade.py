@@ -18,6 +18,7 @@ retried on the next pass; "clean" is never inferred from an error.
 
 from __future__ import annotations
 
+import inspect
 import json
 import re
 import time
@@ -190,6 +191,23 @@ def grade_task(t: dict, landed_ts: float) -> tuple[str, str]:
                          merge_sha=merge_sha, issue_reopened=reopened)
 
 
+def _notify_async(title: str, message: str, priority: str = "default", *,
+                  task_id: str | None = None, reason: str | None = None) -> None:
+    fn = notify.notify_async
+    try:
+        params = inspect.signature(fn).parameters
+        accepts_meta = (
+            "task_id" in params
+            or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+        )
+    except (TypeError, ValueError):
+        accepts_meta = True
+    if accepts_meta:
+        fn(title, message, priority, task_id=task_id, reason=reason)
+    else:
+        fn(title, message, priority)
+
+
 def sweep(now: float | None = None) -> int:
     """One pass: grade every landed task that is 7-14 days old and not yet graded.
     Returns the number of tasks graded. Idempotent; a task whose evidence cannot be read
@@ -213,10 +231,11 @@ def sweep(now: float | None = None) -> int:
                 graded += 1
                 if act:
                     registry.withdraw_proposal(t["repo"])
-                    notify.notify_async(
+                    _notify_async(
                         f"coxd: landed PR graded {grade}",
                         f"{t['repo']}: PR #{_pr_number(t['pr_url'])} - {reason}; "
-                        "clean streak reset.", "default")
+                        "clean streak reset.", "default",
+                        task_id=t["id"], reason=f"post-grade-{grade}")
         except GhError as e:
             print(f"post-landing grade skipped for {t.get('id')}: {e}")
         except Exception as e:  # noqa: BLE001 - one bad task must not block the rest

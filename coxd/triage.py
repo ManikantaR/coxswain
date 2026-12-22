@@ -1,4 +1,4 @@
-"""needs_human triage: reason -> {retry, next_step}, plus the one-shot auto-retry rules.
+"""needs_human triage: reason -> {retry, next_step, owner_only}, plus the one-shot auto-retry rules.
 
 Only transient failures (worker-error, review-error, gate-infra, and allow-listed
 transient coxd-errors) are retried, once, ~10 min after entering needs_human.
@@ -21,8 +21,19 @@ TRANSIENT_CODXD_ERRORS = (
     "Control request timeout: initialize",
 )
 
+LOGIN_ALERT_INTERVAL_S = 6 * 3600
+LOGIN_NEEDLES = (
+    "not logged in",
+    "please run /login",
+    "login expired",
+    "authentication_error",
+    "invalid api key",
+    "oauth token has expired",
+)
+
 _GENERIC = {
     "retry": False,
+    "owner_only": False,
     "next_step": (
         "Open the task on the board, read the latest events, "
         "then resume with a note or archive it."
@@ -32,6 +43,7 @@ _GENERIC = {
 TRIAGE: dict[str, dict] = {
     "worker-error": {
         "retry": True,
+        "owner_only": False,
         "next_step": (
             "The model run errored; if the automatic retry fails, resume it "
             "with a note from the board."
@@ -39,6 +51,7 @@ TRIAGE: dict[str, dict] = {
     },
     "review-error": {
         "retry": True,
+        "owner_only": False,
         "next_step": (
             "The reviewer call crashed; if the automatic retry fails, "
             "resume it from the board to re-run the review."
@@ -46,6 +59,7 @@ TRIAGE: dict[str, dict] = {
     },
     "worker-stalled": {
         "retry": False,
+        "owner_only": False,
         "next_step": (
             "The worker made no change in its fix round or in a fresh session. "
             "Read the feedback and the branch on the board, then resume with a "
@@ -54,6 +68,7 @@ TRIAGE: dict[str, dict] = {
     },
     "no-changes": {
         "retry": False,
+        "owner_only": False,
         "next_step": (
             "The worker made no changes. Check the issue is still needed, "
             "then Resume with a note or Archive."
@@ -61,6 +76,7 @@ TRIAGE: dict[str, dict] = {
     },
     "merge-conflict": {
         "retry": False,
+        "owner_only": True,
         "next_step": (
             "The branch still conflicts with the target branch after one automatic "
             "attempt. Open the task, then resolve the conflict by hand or Resume "
@@ -69,6 +85,7 @@ TRIAGE: dict[str, dict] = {
     },
     "gate-red": {
         "retry": False,
+        "owner_only": False,
         "next_step": (
             "Read the failing gate step on the board, then resume with a "
             "note on how to fix it."
@@ -76,6 +93,7 @@ TRIAGE: dict[str, dict] = {
     },
     "gate-infra": {
         "retry": True,
+        "owner_only": False,
         "next_step": (
             "machine problem during the checks (permission / disk); it retries once; "
             "if it repeats, check the host"
@@ -83,6 +101,7 @@ TRIAGE: dict[str, dict] = {
     },
     "review-findings": {
         "retry": False,
+        "owner_only": False,
         "next_step": (
             "Read the review findings on the board, then resume with a note "
             "on which to fix."
@@ -90,6 +109,7 @@ TRIAGE: dict[str, dict] = {
     },
     "review-cap": {
         "retry": False,
+        "owner_only": False,
         "next_step": (
             "Three review rounds did not converge. Read the open findings on the "
             "board, then fix by hand or resume with a note on which to address."
@@ -97,6 +117,7 @@ TRIAGE: dict[str, dict] = {
     },
     "push-rejected": {
         "retry": False,
+        "owner_only": False,
         "next_step": (
             "Check the branch and remote permissions, fix the push problem, "
             "then resume the task."
@@ -104,6 +125,7 @@ TRIAGE: dict[str, dict] = {
     },
     "pr-error": {
         "retry": False,
+        "owner_only": True,
         "next_step": (
             "Check that gh is authenticated and the branch is pushed, then "
             "resume to open the PR."
@@ -111,6 +133,7 @@ TRIAGE: dict[str, dict] = {
     },
     "pii-block": {
         "retry": False,
+        "owner_only": False,
         "next_step": (
             "Check the flagged rule and location on the board. For `pr-body` or "
             "`commit:<i>`, reword that text (no long digit runs or URLs; write merge "
@@ -121,6 +144,7 @@ TRIAGE: dict[str, dict] = {
     },
     "pii-scan-error": {
         "retry": False,
+        "owner_only": False,
         "next_step": (
             "The PII scan itself failed; check the scanner setup, then "
             "resume the task."
@@ -128,6 +152,7 @@ TRIAGE: dict[str, dict] = {
     },
     "coxd-error": {
         "retry": False,
+        "owner_only": False,
         "next_step": (
             "coxd hit an internal error; retries once automatically if transient. "
             "Otherwise check the task's error event, then resume or retry it."
@@ -135,6 +160,7 @@ TRIAGE: dict[str, dict] = {
     },
     "orphaned-on-restart": {
         "retry": False,
+        "owner_only": True,
         "next_step": (
             "coxd restarted with a PR already open; check the PR, then "
             "merge it, close it, or resume."
@@ -142,6 +168,7 @@ TRIAGE: dict[str, dict] = {
     },
     "stopped-by-user": {
         "retry": False,
+        "owner_only": False,
         "next_step": (
             "You stopped this task; resume with a note when you want it to "
             "continue."
@@ -150,8 +177,23 @@ TRIAGE: dict[str, dict] = {
 }
 
 
+def _norm_reason(reason: str | None) -> str:
+    if not reason:
+        return ""
+    return reason.split(":", 1)[0].strip()
+
+
 def triage(reason: str | None) -> dict:
-    return TRIAGE.get(reason or "", _GENERIC)
+    if not reason:
+        return _GENERIC
+    if reason in TRIAGE:
+        return TRIAGE[reason]
+    return TRIAGE.get(_norm_reason(reason), _GENERIC)
+
+
+def owner_only(reason: str | None) -> bool:
+    """True if this needs_human reason requires the owner (auth/merge decision)."""
+    return bool(triage(reason)["owner_only"])
 
 
 def _latest_error_text(evs: list[dict]) -> str:
@@ -168,6 +210,33 @@ def _latest_error_text(evs: list[dict]) -> str:
 def _transient_coxd_error(evs: list[dict]) -> bool:
     text = _latest_error_text(evs).lower()
     return bool(text) and any(needle.lower() in text for needle in TRANSIENT_CODXD_ERRORS)
+
+
+def current_attempt_events(evs: list[dict]) -> list[dict]:
+    """Events of the current attempt only: those after the latest auto-retry event or
+    the latest transition out of needs_human (a resume / re-queue / claim), whichever
+    is later. Error events from an earlier run must not colour a new failure.
+    (Errors recorded just before the current entry into needs_human still count: they
+    follow the state event that started this attempt.)"""
+    start = -1
+    for i, e in enumerate(evs):
+        kind = e.get("kind")
+        if kind == AUTO_RETRY_EVENT:
+            start = i
+        elif kind == "state":
+            data = e.get("data")
+            if isinstance(data, dict) and data.get("state") != "needs_human":
+                start = i
+    return evs[start + 1:]
+
+
+def is_login_failure(reason: str | None, events: list[dict] | None) -> bool:
+    """True if the failure is an expired/missing Claude login (in the reason or the
+    latest error event). These page once per LOGIN_ALERT_INTERVAL_S, not per task."""
+    text = f"{reason or ''}\n{_latest_error_text(events or [])}".lower()
+    if any(n in text for n in LOGIN_NEEDLES):
+        return True
+    return "401" in text and "auth" in text
 
 
 def retry_pending(task: dict, events: list[dict] | None = None) -> bool:

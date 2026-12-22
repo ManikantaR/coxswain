@@ -121,6 +121,14 @@ def daily_cost_cap(repo_name: str) -> float | None:
     return float(cap)
 
 
+def ci_backpressure(repo_name: str) -> dict | None:
+    """Optional per-repo CI back-pressure override (`ci_backpressure`); None = defaults.
+    Values are validated in ci_backpressure.config (bad ones fall back to defaults)."""
+    entry = load(repo_name) or {}
+    raw = entry.get("ci_backpressure")
+    return raw if isinstance(raw, dict) else None
+
+
 DEFAULT_TASK_BUDGET_USD = 3.0
 
 
