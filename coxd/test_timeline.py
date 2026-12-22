@@ -53,8 +53,24 @@ assert r["started_at"] == 5 and r["wall_s"] == 10, r
 t = {"state": "pr_ready", "created": 0}
 r = timeline.derive(t, [st(0, "working"), ev(5, "fix-trigger", source="gate"),
                         ev(6, "fix-trigger", source="review"),
-                        ev(7, "review", **{"pass": "re-review"}), st(9, "pr_ready")], 50)
+                        ev(7, "review", outcome="reviewed"), st(9, "pr_ready")], 50)
 assert r["review_rounds"] == 1 and r["gate_fixes"] == 1 and r["finished_at"] == 9, r
+
+# review cap: rounds, cap and resumed flag
+def _rv(n):
+    return [ev(i, "review", outcome="reviewed") for i in range(n)]
+
+
+t = {"state": "landed", "created": 0}
+r = timeline.derive(t, _rv(3), 50)
+assert (r["review_rounds"], r["review_cap"], r["review_resumed"]) == (3, 3, False), r
+r = timeline.derive(t, _rv(4), 50)
+assert (r["review_rounds"], r["review_resumed"]) == (4, False), r
+resumed = _rv(3) + [ev(10, "resume-request", note="go on")] + [ev(11, "review", outcome="reviewed")]
+r = timeline.derive(t, resumed, 50)
+assert (r["review_rounds"], r["review_resumed"]) == (4, True), r
+auto = _rv(3) + [ev(10, "resume-request", note="no longer rebases cleanly")] + _rv(1)
+assert timeline.derive(t, auto, 50)["review_resumed"] is False
 
 # CI wait
 t = {"state": "landed", "created": 0}

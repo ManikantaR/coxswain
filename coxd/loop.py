@@ -34,9 +34,9 @@ import sandbox
 import store
 import weakened_tests
 import worktree
+from review_cap import MAX_REVIEW_ROUNDS  # completed reviews per task; then needs-you
 
 MAX_FIX = 2
-MAX_REVIEW_ROUNDS = 3  # completed reviews per task, across resumes/agy pickups; then needs-you
 AGY_LANE = "agy-handoff"
 AGY_BRANCH_PREFIX = "coxd-agy/"
 
