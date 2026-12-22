@@ -178,7 +178,7 @@ finally:
     supervisor.serve = real_serve
     for k, v in saved.items():
         if k.endswith(".run"):
-            setattr(getattr(supervisor, k.split(".")[0]), "run", v)
+            getattr(supervisor, k.split(".")[0]).run = v
         else:
             setattr(supervisor, k, v)
 
