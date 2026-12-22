@@ -69,8 +69,15 @@ def main(argv: list[str] | None = None) -> int:
         print("queued:", dispatch_mod.dispatch(a.repo, a.brief))
         return 0
     if a.cmd == "serve":
-        asyncio.run(supervisor.serve(port=a.port, concurrency=(
-            a.concurrency if a.concurrency is not None else _env_concurrency())))
+        try:
+            asyncio.run(supervisor.serve(port=a.port, concurrency=(
+                a.concurrency if a.concurrency is not None else _env_concurrency())))
+        except (KeyboardInterrupt, SystemExit, asyncio.CancelledError):
+            raise
+        except BaseException as e:  # noqa: BLE001 - record for the health panel, re-raise
+            if not getattr(e, "_coxd_crash_recorded", False):  # _serve_all already did
+                store.record_health("crash", f"{type(e).__name__}: {str(e)[:200]}")
+            raise
         return 0
     if a.cmd == "list":
         for row in store.list_tasks():

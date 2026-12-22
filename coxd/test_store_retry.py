@@ -114,6 +114,68 @@ t.join()
 check("cas_state returns True after waiting", ok is True)
 check("cost recorded", abs(store.get_task("task-test-1")["cost"] - 0.5) < 1e-9)
 
+# 4b. Reads retry on 'database is locked' too: the first N connections fail, then it clears.
+real_conn = store._conn
+
+
+def flaky_conn(n: int):
+    left = [n]
+
+    def conn(busy_ms=None):
+        if left[0] > 0 and busy_ms is None:  # health bookkeeping (busy_ms=250) passes
+            left[0] -= 1
+            raise sqlite3.OperationalError("database is locked")
+        return real_conn(busy_ms)
+    return conn
+
+
+store.RETRY_TRIES = 5
+waits0 = store.health_summary()["lock_waits_24h"]
+store._conn = flaky_conn(2)
+try:
+    row = store.get_task("task-test-1")
+finally:
+    store._conn = real_conn
+check("read returns the right row after the lock clears",
+      row is not None and row["id"] == "task-test-1")
+check("read lock waits counted", store.health_summary()["lock_waits_24h"] >= waits0 + 2)
+
+for name, call, ok in (
+        ("list_tasks", lambda: store.list_tasks(), lambda r: len(r) == 1),
+        ("queued_tasks", lambda: store.queued_tasks(), lambda r: r == []),
+        ("waiting_quota_tasks", lambda: store.waiting_quota_tasks(), lambda r: r == []),
+        ("events", lambda: store.events("task-test-1"), lambda r: len(r) >= 1),
+        ("streaks", lambda: store.streaks(), lambda r: r == {}),
+        ("cost_today", lambda: store.cost_today("repo-test"), lambda r: r >= 0.5 - 1e-9)):
+    store._conn = flaky_conn(2)
+    try:
+        r = call()
+    finally:
+        store._conn = real_conn
+    check(f"{name} retries a locked read", ok(r))
+
+# 4c. A read that stays locked past the budget gives up with the lock error, counted.
+store.RETRY_TRIES = 3
+gu0 = store.health_summary()["lock_giveups_24h"]
+store._conn = flaky_conn(10_000)
+gave_up = False
+try:
+    store.get_task("task-test-1")
+except sqlite3.OperationalError as e:
+    gave_up = "locked" in str(e)
+finally:
+    store._conn = real_conn
+check("read gives up with OperationalError past the budget", gave_up)
+check("read give-up counted", store.health_summary()["lock_giveups_24h"] == gu0 + 1)
+store.RETRY_TRIES = 5
+
+# 4d. Every function that opens a read-only connection is wrapped (no bare reads left).
+for name in ("has_meta", "get_clean_streak", "best_streaks", "streaks", "waiting_quota_tasks",
+             "notify_counts", "get_task", "list_tasks", "queued_tasks", "newer_live_task",
+             "cost_today", "events", "last_event_ts", "events_for", "list_rule_suggestions",
+             "get_rule_suggestion"):
+    check(f"{name} is retry-wrapped", hasattr(getattr(store, name), "__wrapped__"))
+
 # 5. Health windows + restart counter.
 now = 2_000_000_000.0
 for ts, kind, d in ((now - 100, "restart", "start"), (now - 3 * 86400, "restart", "old"),
