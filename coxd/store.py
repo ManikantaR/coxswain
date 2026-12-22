@@ -83,6 +83,16 @@ def _retry_writes(fn):
     return wrapper
 
 
+def _retry_reads(fn):
+    """Decorator: like _retry_writes, for read functions. Reads have no side effects, so
+    re-running one from a fresh connection after a 'database is locked' is always safe.
+    Do not stack it on a function that calls another decorated one (budgets would multiply)."""
+    @functools.wraps(fn)
+    def wrapper(*a, **kw):
+        return _retry_locked(lambda: fn(*a, **kw))
+    return wrapper
+
+
 def _conn(busy_ms: int | None = None) -> sqlite3.Connection:
     p = db_path()
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -355,6 +365,7 @@ def backfill_best_streaks(c: sqlite3.Connection) -> int:
         raise
 
 
+@_retry_reads
 def has_meta(key: str) -> bool:
     """Return True if a migration/marker key exists in the `meta` table."""
     with _conn() as c:
@@ -517,12 +528,14 @@ def set_greenlight_tier(task_id: str, tier: str | None,
                   (tier, json.dumps(reasons or []), time.time(), task_id))
 
 
+@_retry_reads
 def get_clean_streak(repo: str) -> int:
     with _conn() as c:
         r = c.execute("SELECT clean_streak FROM repo_streaks WHERE repo=?", (repo,)).fetchone()
     return int(r[0]) if r else 0
 
 
+@_retry_reads
 def best_streaks() -> dict[str, int]:
     """Per-repo best clean-merge streak."""
     with _conn() as c:
@@ -530,6 +543,7 @@ def best_streaks() -> dict[str, int]:
     return {r["repo"]: int(r["best_streak"]) for r in rows}
 
 
+@_retry_reads
 def streaks() -> dict[str, tuple[int, int]]:
     """Per-repo (current, best) clean-merge streaks."""
     with _conn() as c:
@@ -645,6 +659,7 @@ def set_resume_at(task_id: str, ts: float | None) -> None:
                   (ts, time.time(), task_id))
 
 
+@_retry_reads
 def waiting_quota_tasks() -> list[dict]:
     with _conn() as c:
         return [dict(r) for r in c.execute(
@@ -782,6 +797,7 @@ def log_notify(title: str, priority: str, reason: str | None, channels: list[str
         })
 
 
+@_retry_reads
 def notify_counts(days: float = 7, now: float | None = None) -> list[dict]:
     """Counts of logged notifications by title over the last `days` days."""
     cutoff = (time.time() if now is None else now) - days * 86400
@@ -794,12 +810,14 @@ def notify_counts(days: float = 7, now: float | None = None) -> list[dict]:
     return [{"title": r["title"], "n": int(r["n"])} for r in rows]
 
 
+@_retry_reads
 def get_task(task_id: str) -> dict | None:
     with _conn() as c:
         r = c.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
     return dict(r) if r else None
 
 
+@_retry_reads
 def list_tasks() -> list[dict]:
     with _conn() as c:
         return [dict(r) for r in c.execute("SELECT * FROM tasks ORDER BY created DESC")]
@@ -815,6 +833,7 @@ def repo_priority() -> list[str]:
     return list(seen)
 
 
+@_retry_reads
 def queued_tasks() -> list[dict]:
     """Return unarchived queued tasks ordered by COXD_REPO_PRIORITY, then age.
 
@@ -837,6 +856,7 @@ def issue_ref(brief: str | None) -> tuple[str, int] | None:
     return (m.group(1), int(m.group(2))) if m else None
 
 
+@_retry_reads
 def newer_live_task(task: dict) -> dict | None:
     """The newest task for the same repo + issue that was created after `task`, is not
     archived and has not failed (so it is active or landed). None if there is none."""
@@ -884,6 +904,7 @@ def dequeue_task(task_id: str, reason: str) -> bool:
     return True
 
 
+@_retry_reads
 def cost_today(repo: str, now: float | None = None) -> float:
     """USD spent today (local midnight onward) on a repo's tasks, summed from the
     timestamped per-spend ledger — unrelated task updates (merge, archive) don't count."""
@@ -897,6 +918,7 @@ def cost_today(repo: str, now: float | None = None) -> float:
     return float(r[0] or 0)
 
 
+@_retry_reads
 def events(task_id: str, after_seq: int = 0) -> list[dict]:
     with _conn() as c:
         rows = c.execute(
@@ -907,6 +929,7 @@ def events(task_id: str, after_seq: int = 0) -> list[dict]:
             for r in rows]
 
 
+@_retry_reads
 def last_event_ts(task_id: str) -> float | None:
     """Return the latest event timestamp for `task_id`, or None if no events exist."""
     with _conn() as c:
@@ -915,6 +938,7 @@ def last_event_ts(task_id: str) -> float | None:
     return float(val) if val is not None else None
 
 
+@_retry_reads
 def events_for(task_ids: list[str]) -> dict[str, list[dict]]:
     """Bulk `events()`: {task_id: [event, ...]} in seq order, one query per 500 ids
     instead of one connection per task. Every requested id is present (maybe [])."""
@@ -977,6 +1001,7 @@ def _row_session(r: dict) -> str:
     return name.rsplit(".", 1)[0] if name.endswith(".jsonl") else name
 
 
+@_retry_reads
 def list_rule_suggestions(status: str = "pending", min_sessions: int = 1) -> list[dict]:
     """Suggestions grouped by (repo, normalized text) — one entry per candidate rule,
     newest first. Each carries `ids` (every evidence row), `sessions` (distinct session
@@ -1018,6 +1043,7 @@ def suggestion_sessions(repo: str, text: str) -> int:
                 if g["repo"] == repo and _norm_text(g["text"]) == key), default=0)
 
 
+@_retry_reads
 def get_rule_suggestion(sid: int) -> dict | None:
     with _conn() as c:
         r = c.execute("SELECT * FROM rule_suggestions WHERE id=?", (sid,)).fetchone()

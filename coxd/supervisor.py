@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sqlite3
 import time
 import traceback
 
@@ -359,87 +360,105 @@ def _over_cap(repo: str | None) -> bool:
     return cap is not None and store.cost_today(repo) >= cap
 
 
+def _note_lock(name: str, e: sqlite3.OperationalError) -> None:
+    """A 'database is locked' that outlived the store's retry budget hit a background loop:
+    log it and record a lock_wait health row (best-effort); the loop tries again next tick."""
+    print(f"{name}: {type(e).__name__}: {str(e)[:100]} — retrying next tick")
+    store.record_health("lock_wait", f"{name}: {str(e)[:100]}")
+
+
+async def _runner_tick(concurrency: int, worker_model: str, review_model: str,
+                       effort: str) -> None:
+    for tid in [t for t, task in _running.items() if task.done()]:
+        del _running[tid]
+        _stopped_by_human.discard(tid)
+    # Usage limit: re-queue parked tasks whose window has reset; while any are
+    # still waiting, start nothing new — it would hit the same empty window.
+    quota.release_due(_AUTO_RETRY)
+    quota_blocked = quota.blocked_until() is not None
+    # Factory OFF: start nothing new; whatever is already running finishes.
+    if (len(_running) < concurrency and not factory.is_paused() and not quota_blocked
+            and _ownership_ready()):
+        busy = _busy_repos()
+        global _last_started_repo
+        capped: dict[str | None, bool] = {}  # one cap check per repo per tick
+        ci_held: dict[str | None, bool] = {}  # one CI back-pressure check per repo per tick
+        for t in fair_order(store.queued_tasks(), _last_started_repo):
+            if len(_running) >= concurrency:
+                break
+            if t["id"] in _running or t.get("repo") in busy:
+                continue
+            if t.get("reason") in (None, "", agy_handoff.AGY_REPLAN):
+                # Fresh / re-plan card whose issue closed or got a newer task:
+                # retire it instead of planning it again. (Resume reasons are
+                # deliberate and never superseded; a board /retry requeues with no
+                # reason and is superseded like a fresh card.)
+                try:
+                    sup = await asyncio.to_thread(agy_handoff.superseded_reason, t)
+                except Exception as e:  # noqa: BLE001 - fail open
+                    print(f"supersede check failed for {t['id']}: {type(e).__name__}")
+                    sup = None
+                if sup is not None:
+                    if store.supersede_task(t["id"], sup[0], sup[1]):
+                        try:
+                            await asyncio.to_thread(agy_handoff.delete_handoff_branch, t)
+                        except Exception as e:  # noqa: BLE001 - best effort
+                            print(f"handoff branch cleanup failed for {t['id']}: "
+                                  f"{type(e).__name__}")
+                    continue
+            if t.get("repo") not in capped:
+                capped[t.get("repo")] = _over_cap(t.get("repo"))
+            if capped[t.get("repo")]:
+                continue  # over its daily cost cap: waits for tomorrow, others run
+            if t.get("repo") not in ci_held:
+                ci_held[t.get("repo")] = ci_backpressure.is_held(t.get("repo_path"))
+            if ci_held[t.get("repo")]:
+                continue  # repo's CI queue is deep: waits, other repos still run
+            if t.get("reason") == ci_backpressure.CI_HOLD_RESUME:
+                _claim = "shipping"  # parked at the pre-ship point: straight to ship
+            else:
+                _claim = "fixing" if (
+                    (t.get("reason") == board.HUMAN_RESUME and t.get("session_id"))
+                    or (t.get("reason") in (_AUTO_RESUME, quota.QUOTA_RESUME)
+                        and t.get("session_id"))) else "working"
+            # Every store read this task needs happens BEFORE the claim: a lock that
+            # outlives the retries must not strand a claimed card with nothing running.
+            note = (_latest_resume_note(t["id"])
+                    if t.get("reason") == board.HUMAN_RESUME and t.get("session_id") else None)
+            # Claim atomically: the supersede lookup above awaited, so the card may
+            # have been archived/stopped from the board meanwhile.
+            if not store.cas_state(t["id"], "queued", _claim):
+                continue
+            ci_backpressure.mark_waiting(t["id"], False)  # claimed: no longer parked
+            busy.add(t.get("repo"))
+            _last_started_repo = t.get("repo")
+            # An orphan reclaimed for auto-resume (session preserved) continues
+            # its SDK session; everything else — fresh dispatches AND board /retry,
+            # which clears the reason — starts from the brief.
+            if t.get("reason") == ci_backpressure.CI_HOLD_RESUME:
+                _running[t["id"]] = asyncio.create_task(_run_one_ship(t["id"]))
+            elif t.get("reason") == board.HUMAN_RESUME and t.get("session_id"):
+                _running[t["id"]] = asyncio.create_task(
+                    _run_one_resume(t["id"], worker_model, review_model, effort,
+                                    note=note, human_note=True))
+            elif t.get("reason") in (_AUTO_RESUME, quota.QUOTA_RESUME) and t.get("session_id"):
+                after_quota = t.get("reason") == quota.QUOTA_RESUME  # read before the claim
+                _running[t["id"]] = asyncio.create_task(
+                    _run_one_resume(t["id"], worker_model, review_model, effort,
+                                    after_quota=after_quota))
+            else:
+                _running[t["id"]] = asyncio.create_task(
+                    _run_one(t["id"], worker_model, review_model, effort))
+    _auto_retry_scan(worker_model, review_model, effort, concurrency=concurrency)
+
+
 async def _runner(concurrency: int, worker_model: str, review_model: str,
                   effort: str) -> None:
     while True:
-        for tid in [t for t, task in _running.items() if task.done()]:
-            del _running[tid]
-            _stopped_by_human.discard(tid)
-        # Usage limit: re-queue parked tasks whose window has reset; while any are
-        # still waiting, start nothing new — it would hit the same empty window.
-        quota.release_due(_AUTO_RETRY)
-        quota_blocked = quota.blocked_until() is not None
-        # Factory OFF: start nothing new; whatever is already running finishes.
-        if (len(_running) < concurrency and not factory.is_paused() and not quota_blocked
-                and _ownership_ready()):
-            busy = _busy_repos()
-            global _last_started_repo
-            capped: dict[str | None, bool] = {}  # one cap check per repo per tick
-            ci_held: dict[str | None, bool] = {}  # one CI back-pressure check per repo per tick
-            for t in fair_order(store.queued_tasks(), _last_started_repo):
-                if len(_running) >= concurrency:
-                    break
-                if t["id"] in _running or t.get("repo") in busy:
-                    continue
-                if t.get("reason") in (None, "", agy_handoff.AGY_REPLAN):
-                    # Fresh / re-plan card whose issue closed or got a newer task:
-                    # retire it instead of planning it again. (Resume reasons are
-                    # deliberate and never superseded; a board /retry requeues with no
-                    # reason and is superseded like a fresh card.)
-                    try:
-                        sup = await asyncio.to_thread(agy_handoff.superseded_reason, t)
-                    except Exception as e:  # noqa: BLE001 - fail open
-                        print(f"supersede check failed for {t['id']}: {type(e).__name__}")
-                        sup = None
-                    if sup is not None:
-                        if store.supersede_task(t["id"], sup[0], sup[1]):
-                            try:
-                                await asyncio.to_thread(agy_handoff.delete_handoff_branch, t)
-                            except Exception as e:  # noqa: BLE001 - best effort
-                                print(f"handoff branch cleanup failed for {t['id']}: "
-                                      f"{type(e).__name__}")
-                        continue
-                if t.get("repo") not in capped:
-                    capped[t.get("repo")] = _over_cap(t.get("repo"))
-                if capped[t.get("repo")]:
-                    continue  # over its daily cost cap: waits for tomorrow, others run
-                if t.get("repo") not in ci_held:
-                    ci_held[t.get("repo")] = ci_backpressure.is_held(t.get("repo_path"))
-                if ci_held[t.get("repo")]:
-                    continue  # repo's CI queue is deep: waits, other repos still run
-                if t.get("reason") == ci_backpressure.CI_HOLD_RESUME:
-                    _claim = "shipping"  # parked at the pre-ship point: straight to ship
-                else:
-                    _claim = "fixing" if (
-                        (t.get("reason") == board.HUMAN_RESUME and t.get("session_id"))
-                        or (t.get("reason") in (_AUTO_RESUME, quota.QUOTA_RESUME)
-                            and t.get("session_id"))) else "working"
-                # Claim atomically: the supersede lookup above awaited, so the card may
-                # have been archived/stopped from the board meanwhile.
-                if not store.cas_state(t["id"], "queued", _claim):
-                    continue
-                ci_backpressure.mark_waiting(t["id"], False)  # claimed: no longer parked
-                busy.add(t.get("repo"))
-                _last_started_repo = t.get("repo")
-                # An orphan reclaimed for auto-resume (session preserved) continues
-                # its SDK session; everything else — fresh dispatches AND board /retry,
-                # which clears the reason — starts from the brief.
-                if t.get("reason") == ci_backpressure.CI_HOLD_RESUME:
-                    _running[t["id"]] = asyncio.create_task(_run_one_ship(t["id"]))
-                elif t.get("reason") == board.HUMAN_RESUME and t.get("session_id"):
-                    note = _latest_resume_note(t["id"])
-                    _running[t["id"]] = asyncio.create_task(
-                        _run_one_resume(t["id"], worker_model, review_model, effort,
-                                        note=note, human_note=True))
-                elif t.get("reason") in (_AUTO_RESUME, quota.QUOTA_RESUME) and t.get("session_id"):
-                    after_quota = t.get("reason") == quota.QUOTA_RESUME  # read before the claim
-                    _running[t["id"]] = asyncio.create_task(
-                        _run_one_resume(t["id"], worker_model, review_model, effort,
-                                        after_quota=after_quota))
-                else:
-                    _running[t["id"]] = asyncio.create_task(
-                        _run_one(t["id"], worker_model, review_model, effort))
-        _auto_retry_scan(worker_model, review_model, effort, concurrency=concurrency)
+        try:
+            await _runner_tick(concurrency, worker_model, review_model, effort)
+        except sqlite3.OperationalError as e:  # a lock outlived the store retries: not fatal
+            _note_lock("runner", e)
         await asyncio.sleep(1)
 
 
@@ -448,6 +467,8 @@ async def _ci_hold_loop(interval_s: float = 60) -> None:
     while True:
         try:
             await asyncio.to_thread(ci_backpressure.refresh)
+        except sqlite3.OperationalError as e:  # lock past the retry budget: next tick
+            _note_lock("ci_hold_loop", e)
         except Exception as e:  # noqa: BLE001 - a gh/board hiccup must not kill the loop
             print(f"ci hold refresh failed: {type(e).__name__}")
         await asyncio.sleep(interval_s)
@@ -474,6 +495,8 @@ async def _cleanup_loop(concurrency: int = 2) -> None:
             await asyncio.to_thread(agy_handoff.notify_queue)
             await asyncio.to_thread(ready_digest.flush)
             await asyncio.to_thread(rebase.process_pending, lambda: len(_running), concurrency)
+        except sqlite3.OperationalError as e:  # lock past the retry budget: next pass
+            _note_lock("cleanup_loop", e)
         except Exception as e:  # noqa: BLE001 - log and keep polling, never die
             print(f"cleanup pass failed: {e}")
         await asyncio.sleep(_CLEANUP_INTERVAL_S)
@@ -489,6 +512,8 @@ async def _agy_queue_loop() -> None:
     while True:
         try:
             await asyncio.to_thread(agy_handoff.refresh_queue_cache)
+        except sqlite3.OperationalError as e:  # lock past the retry budget: next tick
+            _note_lock("agy_queue_loop", e)
         except Exception as e:  # noqa: BLE001 - log and keep polling, never die
             print(f"agy queue refresh failed: {type(e).__name__}")
         await asyncio.sleep(_AGY_QUEUE_INTERVAL_S)
@@ -501,6 +526,8 @@ async def _prune_loop() -> None:
         await _wait_ownership_ready()
         try:
             await asyncio.to_thread(prune.sweep)
+        except sqlite3.OperationalError as e:  # lock past the retry budget: next tick
+            _note_lock("prune_loop", e)
         except Exception as e:  # noqa: BLE001 - log and keep polling, never die
             print(f"worktree prune pass failed: {e}")
         await asyncio.sleep(_PRUNE_INTERVAL_S)
@@ -511,6 +538,8 @@ async def _post_grade_loop() -> None:
     while True:
         try:
             await asyncio.to_thread(postgrade.sweep)
+        except sqlite3.OperationalError as e:  # lock past the retry budget: next tick
+            _note_lock("post_grade_loop", e)
         except Exception as e:  # noqa: BLE001 - log and keep polling, never die
             print(f"post-landing grade pass failed: {type(e).__name__}")
         await asyncio.sleep(_POST_GRADE_INTERVAL_S)
@@ -521,6 +550,8 @@ async def _auto_archive_loop() -> None:
     while True:
         try:
             await asyncio.to_thread(autoarchive.sweep)
+        except sqlite3.OperationalError as e:  # lock past the retry budget: next tick
+            _note_lock("auto_archive_loop", e)
         except Exception as e:  # noqa: BLE001 - log and keep polling, never die
             print(f"auto-archive pass failed: {type(e).__name__}")
         await asyncio.sleep(_AUTO_ARCHIVE_INTERVAL_S)
@@ -559,6 +590,10 @@ async def _serve_all(server, concurrency, worker_model, review_model, effort) ->
         raise
     except BaseException as e:  # noqa: BLE001 - record, then re-raise unchanged
         store.record_health("crash", f"{type(e).__name__}: {str(e)[:200]}")
+        try:
+            e._coxd_crash_recorded = True  # cli.main must not record the same crash twice
+        except Exception:  # noqa: BLE001 - exotic exception types without __dict__
+            pass
         raise
 
 
