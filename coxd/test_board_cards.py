@@ -644,7 +644,8 @@ def _timing_line(timing: dict) -> str | None:
     m = re.search(r"^function timingLine\(.*?^return [^\n]*$", board._HTML, re.M | re.S)
     assert m is not None
     js = (
-        "const num=x=>typeof x==='number'&&isFinite(x);const dur=x=>x+'s';const clock=x=>'t';const ago=x=>'a';const esc=s=>String(s);\n"
+        "const num=x=>typeof x==='number'&&isFinite(x);const dur=x=>x+'s';"
+        "const clock=x=>'t';const ago=x=>'a';const esc=s=>String(s);\n"
         + m.group(0)
         + "\nconsole.log(JSON.stringify(timingLine({timing:"
         + json.dumps(timing)

@@ -28,13 +28,13 @@ import notify
 import quota
 import ready_digest
 import registry
-from review_cap import MAX_REVIEW_ROUNDS  # completed reviews per task; then needs-you
 import review_actions
 import roles
 import sandbox
 import store
 import weakened_tests
 import worktree
+from review_cap import MAX_REVIEW_ROUNDS  # completed reviews per task; then needs-you
 
 MAX_FIX = 2
 AGY_LANE = "agy-handoff"
