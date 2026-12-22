@@ -38,7 +38,7 @@ def test_success_boundaries() -> None:
 
 def test_flawed_boundaries() -> None:
     assert grade.grade(_task("landed"), _resumes(2)) == "flawed"
-    assert grade.grade(_task("landed"), _rounds(3)) == "flawed"
+    assert grade.grade(_task("landed"), _rounds(4)) == "flawed"
 
 
 def test_auto_rebase_resume_is_not_human() -> None:
@@ -83,6 +83,45 @@ def test_malformed_events_do_not_raise() -> None:
     evs = [None, "x", {"kind": "resume-request", "data": None},
            {"kind": "review", "data": "bad"}, {"kind": "streak", "data": []}]
     assert grade.grade(_task("landed"), evs) == "success"  # type: ignore[arg-type]
+
+
+def _resume(note: str = "try again") -> dict:
+    return _ev("resume-request", note=note)
+
+
+def test_three_reviews_landed_is_success() -> None:
+    assert grade.grade(_task("landed"), _rounds(3)) == "success"
+
+
+def test_four_reviews_without_resume_is_flawed() -> None:
+    assert grade.grade(_task("landed"), _rounds(4)) == "flawed"
+
+
+def test_fourth_review_after_human_resume_is_success() -> None:
+    evs = _rounds(3) + [_ev("review-cap", cap=3, rounds=3), _resume()] + _rounds(1)
+    assert grade.grade(_task("landed"), evs) == "success"
+
+
+def test_fourth_review_after_two_resumes_is_flawed() -> None:
+    evs = _rounds(3) + [_resume(), _resume()] + _rounds(1)
+    assert grade.grade(_task("landed"), evs) == "flawed"
+
+
+def test_fourth_review_after_resume_foreign_commits_is_manual() -> None:
+    evs = _rounds(3) + [_resume()] + _rounds(1) + [_ev("streak", foreign_commits=True)]
+    assert grade.grade(_task("landed"), evs) == "manual"
+
+
+def test_auto_rebase_resume_does_not_excuse_fourth_review() -> None:
+    evs = _rounds(3) + [_resume("branch no longer rebases cleanly")] + _rounds(1)
+    assert grade.grade(_task("landed"), evs) == "flawed"
+
+
+def test_one_shared_cap_constant() -> None:
+    import loop
+    import review_cap
+    assert grade.MAX_REVIEW_ROUNDS is loop.MAX_REVIEW_ROUNDS is review_cap.MAX_REVIEW_ROUNDS
+    assert review_cap.MAX_REVIEW_ROUNDS == 3
 
 
 if __name__ == "__main__":

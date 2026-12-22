@@ -637,6 +637,56 @@ def test_auto_archive_card_text_and_signature_markers() -> None:
         ]
 
 
+def _timing_line(timing: dict) -> str | None:
+    node = shutil.which("node")
+    if not node:
+        return None
+    m = re.search(r"^function timingLine\(.*?^return [^\n]*$", board._HTML, re.M | re.S)
+    assert m is not None
+    js = (
+        "const num=x=>typeof x==='number'&&isFinite(x);const dur=x=>x+'s';const clock=x=>'t';const ago=x=>'a';const esc=s=>String(s);\n"
+        + m.group(0)
+        + "\nconsole.log(JSON.stringify(timingLine({timing:"
+        + json.dumps(timing)
+        + "})));"
+    )
+    res = subprocess.run([node, "-e", js], capture_output=True, text=True, timeout=30)
+    assert res.returncode == 0, res.stderr
+    return json.loads(res.stdout)
+
+
+def test_review_cap_card_text() -> None:
+    cases = {
+        "task-test-r3": (3, None, "3 review rounds (cap 3)"),
+        "task-test-r4": (4, None, "4 review rounds (cap 3)"),
+        "task-test-r4r": (4, "go on", "4 review rounds (cap 3) + resumed"),
+        "task-test-r1": (1, None, "1 review round (cap 3)"),
+    }
+    with tempfile.TemporaryDirectory(prefix="coxd-cards-cap-") as td:
+        prev = _fresh_home(Path(td))
+        try:
+            for tid, (n, resume, _txt) in cases.items():
+                store.create_task(tid, "demo-repo-test", "Cap case", "/tmp/wt-" + tid)
+                for _ in range(min(n, 3)):
+                    store.append_event(tid, "review", {"outcome": "reviewed", "verdict": "fix"})
+                if resume:
+                    store.append_event(tid, "resume-request", {"note": resume})
+                for _ in range(n - 3 if n > 3 else 0):
+                    store.append_event(tid, "review", {"outcome": "reviewed", "verdict": "fix"})
+                store.set_state(tid, "landed", "merged")
+            rows = {r["id"]: r for r in board._tasks_payload()["tasks"]}
+            for tid, (n, resume, txt) in cases.items():
+                tm = rows[tid]["timing"]
+                assert tm["review_rounds"] == n and tm["review_cap"] == 3, tm
+                assert tm["review_resumed"] is bool(resume), tm
+                line = _timing_line(tm)
+                if line is not None:
+                    assert txt in line, (txt, line)
+                    assert ("+ resumed" in line) is bool(resume), line
+        finally:
+            _restore_home(prev)
+
+
 if __name__ == "__main__":
     for _name, _fn in sorted(globals().items()):
         if _name.startswith("test_") and callable(_fn):

@@ -2040,7 +2040,7 @@ if(t.state==='queued'&&num(m.queued_at))p.push('queued '+dur(Date.now()/1000-m.q
 else if(m.in_progress&&num(m.started_at)&&t.state!=='waiting_quota')p.push('running '+dur(Date.now()/1000-m.started_at));
 else if(num(m.started_at)){p.push('started '+clock(m.started_at));if(num(m.finished_at))p.push('finished '+clock(m.finished_at));
 if(num(m.wall_s)&&m.wall_s>0){let d=dur(m.wall_s);const x=[];if(num(m.paused_quota_s)&&m.paused_quota_s>0)x.push(dur(m.paused_quota_s)+' paused · usage limit');d+=x.length?' ('+x.join(', ')+')':'';p.push(d)}}
-if(num(m.review_rounds)&&m.review_rounds>0)p.push(m.review_rounds+' review round'+(m.review_rounds===1?'':'s'));
+if(num(m.review_rounds)&&m.review_rounds>0)p.push(m.review_rounds+' review round'+(m.review_rounds===1?'':'s')+(num(m.review_cap)?' (cap '+m.review_cap+')'+(m.review_resumed?' + resumed':''):''));
 if(!p.length)return '';
 const tip=[num(m.started_at)?'started '+ago(m.started_at):'',num(m.finished_at)?'finished '+ago(m.finished_at):''].filter(Boolean).join(', ');
 return '<div class=tm'+(t.state==='queued'&&num(m.queued_at)?' data-queued='+m.queued_at:m.in_progress&&num(m.started_at)&&t.state!=='waiting_quota'?' data-run='+m.started_at:'')+(t.state==='waiting_quota'&&num(t.resume_at)?' data-resume='+t.resume_at:'')+' title="'+esc(tip)+'" style="font-size:12px;color:var(--dim);margin-top:2px">'+esc(p.join(' · '))+'</div>'}

@@ -28,6 +28,7 @@ import notify
 import quota
 import ready_digest
 import registry
+from review_cap import MAX_REVIEW_ROUNDS  # completed reviews per task; then needs-you
 import review_actions
 import roles
 import sandbox
@@ -36,7 +37,6 @@ import weakened_tests
 import worktree
 
 MAX_FIX = 2
-MAX_REVIEW_ROUNDS = 3  # completed reviews per task, across resumes/agy pickups; then needs-you
 AGY_LANE = "agy-handoff"
 AGY_BRANCH_PREFIX = "coxd-agy/"
 

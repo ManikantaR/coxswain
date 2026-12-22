@@ -1,6 +1,8 @@
 """Per-task timing derived from recorded `state` events. Pure: no I/O."""
 from __future__ import annotations
 
+import review_cap
+
 _BUCKET = {
     "queued": "queued", "provisioning": "provision", "working": "implement",
     "gating": "gate", "fixing": "fix", "reviewing": "review", "shipping": "ship",
@@ -95,14 +97,13 @@ def derive(task: dict, events: list, now: float) -> dict:
             end = states[-1][0] if states else started
         wall = max(0.0, end - started)
 
-    gate_fixes = review_rounds = 0
+    gate_fixes = 0
+    review_rounds, _, review_resumed = review_cap.review_stats(events)
     for e in events:
         d = e.get("data") if isinstance(e.get("data"), dict) else {}
         if e.get("kind") == "fix-trigger":
             if d.get("source") == "gate":
                 gate_fixes += 1
-        elif e.get("kind") == "review" and d.get("pass") == "re-review":
-            review_rounds += 1
     attempts = sum(1 for _, st in states if st == "queued")
 
     # The open (last) segment is excluded from buckets above, so a running task's
@@ -120,4 +121,5 @@ def derive(task: dict, events: list, now: float) -> dict:
         "paused_quota_s": buckets["paused"], "human_wait_s": buckets["human"],
         "ci_s": buckets["ci"], "merge_wait_s": merge_wait, "attempts": attempts,
         "gate_fixes": gate_fixes, "review_rounds": review_rounds,
+        "review_cap": review_cap.MAX_REVIEW_ROUNDS, "review_resumed": review_resumed,
     }
