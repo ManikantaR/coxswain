@@ -207,18 +207,83 @@ def _quarantine(slug: str, first: dict, flaky_ids: set[str], run_links: list[str
     return urls
 
 
-def _diff_touches_e2e(wt) -> bool:
-    """If the PR's own diff touches e2e test files, don't blindly trust the flake
-    signature — a real regression can ALSO happen to produce a similar-looking
-    cascade. Lean toward escalating rather than auto-retrying in that case."""
+def _diff_files(wt) -> list[str]:
+    """Files the PR's own diff changes (`git diff --name-only <base>...HEAD`)."""
     import gate
     base = gate._base_ref(wt)
     r = sandbox.run_in_worktree(["git", "diff", "--name-only", f"{base}...HEAD"], wt)
-    return any("e2e" in ln or "/test/" in ln for ln in r.stdout.splitlines())
+    return [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+
+
+_SRC_PATH = re.compile(
+    r"(?<![\w@.\-/])((?:\./|/)?(?:[\w@\-][\w@.\-]*/)*[\w@\-][\w@.\-]*"
+    r"\.(?:tsx?|jsx?|mjs|cjs|py))(?![\w])")
+_VENDOR_DIRS = ("node_modules/", "site-packages/", "dist-packages/")
+_TIMEOUT_CONTEXT = 5  # log lines around a flake/timeout line searched for a file path
+_FAIL_WINDOW = 12     # same window extract_failures uses for a failure's own lines
+
+
+def _norm_path(p: str) -> str:
+    p = p.strip().replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
+    return p
+
+
+def _paths_in(text: str) -> set[str]:
+    out = set()
+    for m in _SRC_PATH.finditer(text):
+        p = _norm_path(m.group(1))
+        if p and not any(v in p for v in _VENDOR_DIRS):
+            out.add(p)
+    return out
+
+
+def _failing_files(text: str, failures) -> set[str]:
+    """Source/spec files the failing tests live in: paths in the failure ids and
+    signatures, in the lines of each failure block, and in the lines around a
+    known timeout/flake line (stack frames `at x (path:1:2)`, `path:12`, `path::test`)."""
+    files: set[str] = set()
+    for f in failures:
+        files |= _paths_in(f.test_id)
+        files |= _paths_in(f.signature)
+    lines = ci_quarantine._ANSI.sub("", text or "").splitlines()
+    lines = [ci_quarantine._LOG_TS.sub("", ln) for ln in lines]
+    for i, ln in enumerate(lines):
+        if ci_quarantine._FAIL_HEADER.match(ln):
+            files |= _paths_in("\n".join(lines[i:i + _FAIL_WINDOW]))
+        elif any(sig.search(ln) for sig in _FLAKE_SIGNATURES):
+            lo = max(0, i - _TIMEOUT_CONTEXT)
+            files |= _paths_in("\n".join(lines[lo:i + _TIMEOUT_CONTEXT + 1]))
+    return files
+
+
+def _same_file(a: str, b: str) -> bool:
+    a, b = _norm_path(a), _norm_path(b)
+    return a == b or a.endswith("/" + b) or b.endswith("/" + a)
+
+
+_TOUCHES_TESTS_MSG = ("ci-red and this PR's own diff touches e2e/test files and the "
+                      "failing test file could not be identified — not auto-retrying "
+                      "a change that could plausibly be a real regression in that area")
+
+
+def _guard_decision(diff_files: list[str], failing_files: set[str]) -> tuple[bool, str]:
+    """(rerun allowed, reason). The reason is '' when nothing needs explaining.
+    A failing file that the PR itself changed could be a real regression, so it
+    blocks the rerun; a failure in a file the PR did not touch is the known flake."""
+    if failing_files:
+        for d in sorted(diff_files):
+            if any(_same_file(d, f) for f in failing_files):
+                return (False, f"blocked: failing file in diff: {_norm_path(d)}")
+        return (True, "rerun_allowed: failing file not in diff")
+    if any("e2e" in ln or "/test/" in ln for ln in diff_files):
+        return (False, "blocked: no failing file identified and the diff touches tests")
+    return (True, "")
 
 
 def watch_and_triage(pr_url: str, repo_slug: str, wt,
-                     detect_conflict: bool = True) -> tuple[str, str]:
+                     detect_conflict: bool = True, on_event=None) -> tuple[str, str]:
     """Returns (outcome, detail).
 
     outcome: 'green' | 'flaky-cleared' | 'conflict' | 'needs_human'.
@@ -226,6 +291,7 @@ def watch_and_triage(pr_url: str, repo_slug: str, wt,
     after our own rebase push, when GitHub may still report stale DIRTY
     mergeability), then checks pr_conflicting once after the poll loop ends if
     no checks appeared and returns ('conflict', 'pr-conflicting-after-rebase').
+    on_event(name, data), if given, is called with the rerun-guard reason.
     """
     pr_number = pr_url.rstrip("/").rsplit("/", 1)[-1]
     reruns: dict[str, int] = {}  # head sha -> reruns done (cap: _MAX_RERUNS)
@@ -278,10 +344,6 @@ def watch_and_triage(pr_url: str, repo_slug: str, wt,
         if not sha:
             return ("needs_human", "ci-red and the head SHA is unknown: not rerunning "
                                    "without knowing whether this SHA was already rerun")
-        if _diff_touches_e2e(wt):
-            return ("needs_human", "ci-red and this PR's own diff touches e2e/test "
-                                   "files — not auto-retrying a change that could "
-                                   "plausibly be a real regression in that area")
         text = "\n".join(_job_log_text(repo_slug, rid) or "" for rid in run_ids if rid)
         failures = ci_quarantine.extract_failures(text)
         if not _text_matches_flake(text):
@@ -289,6 +351,20 @@ def watch_and_triage(pr_url: str, repo_slug: str, wt,
             # with an extractable id but no known signature is a real failure
             return ("needs_human", "ci-red, does not match a known flake signature: "
                                    + names)
+        # A PR that edits the failing file could have caused the failure; one that
+        # only touches other files did not (the hook timeout in an untouched spec).
+        allowed, reason = _guard_decision(_diff_files(wt), _failing_files(text, failures))
+        if reason and on_event is not None:
+            try:
+                on_event("ci-rerun-guard", {"sha": sha, "reason": reason})
+            except Exception as e:  # noqa: BLE001 - reporting never changes the outcome
+                print(f"ci-triage: on_event failed: {type(e).__name__}")
+        if not allowed:
+            if reason.startswith("blocked: failing file in diff"):
+                return ("needs_human", "ci-red and a failing test file is in this PR's "
+                                       "own diff — not auto-retrying a possible real "
+                                       f"regression ({reason})")
+            return ("needs_human", _TOUCHES_TESTS_MSG)
         first = {"sha": sha, "text": text, "links": links,
                  "sigs": {f.test_id: f.signature for f in failures}}
         for rid in run_ids:

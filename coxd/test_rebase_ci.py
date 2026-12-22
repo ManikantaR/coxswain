@@ -495,7 +495,7 @@ real_watch = ci_triage.watch_and_triage
 real_pr_conflicting = ci_triage.pr_conflicting
 
 
-def watch_conflict_then_green(pr_url, slug, wt, detect_conflict=True):
+def watch_conflict_then_green(pr_url, slug, wt, detect_conflict=True, on_event=None):
     watch_n["c"] += 1
     if watch_n["c"] == 1:
         return ("conflict", "pr-conflicting")
@@ -516,7 +516,7 @@ check("_ship_tail clean rebase: watches twice, emits ci-rebase, ends pr_ready",
 
 # 8b. Real conflict during _ship_tail -> queued/human-resume, _terminal not called
 pushes.clear()
-ci_triage.watch_and_triage = lambda u, s, w: ("conflict", "pr-conflicting")
+ci_triage.watch_and_triage = lambda u, s, w, *a, **k: ("conflict", "pr-conflicting")
 try:
     st_6 = run_ship_tail("task-ci-6", wt_conf_loop, 206)
 finally:
@@ -530,7 +530,7 @@ check("_ship_tail conflict: returns queued/human-resume without overwriting stat
 
 # 8c. Gate-red during _ship_tail -> keeps needs_human/gate-red (not overwritten)
 gate_ok["v"] = False
-ci_triage.watch_and_triage = lambda u, s, w: ("conflict", "pr-conflicting")
+ci_triage.watch_and_triage = lambda u, s, w, *a, **k: ("conflict", "pr-conflicting")
 try:
     st_4 = run_ship_tail("task-ci-4", wt_gate_red, 204)
 finally:
@@ -542,7 +542,7 @@ check("_ship_tail gate-red: preserves needs_human/gate-red",
 
 # 8c-ii. PII block during _ship_tail -> keeps needs_human/pii-block (not overwritten)
 ship._pii_gate = lambda tid, t, rp, branch, wt, ctx=None: "pii-block"
-ci_triage.watch_and_triage = lambda u, s, w: ("conflict", "pr-conflicting")
+ci_triage.watch_and_triage = lambda u, s, w, *a, **k: ("conflict", "pr-conflicting")
 try:
     st_12 = run_ship_tail("task-ci-12", wt_pii, 212)
 finally:
@@ -585,7 +585,7 @@ check("_ship_tail clean no checks: needs_human/ci-checks-unavailable, rebase_tas
 
 # 8e. Foreign commits in _ship_tail -> rebase-skipped, no push, loop stops with needs_human
 pushes.clear()
-ci_triage.watch_and_triage = lambda u, s, w: ("conflict", "pr-conflicting")
+ci_triage.watch_and_triage = lambda u, s, w, *a, **k: ("conflict", "pr-conflicting")
 try:
     st_8 = run_ship_tail("task-ci-8", wt_foreign_loop, 208)
 finally:
@@ -609,7 +609,7 @@ def counting_rebase_ci(tid: str):
     return real_rebase_ci(tid)
 
 
-def always_conflict(pr_url, slug, wt, detect_conflict=True):
+def always_conflict(pr_url, slug, wt, detect_conflict=True, on_event=None):
     watch_cap_n["c"] += 1
     return ("conflict", "pr-conflicting")
 
@@ -637,7 +637,7 @@ def spy_rebase_after(tid: str):
     return real_rebase_ci(tid)
 
 
-def spy_watch_after(pr_url, slug, wt, detect_conflict=True):
+def spy_watch_after(pr_url, slug, wt, detect_conflict=True, on_event=None):
     watch_after_args.append(detect_conflict)
     return real_watch(pr_url, slug, wt, detect_conflict)
 
@@ -671,7 +671,7 @@ check("_ship_tail post-rebase conflict: needs_human/merge-conflict, 1 rebase",
 # 9. Conflict while CI-watching: one resume carrying the note (lockfile advice), then a
 # second conflict on the same target commit stops as merge-conflict (no second resume).
 pushes.clear()
-ci_triage.watch_and_triage = lambda u, s, w, d=True: ("conflict", "pr-conflicting")
+ci_triage.watch_and_triage = lambda u, s, w, d=True, *a, **k: ("conflict", "pr-conflicting")
 try:
     st_15a = run_ship_tail("task-ci-15", wt_mc, 215)
     resumes_15a = [e for e in store.events("task-ci-15") if e["kind"] == "resume-request"]
@@ -691,7 +691,8 @@ check("conflict again on same target commit -> needs_human/merge-conflict, no 2n
       and t15["reason"] == "merge-conflict" and len(resumes_15b) == 1)
 
 # 10. ci-checks-unavailable but the PR is conflicting -> same single attempt
-ci_triage.watch_and_triage = lambda u, s, w, d=True: ("needs_human", "ci-checks-unavailable")
+ci_triage.watch_and_triage = lambda u, s, w, d=True, *a, **k: (
+    "needs_human", "ci-checks-unavailable")
 ci_triage.pr_conflicting = lambda n, s: True
 try:
     st_16 = run_ship_tail("task-ci-16", wt_unavail, 216)
@@ -706,7 +707,7 @@ check("ci-checks-unavailable + conflicting PR -> one resume attempt",
 commit(repo, "other.txt", "another upstream change\n")
 git(repo, "push", "-q", "origin", "main")
 store.set_state("task-ci-15", "ci-watching")
-ci_triage.watch_and_triage = lambda u, s, w, d=True: ("conflict", "pr-conflicting")
+ci_triage.watch_and_triage = lambda u, s, w, d=True, *a, **k: ("conflict", "pr-conflicting")
 try:
     st_15c = run_ship_tail("task-ci-15", wt_mc, 215)
 finally:
