@@ -90,7 +90,8 @@ check("squashed", ship.squash_unpushed(tid) == "squashed")
 check("one commit", count(repo, tid) == 1)
 check("scan passes", not hits(repo, tid))
 check("tree unchanged", git(repo, "rev-parse", f"coxd/{tid}^{{tree}}") == tree)
-check("message is first commit's", git(repo, "log", "-1", "--format=%s", f"coxd/{tid}") == "add fixture")
+subject = git(repo, "log", "-1", "--format=%s", f"coxd/{tid}")
+check("message is first commit's", subject == "add fixture")
 check("event has count only", '"commits": 2' in evs(tid) and HIT not in evs(tid))
 check("second call is a noop", ship.squash_unpushed(tid) == "noop")
 
@@ -156,8 +157,9 @@ loop._resume_fix = fake_resume_fix
 loop._gate_review_ship = fake_tail
 loop._terminal = lambda tid, st, reason: (store.set_state(tid, st, reason), st)[1]
 loop.registry.get_or_scout = lambda repo, wt: {}
-loop.roles.resolve = lambda *a, **k: {"worker_model": "m", "review_model": "m", "worker_effort": "e",
-                                      "review_effort": "e", "rereview_model": "m", "rereview_effort": "e"}
+loop.roles.resolve = lambda *a, **k: {
+    "worker_model": "m", "review_model": "m", "worker_effort": "e",
+    "review_effort": "e", "rereview_model": "m", "rereview_effort": "e"}
 loop.registry.load = lambda r: {}
 ship.registry.load = lambda r: {}
 

@@ -469,7 +469,8 @@ def squash_unpushed(task_id: str) -> str:
         msg = _squash_message(first_msg, task_id, deny)
         ident = _git_text(repo_path, "log", "-1", "--format=%an%x00%ae%x00%aI", first).strip()
         an, ae, ad = (ident.split("\0") + ["", "", ""])[:3]
-        env = {**os.environ, "GIT_AUTHOR_NAME": an or "coxd", "GIT_AUTHOR_EMAIL": ae or "coxd@localhost",
+        env = {**os.environ, "GIT_AUTHOR_NAME": an or "coxd",
+               "GIT_AUTHOR_EMAIL": ae or "coxd@localhost",
                "GIT_COMMITTER_NAME": "coxd", "GIT_COMMITTER_EMAIL": "coxd@localhost"}
         if ad:
             env["GIT_AUTHOR_DATE"] = ad
