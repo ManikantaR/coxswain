@@ -26,3 +26,23 @@ jobs:
         run: mypy
       - name: Test (zero tokens, zero network)
         run: pytest -q
+
+  coxd-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      ANTHROPIC_API_KEY: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: pip install "claude-agent-sdk>=0.2.119" pytest pyyaml
+      - name: Configure git (worktree/e2e tests need an identity)
+        run: |
+          git config --global user.email ci@cox.test
+          git config --global user.name ci
+          git config --global init.defaultBranch main
+      - name: Test coxd supervisor (zero tokens, zero network)
+        run: bash coxd/run_tests.sh

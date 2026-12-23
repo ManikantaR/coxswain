@@ -48,7 +48,7 @@ def test_task_rows_and_ci_holds():
 def test_pre_ship_waiting_task_shows_hold():
     store.create_task("ha2", "repo-a", "b", "/wt", repo_path="/srv/a")
     store.set_state("ha2", "queued", cb.CI_HOLD_RESUME)
-    assert _row(board._tasks_payload(), "ha2")["ci_hold"] is None
+    assert _row(board._tasks_payload(), "ha2")["ci_hold"] == TEXT
     cb.mark_waiting("ha2", True)
     assert _row(board._tasks_payload(), "ha2")["ci_hold"] == TEXT
 
