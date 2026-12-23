@@ -614,6 +614,14 @@ async def ship_resume(task_id: str) -> str:
     return await _ship_tail(task_id, Path(t["worktree"]), emit)
 
 
+async def _pii_reason(task_id: str) -> str:
+    """`pii-block` (the worker can fix it) unless the hit is in commits already on origin,
+    which only the owner can clear (needs a force-push): `pii-block-pushed`."""
+    import ship
+    pushed = await asyncio.to_thread(ship.hit_in_pushed_history, task_id)
+    return "pii-block-pushed" if pushed else "pii-block"
+
+
 async def _ship_tail(task_id: str, wt: Path, emit) -> str:
     t = store.get_task(task_id)
     if _park_for_ci_hold(task_id, t["repo_path"], emit):
@@ -623,7 +631,9 @@ async def _ship_tail(task_id: str, wt: Path, emit) -> str:
     import ship
     outcome, url = ship.ship(task_id)
     emit("ship", {"outcome": outcome, "pr_url": url})
-    if outcome in ("pii-block", "pii-scan-error"):
+    if outcome == "pii-block":
+        return _terminal(task_id, "needs_human", await _pii_reason(task_id))
+    if outcome == "pii-scan-error":
         return _terminal(task_id, "needs_human", outcome)
     if outcome == "push-error":
         return _terminal(task_id, "needs_human", "push-rejected")
@@ -859,15 +869,20 @@ async def resume_task(task_id: str, note: str, worker_model: str | None = None,
     # A note a person/lead sent gets the fresh-session fallback (an exhausted
     # session can't silently drop it); "no change needed" is still a valid answer
     # there, so a second no-change is not terminal.
+    fix: dict = {}
     await _resume_fix(task_id, wt, worker_model, emit, note, effort=effort,
-                      stall_is_terminal=False, detect_stall=human_note)
+                      stall_is_terminal=False, detect_stall=human_note, outcome=fix)
+    if from_pii_block and fix.get("is_error"):
+        # A failed fix round: report it rather than squash/scan a half-done branch.
+        _record_failure_text(task_id, (store.get_task(task_id) or {}).get("summary"))
+        return _terminal(task_id, "needs_human", "worker-error")
     if from_pii_block and t.get("repo_path"):
         # The scan reads every commit's patch, so a fix commit can't clear a hit that an
-        # earlier commit carries. Squash never-pushed history first; never rewrite pushed.
+        # earlier commit carries. Squash the never-published commits first (commits already
+        # on origin are never rewritten); the unchanged scan then runs in the ship tail,
+        # which pages the owner only for a hit in already-pushed history.
         import ship
         sq = await asyncio.to_thread(ship.squash_unpushed, task_id)
-        if sq == "pushed":
-            return _terminal(task_id, "needs_human", "pii-block-pushed")
         if sq == "error":
             return _terminal(task_id, "needs_human", "pii-scan-error")
     entry = registry.get_or_scout(repo, wt)
@@ -958,7 +973,8 @@ def _stop_entry(task_id: str) -> dict:
 
 async def _resume_fix(task_id: str, wt: Path, model: str, emit, feedback: str,
                       effort: str = "medium", stall_is_terminal: bool = True,
-                      detect_stall: bool = True, fresh: bool = False) -> bool:
+                      detect_stall: bool = True, fresh: bool = False,
+                      outcome: dict | None = None) -> bool:
     """Run one fix round on the resumed session. Returns True when the worker is
     stalled (caller decides: gate path re-runs the gate once, review path stops
     with needs_human/worker-stalled).
@@ -970,6 +986,8 @@ async def _resume_fix(task_id: str, wt: Path, model: str, emit, feedback: str,
     unless `stall_is_terminal=False` (human note: "no change needed" is valid, so
     return False and follow the normal path). `detect_stall=False` skips stall
     handling entirely (automatic resumes).
+
+    `outcome`, if given, receives `is_error` (the last worker round errored).
 
     `fresh=True` (per-repo `fix_mode: fresh`) starts a NEW session with a compact brief
     (`_fix_brief`) instead of resuming the full implement history."""
@@ -983,6 +1001,8 @@ async def _resume_fix(task_id: str, wt: Path, model: str, emit, feedback: str,
                                stop_entry=_stop_entry(task_id))
     store.add_cost(task_id, wr.cost)
     store.set_summary(task_id, wr.summary)
+    if outcome is not None:
+        outcome["is_error"] = bool(wr.is_error)
     if wr.session_id:
         store.set_session(task_id, wr.session_id)
     if wr.quota_reset_at:
@@ -1001,6 +1021,8 @@ async def _resume_fix(task_id: str, wt: Path, model: str, emit, feedback: str,
                                stop_entry=_stop_entry(task_id))
     store.add_cost(task_id, wr.cost)
     store.set_summary(task_id, wr.summary)
+    if outcome is not None:
+        outcome["is_error"] = bool(wr.is_error)
     if wr.session_id:
         store.set_session(task_id, wr.session_id)
     if wr.quota_reset_at:

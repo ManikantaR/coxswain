@@ -254,7 +254,7 @@ REASON_SENTENCES: dict[str, str] = {
     "pr-error": "Opening the pull request failed. Check GitHub access and resume.",
     "pii-block": "The privacy scan flagged sensitive data. Check the events, fix it, and resume.",
     "pii-block-pushed": (
-        "The privacy scan flagged data in history that is already pushed. "
+        "The privacy scan flagged data in commits already pushed (history already pushed). "
         "It needs the owner's OK to force-push."
     ),
     "pii-scan-error": (

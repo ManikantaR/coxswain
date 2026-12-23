@@ -146,7 +146,10 @@ TRIAGE: dict[str, dict] = {
     "pii-block-pushed": {
         "retry": False,
         "owner_only": True,
-        "next_step": "History already pushed; needs owner OK to force-push.",
+        "next_step": (
+            "The flagged value is in commits already pushed; needs owner OK to "
+            "force-push (history already pushed)."
+        ),
     },
     "pii-scan-error": {
         "retry": False,
