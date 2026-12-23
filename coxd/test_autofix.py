@@ -89,9 +89,13 @@ def test_opt_in_and_no_identity_reverts():
     saved = {k: os.environ.pop(k) for k in ("COXD_GIT_NAME", "COXD_GIT_EMAIL")}
     for k in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL"):
         saved.setdefault(k, os.environ.pop(k, ""))
+    # The machine may have a global git identity (CI sets one): hide it for this test.
+    saved["GIT_CONFIG_GLOBAL"] = os.environ.get("GIT_CONFIG_GLOBAL", "")
+    os.environ["GIT_CONFIG_GLOBAL"] = os.devnull
     try:
         res = autofix.run(wt, {"autofix": [FIXER]}, repo_path=Path(tempfile.mkdtemp()))
     finally:
+        os.environ.pop("GIT_CONFIG_GLOBAL", None)
         os.environ.update({k: v for k, v in saved.items() if v})
     # Unidentifiable author: fixer output must be reverted, never left uncommitted.
     assert res["committed"] is False and git(wt, "status", "--porcelain") == ""
