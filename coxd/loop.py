@@ -840,6 +840,8 @@ async def resume_task(task_id: str, note: str, worker_model: str | None = None,
     if t is None:
         raise ValueError(f"unknown task {task_id}")
     wt, repo = Path(t["worktree"]), t["repo"]
+    # Captured before _resume_fix changes the task's state/reason.
+    from_pii_block = t.get("reason") == "pii-block"
 
     def emit(kind: str, data: dict) -> None:
         store.append_event(task_id, kind, data)
@@ -859,6 +861,15 @@ async def resume_task(task_id: str, note: str, worker_model: str | None = None,
     # there, so a second no-change is not terminal.
     await _resume_fix(task_id, wt, worker_model, emit, note, effort=effort,
                       stall_is_terminal=False, detect_stall=human_note)
+    if from_pii_block and t.get("repo_path"):
+        # The scan reads every commit's patch, so a fix commit can't clear a hit that an
+        # earlier commit carries. Squash never-pushed history first; never rewrite pushed.
+        import ship
+        sq = await asyncio.to_thread(ship.squash_unpushed, task_id)
+        if sq == "pushed":
+            return _terminal(task_id, "needs_human", "pii-block-pushed")
+        if sq == "error":
+            return _terminal(task_id, "needs_human", "pii-scan-error")
     entry = registry.get_or_scout(repo, wt)
     return await _gate_review_ship(task_id, wt, repo, entry, worker_model,
                                    review_model, cfg["worker_effort"], emit,

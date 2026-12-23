@@ -139,8 +139,14 @@ TRIAGE: dict[str, dict] = {
             "`commit:<i>`, reword that text (no long digit runs or URLs; write merge "
             "commits as `git merge -m \"Merge main into <branch>\" origin/main`). "
             "For `diff:<path>`, fix or remove the content in that file. "
-            "Or add an allow entry."
+            "Or add an allow entry. Your fix must remove the value; coxd squashes "
+            "unpushed history before re-scanning."
         ),
+    },
+    "pii-block-pushed": {
+        "retry": False,
+        "owner_only": True,
+        "next_step": "History already pushed; needs owner OK to force-push.",
     },
     "pii-scan-error": {
         "retry": False,

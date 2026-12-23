@@ -19,7 +19,7 @@ import triage  # noqa: E402
 import watchdog  # noqa: E402
 
 KNOWN = ["worker-error", "review-error", "gate-red", "review-findings", "push-rejected",
-         "pr-error", "pii-block", "pii-scan-error", "coxd-error", "orphaned-on-restart",
+         "pr-error", "pii-block", "pii-block-pushed", "pii-scan-error", "coxd-error", "orphaned-on-restart",
          "stopped-by-user"]
 
 

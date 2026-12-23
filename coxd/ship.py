@@ -9,6 +9,7 @@ becomes a typed needs-human reason the caller can route.
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -405,6 +406,87 @@ def _redacted_body(t: dict, wt: Path, tier: str, reasons: list[str]) -> str:
     tier (header rebuilt with NO findings) and a per-severity count of findings."""
     header = greenlight.header(tier, reasons, []) if tier else ""
     return _build_body(t, wt, header, redact_findings=True)
+
+
+def _remote_has_branch(repo_path: Path, names: list[str]) -> bool:
+    """True if any of `names` exists as a branch on origin. Asks the remote (no reliance
+    on local tracking refs). No remote -> False. Raises on an ls-remote failure."""
+    if not _git_text(repo_path, "remote").split():
+        return False
+    want = {f"refs/heads/{n}" for n in names}
+    r = subprocess.run(["git", "ls-remote", "--heads", "origin", *sorted(want)],
+                       cwd=repo_path, capture_output=True, timeout=120)
+    if r.returncode != 0:
+        raise RuntimeError("git ls-remote failed")
+    for ln in r.stdout.decode("utf-8", errors="replace").splitlines():
+        parts = ln.split()
+        if len(parts) == 2 and parts[1] in want:
+            return True
+    return False
+
+
+def _squash_message(first_msg: str, task_id: str, deny: list[str]) -> str:
+    """The first commit's message minus every line the scan flags (never logged); the
+    generic subject if nothing is left or the result still hits as a whole."""
+    fallback = f"coxd: {task_id}"
+    kept = [ln for ln in first_msg.splitlines() if not pii.scan({"m": ln}, deny)]
+    msg = "\n".join(kept).strip()
+    if not msg or pii.scan({"m": msg}, deny):
+        return fallback
+    return msg
+
+
+def squash_unpushed(task_id: str) -> str:
+    """Squash a never-pushed task branch's merge-base..HEAD into one commit so a fixed
+    privacy hit is not still carried by an earlier commit (the scan reads history).
+    Returns 'squashed' | 'noop' | 'pushed' | 'error'. A branch that exists on the remote
+    is never rewritten ('pushed'); any failure fails closed ('error', no rewrite).
+    Plumbing only (commit-tree + compare-and-swap update-ref) in the main checkout: the
+    tree is unchanged, so the worker's worktree, index and files are untouched. Events
+    carry counts/reasons only, never message text or a flagged value."""
+    t = store.get_task(task_id)
+    try:
+        if t is None or not t["repo_path"]:
+            return "error"
+        repo_path = Path(t["repo_path"])
+        branch = f"coxd/{task_id}"
+        remote_names = [branch, f"coxd-agy/{task_id}"]
+        if _remote_has_branch(repo_path, remote_names):
+            store.append_event(task_id, "pii-squash-skipped", {"reason": "history-already-pushed"})
+            return "pushed"
+        sha = _git_text(repo_path, "rev-parse", "--verify",
+                        f"refs/heads/{branch}^{{commit}}").strip()
+        entry = registry.load(t["repo"]) or {}
+        _fetch_target(repo_path, entry.get("target_branch"))
+        base = _resolve_base(repo_path, entry.get("target_branch"))
+        mb = _git_text(repo_path, "merge-base", base, sha).strip()
+        revs = _git_text(repo_path, "rev-list", "--reverse", f"{mb}..{sha}").split()
+        if len(revs) <= 1:
+            return "noop"
+        first = revs[0]
+        first_msg = _git_text(repo_path, "log", "-1", "--format=%B", first)
+        deny, _missing = pii.load_denylist()
+        msg = _squash_message(first_msg, task_id, deny)
+        ident = _git_text(repo_path, "log", "-1", "--format=%an%x00%ae%x00%aI", first).strip()
+        an, ae, ad = (ident.split("\0") + ["", "", ""])[:3]
+        env = {**os.environ, "GIT_AUTHOR_NAME": an or "coxd", "GIT_AUTHOR_EMAIL": ae or "coxd@localhost",
+               "GIT_COMMITTER_NAME": "coxd", "GIT_COMMITTER_EMAIL": "coxd@localhost"}
+        if ad:
+            env["GIT_AUTHOR_DATE"] = ad
+        r = subprocess.run(["git", "commit-tree", f"{sha}^{{tree}}", "-p", mb, "-F", "-"],
+                           cwd=repo_path, input=msg.encode("utf-8"), capture_output=True, env=env)
+        if r.returncode != 0:
+            return "error"
+        new = r.stdout.decode().strip()
+        u = subprocess.run(["git", "update-ref", f"refs/heads/{branch}", new, sha],
+                           cwd=repo_path, capture_output=True)
+        if u.returncode != 0:
+            return "error"
+        store.append_event(task_id, "pii-squash", {"commits": len(revs)})
+        return "squashed"
+    except Exception as e:  # noqa: BLE001 — fail closed: never rewrite on doubt
+        store.append_event(task_id, "pii-squash-error", {"error": type(e).__name__})
+        return "error"
 
 
 def _pii_gate(task_id: str, t: dict, repo_path: Path, branch: str, wt: Path,

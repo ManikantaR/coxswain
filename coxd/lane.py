@@ -215,7 +215,9 @@ _PREAMBLE = (
     "In your final summary, refer to issues and PRs as #N; don't paste GitHub URLs.\n\n"
     "Commit messages and the PR text are scanned for PII: keep long digit runs and URLs "
     "out of them, and write merge commits as "
-    "`git merge -m \"Merge main into <branch>\" origin/main`.\n\n"
+    "`git merge -m \"Merge main into <branch>\" origin/main`. If a privacy block is "
+    "resumed, your fix must remove the value; coxd squashes unpushed history before "
+    "re-scanning.\n\n"
     "Your code must clear this review bar before it can land:\n" + _RUBRIC + "\n"
 )
 
