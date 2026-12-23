@@ -9,6 +9,7 @@ becomes a typed needs-human reason the caller can route.
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -405,6 +406,148 @@ def _redacted_body(t: dict, wt: Path, tier: str, reasons: list[str]) -> str:
     tier (header rebuilt with NO findings) and a per-severity count of findings."""
     header = greenlight.header(tier, reasons, []) if tier else ""
     return _build_body(t, wt, header, redact_findings=True)
+
+
+def _published_branch(t: dict) -> str:
+    """The branch name ship publishes this task under (see ship())."""
+    tid = t["id"]
+    return f"coxd-agy/{tid}" if t.get("lane") == "agy-handoff" else f"coxd/{tid}"
+
+
+def _origin_tip(repo_path: Path, t: dict) -> str | None:
+    """The sha of the task's published branch on origin, fetched so its objects are
+    local; None if the repo has no remote or the branch is not there. Asks the remote
+    (no reliance on local tracking refs) and raises on any failure, so callers fail
+    closed."""
+    if not _git_text(repo_path, "remote").split():
+        return None
+    ref = f"refs/heads/{_published_branch(t)}"
+    r = subprocess.run(["git", "ls-remote", "--heads", "origin", ref],
+                       cwd=repo_path, capture_output=True, timeout=120)
+    if r.returncode != 0:
+        raise RuntimeError("git ls-remote failed")
+    tip = None
+    for ln in r.stdout.decode("utf-8", errors="replace").splitlines():
+        parts = ln.split()
+        if len(parts) == 2 and parts[1] == ref:
+            tip = parts[0]
+    if tip is None:
+        return None
+    have = subprocess.run(["git", "cat-file", "-e", f"{tip}^{{commit}}"],
+                          cwd=repo_path, capture_output=True)
+    if have.returncode != 0:
+        f = subprocess.run(["git", "fetch", "--quiet", "origin", ref],
+                           cwd=repo_path, capture_output=True, timeout=300)
+        if f.returncode != 0:
+            raise RuntimeError("git fetch failed")
+    return tip
+
+
+def _squash_message(first_msg: str, task_id: str, deny: list[str]) -> str:
+    """The first commit's message minus every line the scan flags (never logged); the
+    generic subject if nothing is left or the result still hits as a whole."""
+    fallback = f"coxd: {task_id}"
+    kept = [ln for ln in first_msg.splitlines() if not pii.scan({"m": ln}, deny)]
+    msg = "\n".join(kept).strip()
+    if not msg or pii.scan({"m": msg}, deny):
+        return fallback
+    return msg
+
+
+def squash_unpushed(task_id: str) -> str:
+    """Squash the task branch's never-published commits into one so a fixed privacy hit
+    is not still carried by an earlier commit (the scan reads history). Returns
+    'squashed' | 'noop' | 'error'.
+    - Not on origin: squash merge-base..HEAD.
+    - On origin and origin's tip is an ancestor of HEAD: squash only tip..HEAD (the
+      commits that were never published). Commits already on origin are never rewritten.
+    - On origin and the tip is NOT an ancestor (or merges came in after the push, which
+      a squash would flatten into false hits): change nothing ('noop').
+    Any failure (fetch, ls-remote, ref update) fails closed: 'error', no rewrite.
+    Plumbing only (commit-tree + compare-and-swap update-ref) in the main checkout: the
+    tree is unchanged, so the worker's worktree, index and files are untouched. Events
+    carry counts/reasons only, never message text or a flagged value."""
+    t = store.get_task(task_id)
+    try:
+        if t is None or not t["repo_path"]:
+            return "error"
+        repo_path = Path(t["repo_path"])
+        branch = f"coxd/{task_id}"
+        tip = _origin_tip(repo_path, t)
+        sha = _git_text(repo_path, "rev-parse", "--verify",
+                        f"refs/heads/{branch}^{{commit}}").strip()
+        entry = registry.load(t["repo"]) or {}
+        _fetch_target(repo_path, entry.get("target_branch"))
+        if tip is None:
+            base = _resolve_base(repo_path, entry.get("target_branch"))
+            parent = _git_text(repo_path, "merge-base", base, sha).strip()
+        else:
+            anc = subprocess.run(["git", "merge-base", "--is-ancestor", tip, sha],
+                                 cwd=repo_path, capture_output=True)
+            if anc.returncode not in (0, 1):
+                return "error"
+            merges = _git_text(repo_path, "rev-list", "--merges", f"{tip}..{sha}").split()
+            if anc.returncode == 1 or merges:
+                why = "origin-not-ancestor" if anc.returncode == 1 else "merge-after-push"
+                store.append_event(task_id, "pii-squash-skipped", {"reason": why})
+                return "noop"
+            parent = tip
+        revs = _git_text(repo_path, "rev-list", "--reverse", f"{parent}..{sha}").split()
+        if len(revs) <= 1:
+            return "noop"
+        first = revs[0]
+        first_msg = _git_text(repo_path, "log", "-1", "--format=%B", first)
+        deny, _missing = pii.load_denylist()
+        msg = _squash_message(first_msg, task_id, deny)
+        ident = _git_text(repo_path, "log", "-1", "--format=%an%x00%ae%x00%aI", first).strip()
+        an, ae, ad = (ident.split("\0") + ["", "", ""])[:3]
+        env = {**os.environ, "GIT_AUTHOR_NAME": an or "coxd",
+               "GIT_AUTHOR_EMAIL": ae or "coxd@localhost",
+               "GIT_COMMITTER_NAME": "coxd", "GIT_COMMITTER_EMAIL": "coxd@localhost"}
+        if ad:
+            env["GIT_AUTHOR_DATE"] = ad
+        r = subprocess.run(["git", "commit-tree", f"{sha}^{{tree}}", "-p", parent, "-F", "-"],
+                           cwd=repo_path, input=msg.encode("utf-8"), capture_output=True, env=env)
+        if r.returncode != 0:
+            return "error"
+        new = r.stdout.decode().strip()
+        u = subprocess.run(["git", "update-ref", f"refs/heads/{branch}", new, sha],
+                           cwd=repo_path, capture_output=True)
+        if u.returncode != 0:
+            return "error"
+        store.append_event(task_id, "pii-squash", {"commits": len(revs)})
+        return "squashed"
+    except Exception as e:  # noqa: BLE001 — fail closed: never rewrite on doubt
+        store.append_event(task_id, "pii-squash-error", {"error": type(e).__name__})
+        return "error"
+
+
+def hit_in_pushed_history(task_id: str) -> bool:
+    """True if the scan flags something in commits ALREADY on origin for this task's
+    branch (messages or patches in base..origin-tip): history that can't be rewritten
+    without a force-push, so only the owner can clear it. Same scan, same skip/allow
+    rules as _pii_gate. Any error (or no remote / branch not pushed) -> False, i.e. the
+    ordinary worker-fixable pii-block. Never logs a value."""
+    try:
+        t = store.get_task(task_id)
+        if t is None or not t["repo_path"]:
+            return False
+        repo_path = Path(t["repo_path"])
+        tip = _origin_tip(repo_path, t)
+        if tip is None:
+            return False
+        entry = registry.load(t["repo"]) or {}
+        base = _resolve_base(repo_path, entry.get("target_branch"))
+        deny, _missing = pii.load_denylist()
+        excl = gate._pii_skip_patterns(entry)
+        skipped: dict[str, str | None] = {}
+        hits = pii.scan(_pii_items(repo_path, base, tip, "", "", deny, excl, skipped),
+                        deny, set(skipped))
+        allow = pii.load_allow()
+        return any(h.rule == "secret" or (h.rule, h.location, task_id) not in allow
+                   for h in hits)
+    except Exception:  # noqa: BLE001 — fail closed to the ordinary block
+        return False
 
 
 def _pii_gate(task_id: str, t: dict, repo_path: Path, branch: str, wt: Path,

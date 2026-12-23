@@ -85,7 +85,7 @@ _REASON_STAGE = {
     "gate-red": 1, "gate-infra": 1, "worker-stalled": 1,
     "review-error": 2, "review-findings": 2, "review-cap": 2, "empty-diff": 2,
     "push-rejected": 3, "pr-error": 3,
-    "pii-block": 3, "pii-scan-error": 3,
+    "pii-block": 3, "pii-scan-error": 3, "pii-block-pushed": 3,
 }
 
 
@@ -253,6 +253,10 @@ REASON_SENTENCES: dict[str, str] = {
     "push-error": "Pushing the branch failed. Check remote access and resume.",
     "pr-error": "Opening the pull request failed. Check GitHub access and resume.",
     "pii-block": "The privacy scan flagged sensitive data. Check the events, fix it, and resume.",
+    "pii-block-pushed": (
+        "The privacy scan flagged data in commits already pushed (history already pushed). "
+        "It needs the owner's OK to force-push."
+    ),
     "pii-scan-error": (
         "The privacy scan could not complete. Check the scanner setup and resume."
     ),
