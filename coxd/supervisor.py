@@ -22,6 +22,7 @@ import board
 import ci_backpressure
 import factory
 import intake
+import issue_counts
 import landed
 import loop
 import postgrade
@@ -585,7 +586,8 @@ async def _serve_all(server, concurrency, worker_model, review_model, effort) ->
                              _auto_archive_loop(),
                              _post_grade_loop(),
                              watchdog.run(),
-                             intake.run())
+                             intake.run(),
+                             issue_counts.run())
     except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
         raise
     except BaseException as e:  # noqa: BLE001 - record, then re-raise unchanged
