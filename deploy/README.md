@@ -197,6 +197,21 @@ venv, and test temp files fsync'd to the mirrored disks. Now:
 - Not done: a per-repo base venv rebuilt on lockfile change; only the pip/uv cache is shared.
 - Measure: `docker stats --no-stream --format '{{.BlockIO}}' coxd` before and after a few tasks.
 
+### CPU: test runs must not slow the other apps
+
+Worker test runs can use every core, and the other apps on the host then wait. The compose file
+sets two limits on the `coxd` container:
+
+| Variable (`deploy/.env`) | Default | Meaning |
+|---|---|---|
+| `COXD_CPU_SHARES` | `256` | priority when the CPU is full (other containers have 1024). No effect while the CPU is free |
+| `COXD_CPUS` | `3` | hard cap, in CPU threads. `0` = no cap |
+
+Tasks take longer while the cap is reached. If tests start to hit their time limits, raise
+`COXD_CPUS` first. Check the live values with
+`docker inspect coxd --format '{{.HostConfig.CpuShares}} {{.HostConfig.NanoCpus}}'`
+(`256 3000000000` with the defaults).
+
 ## Deployer (optional, opt-in)
 
 A separate `deployer` container is the only thing with `docker.sock`; coxd reaches it over the

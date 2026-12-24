@@ -8,6 +8,10 @@ services:
     image: coxd:latest
     container_name: coxd
     restart: unless-stopped
+    # Test runs must not slow the other apps on the host. cpu_shares only matters when the
+    # CPU is full (other apps have 1024); cpus is a hard cap in threads. See deploy/README.md.
+    cpu_shares: ${COXD_CPU_SHARES:-256}
+    cpus: ${COXD_CPUS:-3}
     # No host port publish: the board is reachable ONLY through Traefik
     # (the COXD_HOSTNAME name). Publishing 8791 on the NAS bypassed Traefik entirely.
     # Ops from the NAS shell: `docker exec coxd curl -s localhost:8791/api/tasks`.
