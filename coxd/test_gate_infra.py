@@ -445,3 +445,168 @@ def test_board_status_line_for_gate_infra() -> None:
     assert board.status_line("gate-infra", {"failing": "test"}) == "Gate hit a machine error"
     assert board._reason_stage("gate-infra") == 1
     assert "machine error" in board.reason_sentence("gate-infra", "needs_human")
+
+
+def test_infra_signature_warning_plus_failing_tests_is_none() -> None:
+    text = "WARNING  IO error: Permission denied (os error 13)\n Tests  3 failed | 10 passed"
+    assert gate.infra_signature(text) is None
+    assert gate.infra_signature(
+        "WARNING  EACCES cache\n\x1b[31m Test Files  1 failed (1)\x1b[39m"
+    ) is None
+
+
+@pytest.mark.parametrize("marker", ["error TS2322", "SyntaxError", "PARSE_ERROR"])
+def test_infra_signature_warning_plus_compile_error_is_none(marker: str) -> None:
+    text = f"WARNING  IO error: Permission denied (os error 13)\n{marker}: unexpected token"
+    assert gate.infra_signature(text) is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "\x1b[33m  warn: EACCES cache\x1b[0m",
+        "\x1b[1m\x1b[33mWARNING  IO error: Permission denied (os error 13)",
+        "warning: EACCES cache dir",
+        "  Warn: Permission denied (os error 13) reading optional cache",
+    ],
+)
+def test_infra_signature_warning_only_is_none(text: str) -> None:
+    assert gate.infra_signature(text) is None
+
+
+def test_infra_signature_real_permission_error_returns_signature() -> None:
+    assert gate.infra_signature("error: Permission denied (os error 13)") == (
+        "Permission denied (os error 13)"
+    )
+    mixed = "WARNING  EACCES optional cache\nerror: Permission denied (os error 13) at /work/out"
+    assert gate.infra_signature(mixed) == "Permission denied (os error 13)"
+
+
+@pytest.mark.parametrize("sig", ["ENOSPC", "No space left on device"])
+def test_infra_signature_disk_full_beats_failing_tests(sig: str) -> None:
+    text = f"error: {sig} writing output\n\x1b[31m Tests  3 failed | 10 passed\x1b[39m"
+    assert gate.infra_signature(text) == sig
+    warn_disk = f"WARNING: {sig} on optional cache\nTests  3 failed | 10 passed"
+    assert gate.infra_signature(warn_disk) is None
+
+
+@pytest.mark.parametrize(
+    ("sig", "marker"),
+    [
+        ("Permission denied (os error 13)", "\x1b[31m Tests  3 failed | 10 passed\x1b[39m"),
+        ("EACCES", "Test Files  2 failed (2)"),
+        ("EACCES", "FAILED tests/test_widget.py::test_save"),
+        ("Permission denied (os error 13)", "error TS2322: type mismatch"),
+        ("EACCES", "SyntaxError: invalid syntax"),
+        ("EACCES", "PARSE_ERROR: unexpected EOF"),
+    ],
+)
+def test_infra_signature_non_disk_error_plus_failure_marker_is_none(
+    sig: str, marker: str
+) -> None:
+    assert gate.infra_signature(f"error: {sig}\n{marker}") is None
+
+
+def test_run_gate_warning_plus_failing_tests_has_no_infra(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("COXD_WORKER_USER", raising=False)
+    monkeypatch.setattr(envscrub, "scratch_home", lambda: str(tmp_path / "scratch"))
+
+    def fake_run(argv, **kwargs):
+        return subprocess.CompletedProcess(
+            argv,
+            1,
+            stdout="\x1b[31m Tests  3 failed | 10 passed\x1b[39m\n",
+            stderr="\x1b[33mWARNING  IO error: Permission denied (os error 13)\x1b[0m\n",
+        )
+
+    monkeypatch.setattr(gate.subprocess, "run", fake_run)
+    entry = {"test": "vitest run", "lint": "ruff check .", "build": False}
+    res = gate.run_gate(tmp_path, entry)
+
+    assert res["passed"] is False
+    assert res["failing"] == "test"
+    assert "infra" not in res
+
+
+def test_run_gate_migrate_run_warning_plus_failure_has_no_infra(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("COXD_WORKER_USER", raising=False)
+    monkeypatch.setattr(envscrub, "scratch_home", lambda: str(tmp_path / "scratch"))
+    monkeypatch.setattr(
+        gate,
+        "_migrate_run",
+        lambda wt, entry, env: "WARNING EACCES reading cache\nFAILED tests/test_mig.py::test_up",
+    )
+
+    entry = {
+        "migrate": {"cmd": "true", "dir": "db/migrations"},
+        "test": "true",
+        "lint": "true",
+        "build": False,
+    }
+    res = gate.run_gate(tmp_path, entry)
+    assert res["passed"] is False
+    assert res["failing"] == "migrate-run"
+    assert "infra" not in res
+
+
+def test_loop_warning_plus_failing_tests_runs_fix_round(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("COXD_HOME", str(tmp_path))
+    monkeypatch.delenv("COXD_WORKER_USER", raising=False)
+    monkeypatch.setattr(envscrub, "scratch_home", lambda: str(tmp_path / "scratch"))
+    monkeypatch.setattr(notify, "notify_async", lambda *a, **k: None)
+    monkeypatch.setattr(loop, "_commit_count", lambda wt: 1)
+
+    resume_calls: list[dict] = []
+
+    async def spy_resume_fix(*args, **kwargs):
+        resume_calls.append({"args": args, "kwargs": kwargs})
+        return False
+
+    monkeypatch.setattr(loop, "_resume_fix", spy_resume_fix)
+
+    def fake_run(argv, **kwargs):
+        return subprocess.CompletedProcess(
+            argv,
+            1,
+            stdout=" Tests  3 failed | 10 passed\n",
+            stderr="WARNING  IO error: Permission denied (os error 13)\n",
+        )
+
+    monkeypatch.setattr(gate.subprocess, "run", fake_run)
+
+    tid = "task-test-warn-1"
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    store.create_task(tid, "repo-test", "fix widget", str(wt), repo_path="/repo/repo-test")
+    store.set_session(tid, "sess-test-warn-1")
+
+    entry = {"test": "vitest run", "lint": "ruff check .", "build": False}
+    state = asyncio.run(
+        loop._gate_review_ship(
+            tid,
+            wt,
+            "repo-test",
+            entry,
+            "w",
+            "r",
+            "low",
+            lambda k, d: store.append_event(tid, k, d),
+        )
+    )
+
+    task = store.get_task(tid)
+    assert state == "needs_human"
+    assert task is not None
+    assert task["state"] == "needs_human"
+    assert task["reason"] == "gate-red"
+    assert len(resume_calls) == loop.MAX_FIX
+
+    evs = store.events(tid)
+    assert any(e["kind"] == "fix-trigger" for e in evs)
+    assert not any(e["kind"] == "gate-infra" for e in evs)

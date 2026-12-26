@@ -32,15 +32,49 @@ INFRA_SIGNATURES = (
     "No space left on device",
 )
 
+_DISK_FULL_SIGNATURES = ("ENOSPC", "No space left on device")
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_WARN_LINE_RE = re.compile(r"^(?:\s|\x1b\[[0-9;]*[A-Za-z])*warn(?:ing)?", re.I)
+_REAL_FAILURE_MARKERS = (
+    re.compile(r"Tests\s+\d+ failed"),
+    re.compile(r"Test Files\s+\d+ failed"),
+    re.compile(r"FAILED tests/"),
+    re.compile(r"error TS\d*"),
+    re.compile(r"PARSE_ERROR"),
+    re.compile(r"SyntaxError"),
+)
+
+
+def _strip_ansi(text: str) -> str:
+    """Remove ANSI CSI escape sequences from `text`."""
+    return _ANSI_RE.sub("", text)
+
+
+def _has_real_failure(text: str) -> bool:
+    """Return True if ANSI-stripped `text` contains a clear test/compile failure marker."""
+    clean = _strip_ansi(text)
+    return any(marker.search(clean) for marker in _REAL_FAILURE_MARKERS)
+
 
 def infra_signature(text: str | None) -> str | None:
-    """Return the first machine/infra error signature found in `text`, or None."""
+    """Return the first machine/infra error signature found in `text`, or None.
+
+    Warning lines (leading whitespace/ANSI escapes followed by ``warn`` or
+    ``warning``, case-insensitive) are ignored so non-fatal warnings do not
+    trigger infra-stop handling. Non-disk signatures are suppressed when the
+    ANSI-stripped output contains a clear test or compile failure marker;
+    disk-full signatures on non-warning lines are returned even when failure
+    markers are present.
+    """
     if not text:
         return None
-    for sig in INFRA_SIGNATURES:
-        if sig in text:
-            return sig
-    return None
+    non_warn = "\n".join(line for line in text.splitlines() if not _WARN_LINE_RE.match(line))
+    sig = next((s for s in INFRA_SIGNATURES if s in non_warn), None)
+    if sig is None:
+        return None
+    if sig not in _DISK_FULL_SIGNATURES and _has_real_failure(text):
+        return None
+    return sig
 
 
 def _check_migrations(worktree: Path) -> str | None:
