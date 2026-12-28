@@ -61,7 +61,7 @@ STAGES = ["implement", "gate", "review", "merge"]
 _STATE_STAGE = {"queued": 0, "provisioning": 0, "working": 0, "gating": 1,
                 "fixing": 1, "reviewing": 2, "shipping": 3, "ci-watching": 3,
                 "pr_ready": 3, "landed": 3, "waiting_quota": 1,
-                "planning": 0, "waiting_agy": 0, "needs_choice": 2}
+                "planning": 0, "waiting_agy": 0, "needs_choice": 2, "on_hold": 0}
 _ACTIVE = {"planning", "provisioning", "working", "gating", "fixing", "reviewing", "shipping",
           "ci-watching"}
 _NEEDS_YOU = {"needs_human", "needs_choice"}
@@ -194,6 +194,7 @@ _STATE_SENTENCES: dict[str, str] = {
     "shipping": "Opening pull request",
     "ci-watching": "Watching CI checks",
     "waiting_quota": "Paused: Claude usage limit",
+    "on_hold": "On hold",
     "pr_ready": "Ready to merge",
     "landed": "Merged",
     "needs_human": "Needs your attention",
@@ -299,6 +300,7 @@ _STATE_STATUS_FALLBACK: dict[str, str] = {
     "waiting_agy": "Waiting for you to run the command on your Mac.",
     "waiting_quota": "Paused due to Claude usage limit. It will resume automatically.",
     "needs_choice": "Review found items to fix. Choose how to proceed.",
+    "on_hold": "On hold: paused by you. Press Continue when you are ready.",
     "landed": "Pull request merged.",
     "failed": "This task stopped without completing. Open events for details.",
     "needs_human": (
@@ -360,7 +362,7 @@ def _status_text(t: dict, last: str, evs: list[dict] | None = None) -> str:
         if pr:
             return f"Not planned again: its issue was closed by {pr}."
     if state in ("needs_human", "failed", "pr_ready", "waiting_agy", "needs_choice",
-                 "waiting_quota", "landed"):
+                 "waiting_quota", "landed", "on_hold"):
         return reason_sentence(reason, state)
     return last or reason_sentence(reason, state)
 
@@ -872,6 +874,7 @@ def _tasks_payload(show_archived: bool = False) -> dict:
             "agy_pickup": info["pickup"] if info else None,
             "waiting_since": info["waiting_since"] if info else None,
             "active": _is_active_task(t, arch), "stalled": stalled, "idle_minutes": idle_minutes, "needs_you": not arch and t["state"] in _NEEDS_YOU,
+            "held": t["state"] == "on_hold",
             "needs_kind": needs_kind, "retry_in_s": retry_s,
             "issue_url": issue_match.group(0) if issue_match else None,
             "issue_num": int(issue_match.group(1)) if issue_match else None,
@@ -1172,6 +1175,95 @@ async def api_task_stop(req: Request) -> JSONResponse:
     if not supervisor.cancel(tid):
         return JSONResponse({"error": "task isn't actually running (already finishing?)"},
                             status_code=409)
+    return JSONResponse({"ok": True})
+
+
+_HOLD_REFUSALS = {
+    "waiting_agy": "This task is waiting for you to run it on your Mac, so it cannot be held. "
+                   "Use Stop to remove the card.",
+    "pr_ready": "This task is ready for review, so it cannot be held. Merge or close the PR.",
+    "needs_choice": "This task is waiting for your choice, so it cannot be held.",
+    "on_hold": "This task is already on hold.",
+    "landed": "This task is finished, so it cannot be held.",
+    "failed": "This task is finished, so it cannot be held.",
+}
+
+
+async def api_task_hold(req: Request) -> JSONResponse:
+    """Pause a task on purpose: it becomes `on_hold` — never dispatched, retried, alerted on
+    or archived by age — until the human presses Continue.
+
+    - queued / waiting_quota / needs_human: one atomic compare-and-set (`store.hold_task`),
+      the same guard Stop uses, so a hold that races with dispatch either holds the task or
+      gets a 409, never both. The old reason is remembered for Continue.
+    - running: cancel it like Stop; the supervisor then saves uncommitted work as a local WIP
+      commit (never pushed) and parks it on hold (`supervisor._finish_hold`).
+    - anything else: a plain 400."""
+    tid = req.path_params["tid"]
+    t = store.get_task(tid)
+    if not t:
+        return JSONResponse({"error": "unknown task"}, status_code=404)
+    state = t["state"]
+    if state in store.HOLDABLE_PARKED:
+        if store.hold_task(tid, (state,)) is None:
+            return JSONResponse({"error": "task already started or changed state; try again"},
+                                status_code=409)
+        return JSONResponse({"ok": True, "held": True})
+    if state in _ACTIVE:
+        import supervisor
+        supervisor._hold_requests.add(tid)  # BEFORE cancel(): the cancel handler reads it
+        if not supervisor.cancel(tid):
+            supervisor._hold_requests.discard(tid)
+            return JSONResponse({"error": "task isn't actually running (already finishing?)"},
+                                status_code=409)
+        return JSONResponse({"ok": True, "held": True, "stopping": True})
+    return JSONResponse({"error": _HOLD_REFUSALS.get(
+        state, f"cannot hold a task in state '{state}'")}, status_code=400)
+
+
+async def api_task_continue(req: Request) -> JSONResponse:
+    """Take a held task off hold; no note needed. Where it goes depends on where it was held:
+    - from the line (queued): back to queued with the SAME reason, so a pending resume note
+      (human-resume) still applies;
+    - while running: back in line — resumes the same session when there is one (a
+      continue-note is recorded for it), else a fresh run;
+    - from a usage-limit wait: back to waiting_quota at its old reset time (or right now if
+      that has passed), so the normal release pass resumes it and the limit is respected;
+    - from needs_human: back to needs_human with the old reason."""
+    tid = req.path_params["tid"]
+    t = store.get_task(tid)
+    if not t:
+        return JSONResponse({"error": "unknown task"}, status_code=404)
+    if t["state"] != "on_hold":
+        return JSONResponse({"error": f"cannot continue: the task is not on hold "
+                                      f"(state '{t['state']}')"}, status_code=400)
+    info = store.held_info(tid)
+    origin = info.get("from_state")
+    reason = info.get("from_reason")
+    if origin == "needs_human":
+        ok = store.continue_task(tid, "needs_human", reason)
+    elif origin == "queued":
+        ok = store.continue_task(tid, "queued", reason)
+    elif origin == "waiting_quota":
+        import time
+        ra = info.get("resume_at")
+        store.set_resume_at(tid, ra if isinstance(ra, (int, float)) and ra > time.time()
+                            else time.time())  # inert while on_hold: only waiting_quota is scanned
+        ok = store.continue_task(tid, "waiting_quota", reason)
+        if not ok:
+            store.set_resume_at(tid, None)
+    else:  # held while running (or an unrecorded origin): back in line
+        if t.get("session_id"):
+            store.append_event(tid, "resume-request", {
+                "note": "You were put on hold and are being continued. Run `git status` and "
+                        "`git log` to see what is already done (uncommitted work may be in a "
+                        "local WIP commit), then finish the task. Do not push the WIP commit "
+                        "as is."})
+            ok = store.continue_task(tid, "queued", HUMAN_RESUME)
+        else:
+            ok = store.continue_task(tid, "queued", None)
+    if not ok:
+        return JSONResponse({"error": "task is no longer on hold"}, status_code=409)
     return JSONResponse({"ok": True})
 
 
@@ -1777,6 +1869,8 @@ app = Starlette(middleware=[Middleware(_TimingMiddleware), Middleware(_GuardMidd
     Route("/api/task/{tid}/agy-status", api_task_agy_status, methods=["POST"]),
     Route("/api/task/{tid}/agy-usage", api_task_agy_usage, methods=["POST"]),
     Route("/api/task/{tid}/stop", api_task_stop, methods=["POST"]),
+    Route("/api/task/{tid}/hold", api_task_hold, methods=["POST"]),
+    Route("/api/task/{tid}/continue", api_task_continue, methods=["POST"]),
     Route("/api/task/{tid}/resume", api_task_resume, methods=["POST"]),
     Route("/api/task/{tid}/release-quota", api_task_release_quota, methods=["POST"]),
     Route("/api/task/{tid}/deploy", api_task_deploy, methods=["POST"]),
@@ -1875,7 +1969,8 @@ header>#hostchip{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsi
 .drow{flex-wrap:wrap}.drow input{min-width:0}.acgrid{grid-template-columns:repeat(auto-fit,minmax(min(300px,100%),1fr))}
 #sys[hidden]{display:none}#sysbd{position:fixed;inset:0;background:#0008;z-index:40}
 #syspanel{position:fixed;z-index:41;left:0;right:0;bottom:0;max-height:85vh;overflow-y:auto;background:var(--panel);border:1px solid var(--line);border-radius:16px 16px 0 0;padding:12px 16px calc(16px + env(safe-area-inset-bottom));display:grid;gap:6px}
-#syspanel button{margin-top:0}.sh,.srow,.sconf{display:flex;gap:10px;align-items:center}.srow{justify-content:space-between;padding:6px 0;border-top:1px solid var(--line)}.sconf{flex-wrap:wrap;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px}.sconf[hidden]{display:none}.sconf span{flex:1 1 100%}.sconf button.go{background:var(--acc);border-color:var(--acc);color:#fff}.sconf button.danger{background:#b3261e;border-color:#b3261e;color:#fff}.smsg{font-size:12px;color:var(--dim)}
+#syspanel button{margin-top:0}.sh,.srow,.sconf{display:flex;gap:10px;align-items:center}.srow{justify-content:space-between;padding:6px 0;border-top:1px solid var(--line)}.hdb,.cnb{min-height:44px}.cact{flex-wrap:wrap}
+.sconf{flex-wrap:wrap;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px}.sconf[hidden]{display:none}.sconf span{flex:1 1 100%}.sconf button.go{background:var(--acc);border-color:var(--acc);color:#fff}.sconf button.danger{background:#b3261e;border-color:#b3261e;color:#fff}.smsg{font-size:12px;color:var(--dim)}
 #fsw{position:relative;width:60px;min-height:44px;padding:0;border-radius:22px}#fsw i{position:absolute;top:10px;left:8px;width:24px;height:24px;border-radius:50%;background:var(--dim);transition:left .15s}#fsw[aria-checked=true]{background:#1f4d2b;border-color:var(--ok)}#fsw[aria-checked=true] i{left:30px;background:var(--ok)}
 @media(min-width:641px){#sysbd{background:transparent}#syspanel{left:auto;right:12px;bottom:auto;top:56px;width:340px;max-width:calc(100vw - 24px);border-radius:12px;box-shadow:0 8px 28px #000a}}
 @media(max-width:640px){#nb{position:fixed;right:16px;bottom:calc(72px + env(safe-area-inset-bottom));min-width:56px;height:56px;border-radius:28px;z-index:30;background:var(--acc);border-color:var(--acc);color:#fff;font-weight:600;padding:0 18px;box-shadow:0 4px 14px #0008}main{padding-bottom:96px}}
@@ -1952,7 +2047,7 @@ const STAGE_TIP=[
 ];
 const PLAN_TIP='PLAN — a planner model reads the repo and writes the implementation plan the worker then follows (plan_first). Its model and cost are shown here; View plan expands the plan itself.';
 const STAGE_LABEL={plan:'Plan',implement:'Implement',agy:'agy',gate:'Checks',review:'Review',merge:'Merge',pr:'PR'};
-const BADGE={queued:['b-work','○ queued'],provisioning:['b-work','⚙ setup'],working:['b-work','● working'],gating:['b-work','● checks'],fixing:['b-work','↻ fixing'],reviewing:['b-work','◎ review'],shipping:['b-work','↑ shipping'],'ci-watching':['b-work','◎ CI'],pr_ready:['b-ok','✓ ready'],needs_human:['b-warn','! needs you'],landed:['b-ok','✓ Landed'],waiting_quota:['b-warn','⏸ quota'],planning:['b-work','✎ planning'],waiting_agy:['b-warn','▸ run agy'],needs_choice:['b-warn','? choose']};
+const BADGE={queued:['b-work','○ queued'],provisioning:['b-work','⚙ setup'],working:['b-work','● working'],gating:['b-work','● checks'],fixing:['b-work','↻ fixing'],reviewing:['b-work','◎ review'],shipping:['b-work','↑ shipping'],'ci-watching':['b-work','◎ CI'],pr_ready:['b-ok','✓ ready'],needs_human:['b-warn','! needs you'],landed:['b-ok','✓ Landed'],waiting_quota:['b-warn','⏸ quota'],planning:['b-work','✎ planning'],waiting_agy:['b-warn','▸ run agy'],needs_choice:['b-warn','? choose'],on_hold:['b-warn','⏸ on hold']};
 function midTrunc(s,n){s=String(s||'');n=n||30;if(s.length<=n)return s;const a=Math.ceil((n-1)/2),b=Math.floor((n-1)/2);return s.slice(0,a)+'…'+s.slice(s.length-b)}
 function compactPipe(st,names){const ST=names||STAGES;let dots='';for(let k=0;k<ST.length;k++){let c='';if(k<st.i)c='done';else if(k===st.i)c=st.status==='done'?'done':st.status==='error'?'error':'active';dots+='<span class="cdot-s'+(c?' '+c:'')+'"></span>'}const cur=ST[st.i]||ST[0]||'';const lbl=STAGE_LABEL[cur]||cur;return '<div class=cprog><span class=cdots aria-hidden=true>'+dots+'</span><span>'+esc(lbl)+' · step '+(st.i+1)+' of '+ST.length+'</span></div>'}
 function vpipe(st,models,names,notes,planFirst){models=models||{};notes=notes||{};const ST=names||STAGES,AG=!!names&&!planFirst;let h='<div class=vpipe>';for(let k=0;k<ST.length;k++){let c,ic;if(k<st.i){c='done';ic='✓'}else if(k===st.i){c=st.status==='done'?'done':st.status==='error'?'error':'active';ic=st.status==='error'?'✕':(c==='done'?'✓':k+1)}else{c='';ic=k+1}const lbl=STAGE_LABEL[ST[k]]||ST[k];const mdl=AG&&k===1?'you'+(notes[1]?' · '+notes[1]:''):(models[k]||'');if(k>0)h+='<span class="seg'+(k<=st.i||(st.status==='done'&&k===st.i)?' on':'')+'"></span>';h+='<div class="step vstep '+c+'"'+(AG?'':' data-stage="'+(planFirst?k-1:k)+'" title="'+esc(planFirst?(k?STAGE_TIP[k-1]:PLAN_TIP):STAGE_TIP[k])+'"')+'><span class=dot>'+ic+'</span><span class=vlbl>'+esc(lbl)+'</span>'+(mdl?'<span class="mdl vmodel">'+esc(mdl)+'</span>':'')+'</div>'}return h+'</div>'}
@@ -1975,15 +2070,15 @@ async function copyCmd(btn){try{await navigator.clipboard.writeText(btn.dataset.
 // cards in place, and never replaces one the user is typing in.
 function statusKey(t){if(t.archived)return null;if(t.state==='waiting_quota')return 'quota';const g=typeof inboxGroup==='function'?inboxGroup(t):(t.state==='pr_ready'?'ready':t.state==='waiting_agy'?'mac':t.state==='needs_human'||t.state==='needs_choice'||t.needs_you?'needs':t.state==='queued'?'queued':t.active||['planning','provisioning','working','gating','fixing','reviewing','shipping','ci-watching'].includes(t.state)?'running':'recent');return g==='mac'?'agy':g==='recent'?null:g}
 function applyFilters(tasks,f){const sk=t=>typeof statusKey==='function'?statusKey(t):(t.archived?null:t.state==='waiting_quota'?'quota':t.state==='pr_ready'?'ready':t.state==='waiting_agy'?'agy':t.state==='needs_human'||t.state==='needs_choice'||t.needs_you?'needs':t.state==='queued'?'queued':t.active||['planning','provisioning','working','gating','fixing','reviewing','shipping','ci-watching'].includes(t.state)?'running':null);return tasks.filter(t=>(f.archived||!t.archived)&&(f.lane==='all'||(t.lane==='agy'?'agy':'claude')===f.lane)&&(!f.repos.length||f.repos.includes(t.repo))&&(!f.status||(f.status==='stalled'?(!t.archived&&!!t.stalled):sk(t)===f.status)))}
-function filterCounts(tasks,f){const vis=tasks.filter(t=>f.archived||!t.archived),ln=t=>t.lane==='agy'?'agy':'claude',inR=t=>!f.repos.length||f.repos.includes(t.repo),inL=t=>f.lane==='all'||ln(t)===f.lane,sk=t=>typeof statusKey==='function'?statusKey(t):(t.archived?null:t.state==='waiting_quota'?'quota':t.state==='pr_ready'?'ready':t.state==='waiting_agy'?'agy':t.state==='needs_human'||t.state==='needs_choice'||t.needs_you?'needs':t.state==='queued'?'queued':t.active||['planning','provisioning','working','gating','fixing','reviewing','shipping','ci-watching'].includes(t.state)?'running':null),inS=t=>!f.status||(f.status==='stalled'?(!t.archived&&!!t.stalled):sk(t)===f.status);const lane={all:0,claude:0,agy:0},repos={},status={running:0,queued:0,needs:0,ready:0,agy:0,quota:0,stalled:0};for(const t of vis){if(inR(t)){lane.all++;lane[ln(t)]++}if(inL(t)&&t.repo)repos[t.repo]=(repos[t.repo]||0)+1;if(inR(t)&&inL(t)){const k=sk(t);if(k&&k in status)status[k]++;if(!t.archived&&t.stalled)status.stalled++}}return{total:vis.length,shown:vis.filter(t=>inR(t)&&inL(t)&&inS(t)).length,lane,repos,status,needs_you:vis.filter(t=>t.needs_you).length,needs_owner:vis.filter(t=>t.needs_you&&t.needs_kind!=='auto-retry').length,retrying_soon:vis.filter(t=>t.needs_kind==='auto-retry').length,active:vis.filter(t=>t.active).length,stalled:vis.filter(t=>t.stalled).length}}
-function parseFilters(search){const p=new URLSearchParams(search||''),l=p.get('lane'),st=p.get('status');return{lane:l==='claude'||l==='agy'?l:'all',repos:Array.from(new Set((p.get('repo')||'').split(',').map(x=>x.trim()).filter(Boolean))),archived:p.get('archived')==='1',status:['running','queued','needs','ready','agy','quota','stalled'].includes(st)?st:null}}
-function buildQuery(f){const q=[];if(f.lane&&f.lane!=='all')q.push('lane='+encodeURIComponent(f.lane));if(f.repos&&f.repos.length)q.push('repo='+f.repos.map(encodeURIComponent).join(','));if(f.status&&['running','queued','needs','ready','agy','quota','stalled'].includes(f.status))q.push('status='+encodeURIComponent(f.status));if(f.archived)q.push('archived=1');return q.length?'?'+q.join('&'):''}
+function filterCounts(tasks,f){const vis=tasks.filter(t=>f.archived||!t.archived),ln=t=>t.lane==='agy'?'agy':'claude',inR=t=>!f.repos.length||f.repos.includes(t.repo),inL=t=>f.lane==='all'||ln(t)===f.lane,sk=t=>typeof statusKey==='function'?statusKey(t):(t.archived?null:t.state==='waiting_quota'?'quota':t.state==='pr_ready'?'ready':t.state==='waiting_agy'?'agy':t.state==='needs_human'||t.state==='needs_choice'||t.needs_you?'needs':t.state==='queued'?'queued':t.active||['planning','provisioning','working','gating','fixing','reviewing','shipping','ci-watching'].includes(t.state)?'running':null),inS=t=>!f.status||(f.status==='stalled'?(!t.archived&&!!t.stalled):sk(t)===f.status);const lane={all:0,claude:0,agy:0},repos={},status={running:0,queued:0,needs:0,ready:0,agy:0,quota:0,hold:0,stalled:0};for(const t of vis){if(inR(t)){lane.all++;lane[ln(t)]++}if(inL(t)&&t.repo)repos[t.repo]=(repos[t.repo]||0)+1;if(inR(t)&&inL(t)){const k=sk(t);if(k&&k in status)status[k]++;if(!t.archived&&t.stalled)status.stalled++}}return{total:vis.length,shown:vis.filter(t=>inR(t)&&inL(t)&&inS(t)).length,lane,repos,status,needs_you:vis.filter(t=>t.needs_you).length,needs_owner:vis.filter(t=>t.needs_you&&t.needs_kind!=='auto-retry').length,retrying_soon:vis.filter(t=>t.needs_kind==='auto-retry').length,active:vis.filter(t=>t.active).length,stalled:vis.filter(t=>t.stalled).length}}
+function parseFilters(search){const p=new URLSearchParams(search||''),l=p.get('lane'),st=p.get('status');return{lane:l==='claude'||l==='agy'?l:'all',repos:Array.from(new Set((p.get('repo')||'').split(',').map(x=>x.trim()).filter(Boolean))),archived:p.get('archived')==='1',status:['running','queued','needs','ready','agy','quota','hold','stalled'].includes(st)?st:null}}
+function buildQuery(f){const q=[];if(f.lane&&f.lane!=='all')q.push('lane='+encodeURIComponent(f.lane));if(f.repos&&f.repos.length)q.push('repo='+f.repos.map(encodeURIComponent).join(','));if(f.status&&['running','queued','needs','ready','agy','quota','hold','stalled'].includes(f.status))q.push('status='+encodeURIComponent(f.status));if(f.archived)q.push('archived=1');return q.length?'?'+q.join('&'):''}
 function cardKey(t){return JSON.stringify([t.title,t.status_text,t.ci_hold,t.issue_num,(typeof expanded!=='undefined'&&expanded.has(t.id)),t.lane,t.agy_pickup,t.claude_split,t.claude_total,t.auto_fixed,t.waiting_since&&Math.floor(Date.now()/60000),t.agy_status&&[t.agy_status.ts,Math.floor(Date.now()/10000)],t.state,t.reason,t.archived,t.archived_at,t.archive_kind,t.cost,t.over_budget,t.outcome,t.plan_cost,t.plan_md&&t.plan_md.length,t.models,t.last,t.issue_url,t.resume_at,t.agy_round,t.quota_wait_at,t.timing&&[t.timing.started_at,t.timing.queued_at,t.timing.finished_at,t.timing.in_progress,t.timing.review_rounds,Math.floor((t.timing.paused_quota_s||0)/60)],t.agy_cmd,t.agy_wait,t.agy_usage,t.needs_you,t.choice,t.pr_url,t.deployable,t.merged_at,t.deployed_at,t.last_deploy_at,t.auto_archive_at,(t.state==='landed'&&!t.archived?Math.floor(Date.now()/60000):0),(typeof AA_HOURS!=='undefined'?AA_HOURS:null),t.approve_auto,t.automerge_at,t.archivable,t.resumable,t.stage,t.stages,t.active,t.stalled,t.idle_minutes,t.needs_kind,t.retry_in_s!=null?(t.retry_in_s>=60?Math.round(t.retry_in_s/60):t.retry_in_s):null,t.budget,t.repo])}
-function cardBusy(el){const a=document.activeElement;if(a&&el.contains(a)){const n=String(a.tagName||'').toUpperCase();if(n==='INPUT'||n==='TEXTAREA'||n==='SELECT'||a.isContentEditable)return true}const rn=el.querySelector('.rsnote');if(rn&&String(rn.value||'')!=='')return true;const sc=el.querySelector('.spconf');if(sc&&!sc.hidden)return true;if(el.querySelector('.ovm:not([hidden])'))return true;return !!(el.querySelector('.agyb[data-copied]')||el.querySelector('.cidb[data-copied]'))}
+function cardBusy(el){const a=document.activeElement;if(a&&el.contains(a)){const n=String(a.tagName||'').toUpperCase();if(n==='INPUT'||n==='TEXTAREA'||n==='SELECT'||a.isContentEditable)return true}const rn=el.querySelector('.rsnote');if(rn&&String(rn.value||'')!=='')return true;const sc=el.querySelector('.spconf');if(sc&&!sc.hidden)return true;const hc=el.querySelector('.hconf');if(hc&&!hc.hidden)return true;if(el.querySelector('.ovm:not([hidden])'))return true;return !!(el.querySelector('.agyb[data-copied]')||el.querySelector('.cidb[data-copied]'))}
 // Inbox view (issue #176): one first-match-wins group per task. pr_ready and waiting_agy
 // get their own labelled groups; needs_you is needs_human and needs_choice ('needs').
-const GROUPS=[['needs','Needs you'],['ready','Ready to merge'],['mac','Waiting on your Mac'],['running','Running'],['queued','Queued'],['recent','Recent']];
-function inboxGroup(t){if(t.archived)return 'recent';if(t.state==='pr_ready')return 'ready';if(t.state==='waiting_agy')return 'mac';if(t.state==='needs_human'||t.state==='needs_choice'||t.needs_you)return 'needs';if(t.state==='queued')return 'queued';if(t.active||['planning','provisioning','working','gating','fixing','reviewing','shipping','ci-watching'].includes(t.state))return 'running';return 'recent'}
+const GROUPS=[['needs','Needs you'],['hold','On hold'],['ready','Ready to merge'],['mac','Waiting on your Mac'],['running','Running'],['queued','Queued'],['recent','Recent']];
+function inboxGroup(t){if(t.archived)return 'recent';if(t.state==='on_hold')return 'hold';if(t.state==='pr_ready')return 'ready';if(t.state==='waiting_agy')return 'mac';if(t.state==='needs_human'||t.state==='needs_choice'||t.needs_you)return 'needs';if(t.state==='queued')return 'queued';if(t.active||['planning','provisioning','working','gating','fixing','reviewing','shipping','ci-watching'].includes(t.state))return 'running';return 'recent'}
 // agy "Ready to run" commands live on the task card; the strip only keeps rows with no card of their own.
 function nextUpRest(q,tasks){if(!q)return q;const shown=new Set((tasks||[]).filter(t=>t.state==='waiting_agy'&&t.agy_cmd).map(t=>t.id));return Object.assign({},q,{ready:(q.ready||[]).filter(r=>!shown.has(r.id))})}
 function renderNextUp(q){const el=document.getElementById('nextup');const rdy=(q&&q.ready)||[],wt=(q&&q.waiting)||[];if(!rdy.length&&!wt.length){el.hidden=true;el.innerHTML='';return}el.hidden=false;let h='<div class=nup>';for(const r of rdy){const n=Number(r.files_count)||0;h+='<div class=nuprow><span class="lane agy">AGY</span><b>Ready to run</b><span class=meta>'+esc(r.repo)+(r.issue!=null?' #'+esc(String(r.issue)):'')+(r.title?' · '+esc(r.title):'')+'</span><code>'+esc(r.cmd)+'</code><button class=agyb data-cmd="'+esc(r.cmd)+'">Copy</button><span class=meta>'+esc(r.model)+' · '+n+' files</span></div>'}for(const w of wt){const bl=(w.blocked_by||[]).map(x=>esc(x)).join(', ');h+='<div class=nuprow><span class="lane agy">AGY</span><b>Waiting</b><span class=meta>'+esc(w.repo)+(w.issue!=null?' #'+esc(String(w.issue)):'')+(w.title?' · '+esc(w.title):'')+' · waits for '+bl+' to merge</span></div>'}h+='</div>';el.innerHTML=h;el.querySelectorAll('button[data-cmd]').forEach(b=>b.onclick=()=>copyCmd(b))}
@@ -1992,11 +2087,11 @@ function planL(t){return planOpen.has(t.id)?'Hide plan':'View plan'}
 function planH(t){return planOpen.has(t.id)?'':' hidden'}
 function planCardHtml(t){return t.plan_md?'<div class=agyplan'+planH(t)+'>'+mdHtml(t.plan_md)+'</div>':''}
 function badgeHtml(t){const[cls,lab]=t.archived?['b-arch','▪ ARCHIVED']:(BADGE[t.state]||['b-work',t.state]);const tip=!t.archived&&t.state==='landed'?' title="PR merged into main"':'';return '<span class="badge '+cls+'"'+tip+'>'+esc(lab)+'</span>'}
-function primHtml(t,prNum){if(t.archived)return '';if(t.state==='waiting_quota')return '<button type=button class="pbtn qtry" title="Retry now instead of waiting for the reset time. If the limit is still closed it just pauses again.">Try now</button><span class=qmsg></span>';if(t.state==='needs_human')return '<button type=button class="rsb pbtn" title="Keeps the existing session and any commits already made, and gives it your note as the next instruction.">Resume with a note</button><input class=rsnote hidden placeholder="what should it try differently?"><button type=button class="rsgo pbtn" hidden>Go</button><span class=rsmsg></span>';if(t.state==='pr_ready'&&t.pr_url)return '<a class="pbtn prlnk" href="'+esc(t.pr_url)+'" target=_blank rel=noopener>Open PR'+(prNum?' #'+esc(prNum):'')+' ↗</a>'+(num(t.automerge_at)?'<button type=button class="pbtn danger cam" title="Stop coxd from auto-merging this commit. The PR stays ready for manual merge.">Cancel auto-merge</button><span class="meta amcd" data-am='+t.automerge_at+'>'+(t.automerge_at>Date.now()/1000?'auto-merging in '+amFmt(t.automerge_at-Date.now()/1000):'auto-merging soon')+'</span><span class=cammsg></span>':'');return ''}
+function primHtml(t,prNum){if(t.archived)return '';if(t.state==='on_hold')return '<button type=button class="pbtn cnb" aria-label="Continue this held task" title="Put it back where it was: in line, resuming its session, or waiting for you.">Continue</button><span class=cnmsg role=status></span>';if(t.state==='waiting_quota')return '<button type=button class="pbtn qtry" title="Retry now instead of waiting for the reset time. If the limit is still closed it just pauses again.">Try now</button><span class=qmsg></span>';if(t.state==='needs_human')return '<button type=button class="rsb pbtn" title="Keeps the existing session and any commits already made, and gives it your note as the next instruction.">Resume with a note</button><input class=rsnote hidden placeholder="what should it try differently?"><button type=button class="rsgo pbtn" hidden>Go</button><span class=rsmsg></span>';if(t.state==='pr_ready'&&t.pr_url)return '<a class="pbtn prlnk" href="'+esc(t.pr_url)+'" target=_blank rel=noopener>Open PR'+(prNum?' #'+esc(prNum):'')+' ↗</a>'+(num(t.automerge_at)?'<button type=button class="pbtn danger cam" title="Stop coxd from auto-merging this commit. The PR stays ready for manual merge.">Cancel auto-merge</button><span class="meta amcd" data-am='+t.automerge_at+'>'+(t.automerge_at>Date.now()/1000?'auto-merging in '+amFmt(t.automerge_at-Date.now()/1000):'auto-merging soon')+'</span><span class=cammsg></span>':'');return ''}
 function ovHtml(items){return items.length?'<div class=ovf><button type=button class=ovb aria-haspopup=menu aria-expanded=false aria-label="More actions">⋯</button><div class=ovm role=menu hidden>'+items.join('')+'</div></div>':''}
 function visArch(t){return !t.archived&&t.archivable&&(t.state==='landed'||t.state==='failed')}
 function archBtn(t,menu){return '<button type=button '+(menu?'role=menuitem class=arb':'class="gbtn arb"')+' data-mode=archive data-state="'+esc(t.state)+'" title="Hide this completed task from the board now — same as it aging out on its own, just immediate.">Archive</button>'}
-function actionRow(t){const prNum=prNumOf(t.pr_url),parts=[];const p=primHtml(t,prNum);if(p)parts.push(p);parts.push('<button type=button class="gbtn fb">'+(open.has(t.id)?'Hide':'Events')+'</button>');if(t.plan_md)parts.push('<button type=button class="gbtn planb">'+planL(t)+'</button>');const ov=[];if(!t.archived&&t.deployable)ov.push('<button type=button role=menuitem class=depb data-repo="'+esc(t.repo)+'" title="Build + recreate this repo\\'s containers on the NAS at current main, then run migrations. Human-gated — coxd does the work; watch Events for progress.">Deploy ▸</button>');if(!t.archived&&t.state==='needs_human')ov.push('<button type=button role=menuitem class=rtb data-pr="'+(t.pr_url?'1':'')+'" title="Starts over from the original brief in a fresh worker call — discards this session\\'s context.">Retry from scratch</button>');if(t.archived)ov.push('<button type=button role=menuitem class=arb data-mode=unarchive title="Bring this task back into the normal board view.">Unarchive</button>');else if(t.archivable&&!visArch(t))ov.push(archBtn(t,true));if(!t.archived&&t.active||!t.archived&&t.state==='waiting_agy')ov.push('<button type=button role=menuitem class="spb danger" data-pr="'+(t.pr_url?'1':'')+'">Stop</button>');if(visArch(t))parts.push(archBtn(t));const m=ovHtml(ov);if(m)parts.push(m);return '<div class="crow cact">'+parts.join('')+'</div>'}
+function actionRow(t){const prNum=prNumOf(t.pr_url),parts=[];const p=primHtml(t,prNum);if(p)parts.push(p);if(!t.archived&&(t.active||['queued','waiting_quota','needs_human'].includes(t.state)))parts.push('<button type=button class="gbtn hdb" aria-label="Hold this task" title="Pause it on purpose. Nothing is lost; press Continue later.">Hold</button>');parts.push('<button type=button class="gbtn fb">'+(open.has(t.id)?'Hide':'Events')+'</button>');if(t.plan_md)parts.push('<button type=button class="gbtn planb">'+planL(t)+'</button>');const ov=[];if(!t.archived&&t.deployable)ov.push('<button type=button role=menuitem class=depb data-repo="'+esc(t.repo)+'" title="Build + recreate this repo\\'s containers on the NAS at current main, then run migrations. Human-gated — coxd does the work; watch Events for progress.">Deploy ▸</button>');if(!t.archived&&t.state==='needs_human')ov.push('<button type=button role=menuitem class=rtb data-pr="'+(t.pr_url?'1':'')+'" title="Starts over from the original brief in a fresh worker call — discards this session\\'s context.">Retry from scratch</button>');if(t.archived)ov.push('<button type=button role=menuitem class=arb data-mode=unarchive title="Bring this task back into the normal board view.">Unarchive</button>');else if(t.archivable&&!visArch(t))ov.push(archBtn(t,true));if(!t.archived&&t.active||!t.archived&&t.state==='waiting_agy')ov.push('<button type=button role=menuitem class="spb danger" data-pr="'+(t.pr_url?'1':'')+'">Stop</button>');if(visArch(t))parts.push(archBtn(t));const m=ovHtml(ov);if(m)parts.push(m);return '<div class="crow cact">'+parts.join('')+'</div>'}
 function closeMenus(root,refocus){for(const ovf of (root||document).querySelectorAll('.ovf')){const b=ovf.querySelector('.ovb'),m=ovf.querySelector('.ovm');if(m&&!m.hidden){m.hidden=true;m.style.right='';m.style.left='';if(b){b.setAttribute('aria-expanded','false');if(refocus)b.focus()}}}}
 document.addEventListener('click',e=>{for(const m of document.querySelectorAll('.ovm:not([hidden])')){const ovf=m.closest('.ovf');if(ovf&&!ovf.contains(e.target))closeMenus(ovf,false)}});
 document.addEventListener('keydown',e=>{if(e.key==='Escape'){const m=document.querySelector('.ovm:not([hidden])');if(m){e.preventDefault();closeMenus(m.closest('.ovf'),true)}}});
@@ -2129,6 +2224,8 @@ timingLine(t)+
 planCardHtml(t)+
 actionRow(t)+
 (!t.archived&&t.active||!t.archived&&t.state==='waiting_agy'?'<div class="sconf spconf" hidden><span>'+(t.state==='waiting_agy'?'Remove this agy card? Any commits already pushed stay on the branch.':'Stop this task now? Committed work is kept and you can resume with a note later.')+'</span><button type=button class=spno>Cancel</button><button type=button class="spyes danger">'+(t.state==='waiting_agy'?'Remove card':'Stop task')+'</button></div><span class=spmsg></span>':'')+
+(!t.archived&&t.active?'<div class="sconf hconf" hidden><span>Hold this task now? Work not yet committed is saved as a local WIP commit (never pushed). Press Continue later to resume.</span><button type=button class=hdno>Cancel</button><button type=button class="hdyes danger">Hold task</button></div>':'')+
+'<span class=hdmsg role=status></span>'+
 (!t.archived&&t.deployable?'<span class=depmsg></span>':'')+
 (!t.archived&&t.state==='pr_ready'&&t.resumable?'<div class=retryrow><button type=button class=rsb title="Review found something? Sends your note to the same session; the fix is gated, re-reviewed and pushed to this same PR.">Send fixes with a note</button><input class=rsnote hidden placeholder="what needs fixing?"><button type=button class=rsgo hidden>Go</button><span class=rsmsg></span></div>':'')+
 (!t.archived&&t.approve_auto?'<div class=retryrow><button type=button class=aab data-repo="'+esc(t.repo)+'" title="This repo earned a clean-merge streak. Approving lets coxd merge its PRs without you — only this button enables it.">Approve auto-merge</button><span class=aamsg></span></div>':'')+
@@ -2136,7 +2233,7 @@ actionRow(t)+
 cards.push([t.id,cardKey(t),h,inboxGroup(t)])}
 // Keyed in-place reconcile (issue #173): replace only cards whose own key changed, and never one the user is editing.
 // Issue #176: one ordered list of group headers + cards; headers are non-card nodes keyed by data-grp.
-const grpMap={needs:'needs',ready:'ready',mac:'agy',running:'running',queued:'queued'};
+const grpMap={hold:'hold',needs:'needs',ready:'ready',mac:'agy',running:'running',queued:'queued'};
 const items=[];for(const[gk,gl]of GROUPS){const g=cards.filter(c=>c[3]===gk);if(!g.length)continue;const gn=F.status==='stalled'?g.length:(grpMap[gk]?C.status[grpMap[gk]]:g.length);items.push({hdr:gk,text:gl+' ('+gn+')'});const vis=gk==='recent'&&!recentAll?g.slice(0,RECENT_LIMIT):g;for(const c of vis)items.push({card:c});if(gk==='recent'&&g.length>RECENT_LIMIT)items.push({more:gk,text:recentAll?'Show fewer':'Show all ('+g.length+')'})}
 const wantG=new Set(items.filter(i=>i.hdr).map(i=>i.hdr)),wantCards=new Set(items.filter(i=>i.card).map(i=>i.card[0])),wantMore=items.some(i=>i.more);
 for(const n of [...b.childNodes]){if(n.nodeType!==1)continue;if(n.dataset.grp!==undefined){if(!wantG.has(n.dataset.grp))n.remove();continue}if(n.dataset.more!==undefined){if(!wantMore)n.remove();continue}if(!n.classList.contains('card')||!wantCards.has(n.dataset.id)){cardKeys.delete(n.dataset.id);n.remove()}}
@@ -2177,6 +2274,14 @@ const spb=c.querySelector('.spb'),spconf=c.querySelector('.spconf'),spno=c.query
 if(spb&&spconf)spb.onclick=()=>{closeMenus(c,false);spconf.hidden=!spconf.hidden;if(spmsg)spmsg.textContent=''};
 if(spno&&spconf)spno.onclick=()=>{spconf.hidden=true};
 if(spyes){const spLbl=spyes.textContent;spyes.onclick=async()=>{spyes.disabled=true;spyes.textContent='stopping…';if(spmsg)spmsg.textContent='';try{const r=await(await fetch('/api/task/'+id+'/stop',{method:'POST'})).json();if(r.error){if(spmsg)spmsg.textContent='✗ '+r.error;spyes.disabled=false;spyes.textContent=spLbl}else{spconf.hidden=true;sig=null}}catch(e){if(spmsg)spmsg.textContent='✗ '+e;spyes.disabled=false;spyes.textContent=spLbl}}}
+const hdb=c.querySelector('.hdb'),hconf=c.querySelector('.hconf'),hdmsg=c.querySelector('.hdmsg');
+async function holdNow(btn){btn.disabled=true;if(hdmsg)hdmsg.textContent='holding…';try{const r=await(await fetch('/api/task/'+id+'/hold',{method:'POST'})).json();if(r.error){if(hdmsg)hdmsg.textContent='✗ '+r.error;btn.disabled=false}else{if(hconf)hconf.hidden=true;sig=null}}catch(e){if(hdmsg)hdmsg.textContent='✗ '+e;btn.disabled=false}}
+if(hdb)hdb.onclick=()=>{if(hconf){closeMenus(c,false);hconf.hidden=!hconf.hidden;if(hdmsg)hdmsg.textContent='';if(!hconf.hidden){const y=hconf.querySelector('.hdyes');if(y)y.focus()}}else holdNow(hdb)};
+const hdno=c.querySelector('.hdno'),hdyes=c.querySelector('.hdyes');
+if(hdno&&hconf)hdno.onclick=()=>{hconf.hidden=true;if(hdb)hdb.focus()};
+if(hdyes)hdyes.onclick=()=>holdNow(hdyes);
+const cnb=c.querySelector('.cnb'),cnmsg=c.querySelector('.cnmsg');
+if(cnb)cnb.onclick=async()=>{cnb.disabled=true;if(cnmsg)cnmsg.textContent='continuing…';try{const r=await(await fetch('/api/task/'+id+'/continue',{method:'POST'})).json();if(r.error){if(cnmsg)cnmsg.textContent='✗ '+r.error;cnb.disabled=false}else{sig=null}}catch(e){if(cnmsg)cnmsg.textContent='✗ '+e;cnb.disabled=false}};
 const rtb=c.querySelector('.rtb');if(rtb)rtb.onclick=async()=>{closeMenus(c,false);const warn=rtb.dataset.pr?'This task already has an open PR — Retry from scratch starts a SECOND implementation and will likely open a duplicate PR. Merge or close the existing PR first, or use Resume with a note instead. Continue anyway?':'Retry from scratch discards this session\\'s context and starts over from the original brief. Continue?';if(!confirm(warn))return;rtb.disabled=true;rtb.textContent='retrying…';try{const r=await(await fetch('/api/task/'+id+'/retry',{method:'POST'})).json();if(r.error){alert(r.error);rtb.disabled=false;rtb.textContent='Retry from scratch'}else{sig=null}}catch(e){alert(e);rtb.disabled=false;rtb.textContent='Retry from scratch'}};
 const rsb=c.querySelector('.rsb'),rsnote=c.querySelector('.rsnote'),rsgo=c.querySelector('.rsgo'),rsmsg=c.querySelector('.rsmsg');
 if(rsb)rsb.onclick=()=>{rsb.hidden=true;rsnote.hidden=false;rsgo.hidden=false;rsnote.focus()};
@@ -2200,7 +2305,7 @@ function setStatus(k){STATUS=STATUS===k?null:k;refilter()}
 function toggleRepo(r){if(REPOS.has(r))REPOS.delete(r);else REPOS.add(r);refilter()}
 function toggleArchived(){showArchived=!showArchived;sig=null;syncUrl();connect()}
 function clearFilters(){const a=showArchived;LANE='all';REPOS.clear();STATUS=null;showArchived=false;if(a){sig=null;syncUrl();connect()}else refilter()}
-function stripHtml(C,F){const st=(C&&C.status)||{};const defs=[['needs','Needs you',1,'warn'],['ready','Ready to merge',1,'ok'],['agy','Waiting on agy',0,'warn'],['running','Running',0,'work'],['queued','Queued',0,''],['quota','Quota',0,'warn'],['stalled','Stalled',0,'warn']];let h='';for(const[k,lbl,keep,tone]of defs){const n=Number(st[k])||0,on=F&&F.status===k;if(!n&&!keep&&!on)continue;const cls='sc'+(tone&&n?' sc-'+tone:'');h+='<button type=button class="'+cls+'"'+(k==='stalled'?' id=pst':'')+' data-status="'+k+'" aria-pressed="'+(on?'true':'false')+'">'+lbl+' <b>'+n+'</b></button>'}return h}
+function stripHtml(C,F){const st=(C&&C.status)||{};const defs=[['needs','Needs you',1,'warn'],['ready','Ready to merge',1,'ok'],['agy','Waiting on agy',0,'warn'],['running','Running',0,'work'],['queued','Queued',0,''],['quota','Quota',0,'warn'],['hold','On hold',0,'warn'],['stalled','Stalled',0,'warn']];let h='';for(const[k,lbl,keep,tone]of defs){const n=Number(st[k])||0,on=F&&F.status===k;if(!n&&!keep&&!on)continue;const cls='sc'+(tone&&n?' sc-'+tone:'');h+='<button type=button class="'+cls+'"'+(k==='stalled'?' id=pst':'')+' data-status="'+k+'" aria-pressed="'+(on?'true':'false')+'">'+lbl+' <b>'+n+'</b></button>'}return h}
 function renderStrip(C,F){const el=document.getElementById('sstrip');if(!el)return;const sk=JSON.stringify([C.status,F.status]);if(sk===ssig)return;ssig=sk;const fa=document.activeElement,key=fa&&fa.closest&&fa.closest('#sstrip')?fa.dataset.status:null;el.innerHTML=stripHtml(C,F);if(key){const b=el.querySelector('[data-status="'+key+'"]');if(b)b.focus()}}
 function renderFilters(C,F,s){const n=s.archived||0,ls=document.getElementById('lseg'),rc=document.getElementById('rchips'),fs=document.getElementById('fsum');const names=Array.from(new Set(Object.keys(C.repos).concat(F.repos))).sort();const fk=JSON.stringify([C.lane,C.repos,F,n,s.archive_days]);if(fk!==fsig){fsig=fk;const fa=document.activeElement,key=fa&&fa.closest&&fa.closest('#lseg,#rchips')?(fa.dataset.lane?['lane',fa.dataset.lane]:fa.dataset.repo?['repo',fa.dataset.repo]:['arch','']):null,sl=rc.scrollLeft;ls.innerHTML=[['all','All'],['claude','Claude'],['agy','agy']].map(x=>'<button type=button data-lane="'+x[0]+'" aria-pressed="'+(F.lane===x[0])+'">'+x[1]+' <b>'+C.lane[x[0]]+'</b></button>').join('');rc.innerHTML=names.map(r=>'<button type=button class=rc data-repo="'+esc(r)+'" aria-pressed="'+F.repos.includes(r)+'">'+esc(r)+' <b>'+(C.repos[r]||0)+'</b></button>').join('')+(n||showArchived?'<button type=button class="rc arch" data-arch=1 aria-pressed="'+showArchived+'" title="'+esc('landed/failed tasks older than '+s.archive_days+' days ('+(showArchived?'shown':'hidden')+')')+'">Archived <b>'+n+'</b></button>':'');rc.scrollLeft=sl;if(key){const p=key,el=p[0]==='lane'?ls.querySelector('[data-lane="'+p[1]+'"]'):p[0]==='repo'?Array.from(rc.querySelectorAll('[data-repo]')).find(e=>e.dataset.repo===p[1]):rc.querySelector('[data-arch]');if(el)el.focus()}}const on=F.lane!=='all'||F.repos.length>0||F.archived||!!F.status;fs.hidden=!on;if(on)document.getElementById('fsumt').textContent='Showing '+C.shown+' of '+C.total}
 document.getElementById('sstrip').onclick=e=>{const b=e.target.closest('button[data-status]');if(b)setStatus(b.dataset.status)};document.getElementById('lseg').onclick=e=>{const b=e.target.closest('button[data-lane]');if(b)setLane(b.dataset.lane)};document.getElementById('rchips').onclick=e=>{const b=e.target.closest('button');if(!b)return;if(b.dataset.arch)toggleArchived();else if(b.dataset.repo!=null)toggleRepo(b.dataset.repo)};document.getElementById('fclr').onclick=clearFilters;
