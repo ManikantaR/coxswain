@@ -837,6 +837,20 @@ async def _agy_claude_fix(task_id: str, t: dict, wt: Path, cfg: dict, emit,
                                    rereview_effort=cfg["rereview_effort"])
 
 
+def _last_stop_was_pii_block(task_id: str) -> bool:
+    """True when the newest stopping state (needs_human / pr_ready) the task reached was
+    needs_human with reason pii-block. Intermediate queued/fixing/working/waiting_quota
+    states are skipped, so a resume parked for the usage limit or cut by a restart before
+    the squash still counts."""
+    for ev in reversed(store.events(task_id)):
+        if ev["kind"] != "state":
+            continue
+        d = ev["data"]
+        if d.get("state") in ("needs_human", "pr_ready"):
+            return d.get("state") == "needs_human" and d.get("reason") == "pii-block"
+    return False
+
+
 async def resume_task(task_id: str, note: str, worker_model: str | None = None,
                       review_model: str | None = None,
                       worker_effort: str | None = None, human_note: bool = False,
@@ -850,8 +864,9 @@ async def resume_task(task_id: str, note: str, worker_model: str | None = None,
     if t is None:
         raise ValueError(f"unknown task {task_id}")
     wt, repo = Path(t["worktree"]), t["repo"]
-    # Captured before _resume_fix changes the task's state/reason.
-    from_pii_block = t.get("reason") == "pii-block"
+    # Decided from the event history before _resume_fix runs: the task's own reason is
+    # already cleared by the time we get here (the queue and the claim overwrite it).
+    from_pii_block = _last_stop_was_pii_block(task_id)
 
     def emit(kind: str, data: dict) -> None:
         store.append_event(task_id, kind, data)
