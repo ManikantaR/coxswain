@@ -557,6 +557,28 @@ def _refresh(ts: float) -> dict:
     return {"generated_at": ts, "repos": shaped_repos, "hosted_repos": hosted_repos}
 
 
+_MINUTES_OLD_S = 36 * 3600
+
+
+def heavy_tests(now: Callable[[], float] = time.time) -> dict | None:
+    """Where the heavy tests run and the free Actions minutes left this month.
+
+    An outside job writes COXD_HOME/ci-minutes.json: {"where", "minutes_left", "limit",
+    "checked"}. None when there is no file or it does not have that shape (no card)."""
+    try:
+        d = json.loads((registry.home() / "ci-minutes.json").read_text(encoding="utf-8"))
+        left, limit = d["minutes_left"], d["limit"]
+        checked = datetime.fromisoformat(d["checked"]).timestamp()
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if d.get("where") not in ("GitHub", "NAS", "Split"):
+        return None
+    if any(isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in (left, limit)):
+        return None
+    return {"where": d["where"], "left": left, "limit": limit, "checked_ts": checked,
+            "old": float(now()) - checked > _MINUTES_OLD_S}
+
+
 def get_ci(now: Callable[[], float] = time.time) -> dict:
     """Return cached CI status across registered repos, refreshing with single-flight."""
     ts = float(now())
