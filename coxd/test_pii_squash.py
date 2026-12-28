@@ -191,8 +191,16 @@ ship._greenlight = lambda t, wt: ("", "", [])
 ship._build_body = lambda t, wt, h="", **kw: state["body"]
 
 
+def stop_and_claim(tid: str, reason: str = "pii-block") -> None:
+    """Stop at needs_human, then the board's queue and the supervisor's claim — the claim
+    clears the reason, as in real use."""
+    store.set_state(tid, "needs_human", reason)
+    store.set_state(tid, "queued", "human-resume")
+    assert store.cas_state(tid, "queued", "fixing", None)
+
+
 def resume(tid: str) -> tuple[str, str | None]:
-    store.set_state(tid, "needs_human", "pii-block")
+    stop_and_claim(tid)
     ran.clear()
     out = asyncio.run(loop.resume_task(tid, "fix it"))
     return out, store.get_task(tid)["reason"]
@@ -266,9 +274,49 @@ check("worker error: no squash", count(repo, tid) == 2)
 # a non-pii-block resume never squashes
 tid = "task-test-14"
 repo = make(tid, "add fixture")
-store.set_state(tid, "needs_human", "gate-red")
+stop_and_claim(tid, "gate-red")
 asyncio.run(loop.resume_task(tid, "retry"))
 check("other reasons untouched", count(repo, tid) == 2)
+
+# the reason is gone by the time resume_task runs (this is what the old check missed)
+tid = "task-test-15"
+repo = make(tid, "add fixture")
+stop_and_claim(tid)
+check("claim cleared the reason", store.get_task(tid)["reason"] is None)
+check("history still says pii-block", loop._last_stop_was_pii_block(tid))
+
+# parked for the usage limit during the fix, then resumed: still squashes
+tid = "task-test-16"
+repo = make(tid, "add fixture")
+stop_and_claim(tid)
+store.set_state(tid, "waiting_quota", "usage-limit")
+store.set_state(tid, "queued", "quota-resume")
+store.cas_state(tid, "queued", "fixing", None)
+ran.clear()
+out = asyncio.run(loop.resume_task(tid, "continue"))
+check("usage-limit park: still squashes", out == "pr_ready" and count(repo, tid) == 1
+      and not hits(repo, tid))
+
+# stopped at pii-block, later reached pr_ready, then resumed with a note: no squash
+tid = "task-test-17"
+repo = make(tid, "add fixture")
+store.set_state(tid, "needs_human", "pii-block")
+store.set_state(tid, "pr_ready", None)
+store.set_state(tid, "queued", "human-resume")
+store.cas_state(tid, "queued", "fixing", None)
+asyncio.run(loop.resume_task(tid, "tweak", human_note=True))
+check("after pr_ready: no squash", count(repo, tid) == 2)
+
+# pii-block-pushed, review-findings: never squash
+for n, reason in (("18", "pii-block-pushed"), ("19", "review-findings"), ("20", "gate-red")):
+    tid = f"task-test-{n}"
+    repo = make(tid, "add fixture", push=(reason == "pii-block-pushed"))
+    before = git(repo, "rev-parse", f"coxd/{tid}")
+    stop_and_claim(tid, reason)
+    ran.clear()
+    asyncio.run(loop.resume_task(tid, "retry"))
+    check(f"{reason}: no squash", count(repo, tid) == 2
+          and git(repo, "rev-parse", f"coxd/{tid}") == before)
 
 print("FAILED" if fails else "all ok")
 sys.exit(1 if fails else 0)
