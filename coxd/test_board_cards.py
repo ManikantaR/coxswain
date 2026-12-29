@@ -493,12 +493,13 @@ def _action_row_html(task: dict) -> str | None:
         return None
     html = board._HTML
     fns = []
-    for name in ("visArch", "archBtn", "ovHtml", "primHtml", "actionRow"):
+    for name in ("visArch", "archBtn", "ovHtml", "primHtml", "runOnlyHtml", "actionRow"):
         m = re.search(rf"^function {name}\(.*$", html, re.M)
         assert m is not None, name
         fns.append(m.group(0))
     js = (
         "const esc=s=>String(s);const prNumOf=()=>null;const open=new Set();"
+        "let FACTORY_PAUSED=false;"
         "const planL=()=>'Plan';const amFmt=()=>'';const num=x=>typeof x==='number';\n"
         + "\n".join(fns)
         + "\nconsole.log(JSON.stringify(actionRow("
