@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import sqlite3
 import sys
 import tempfile
 import time
@@ -17,7 +16,6 @@ os.environ["COXD_HOME"] = tempfile.mkdtemp(prefix="coxd-runonly-")
 
 import board  # noqa: E402
 import factory  # noqa: E402
-import quota  # noqa: E402
 import store  # noqa: E402
 import supervisor  # noqa: E402
 from starlette.testclient import TestClient  # noqa: E402
