@@ -88,7 +88,7 @@ def test_empty_queue_and_claude_lane_unchanged() -> None:
         and set(crow.keys()) - EXISTING_ROW_KEYS <= {
             "agy_wait", "held", "ci_parity", "title", "status_text", "issue_num", "automerge_at",
             "archived_at", "archive_kind", "outcome", "auto_fixed", "stalled", "idle_minutes",
-            "needs_kind", "retry_in_s", "ci_hold",
+            "needs_kind", "retry_in_s", "ci_hold", "run_only", "held_from",
         },
     )
     check(

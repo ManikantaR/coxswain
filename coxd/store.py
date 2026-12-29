@@ -156,7 +156,7 @@ def _setup(c: sqlite3.Connection, p: Path) -> sqlite3.Connection:
                      ("lane", "TEXT"), ("plan_md", "TEXT"), ("base_sha", "TEXT"),
                      ("size", "TEXT"), ("title", "TEXT"),
                      ("post_grade", "TEXT"), ("post_grade_reason", "TEXT"),
-                     ("post_graded_at", "REAL")):
+                     ("post_graded_at", "REAL"), ("run_only", "INTEGER DEFAULT 0")):
         if col not in have:
             c.execute(f"ALTER TABLE tasks ADD COLUMN {col} {ddl}")
     have_sugg = {r[1] for r in c.execute("PRAGMA table_info(rule_suggestions)")}
@@ -471,12 +471,20 @@ def create_task(task_id: str, repo: str, brief: str, worktree: str,
     append_event(task_id, "created", {"repo": repo})
 
 
+# "Run only this one" (factory off): states in which the mark stays on. Any other state
+# (needs a person, ready, finished, held, ...) clears it in the same UPDATE as the move.
+RUN_ONLY_KEEP = frozenset({"queued", "waiting_quota", "planning", "provisioning", "working",
+                           "gating", "fixing", "reviewing", "shipping", "ci-watching"})
+RUN_ONLY_SETTABLE = ("queued", "on_hold")
+
+
 def set_state(task_id: str, state: str, reason: str | None = None) -> None:
     @_retry_writes
     def _update() -> None:
         with _conn() as c:
-            c.execute("UPDATE tasks SET state=?, reason=?, updated=? WHERE id=?",
-                      (state, reason, time.time(), task_id))
+            c.execute("UPDATE tasks SET state=?, reason=?, updated=?, "
+                      "run_only=CASE WHEN ? THEN run_only ELSE 0 END WHERE id=?",
+                      (state, reason, time.time(), state in RUN_ONLY_KEEP, task_id))
 
     _update()
     append_event(task_id, "state", {"state": state, "reason": reason})
@@ -486,8 +494,9 @@ def cas_state(task_id: str, expect: str, state: str, reason: str | None = None,
               expect_reason: str | None = ...) -> bool:
     """Compare-and-set: change state only if it is still `expect` (and, when given,
     the reason is still `expect_reason`). Returns whether it applied."""
-    sql = "UPDATE tasks SET state=?, reason=?, updated=? WHERE id=? AND state=?"
-    args = [state, reason, time.time(), task_id, expect]
+    sql = ("UPDATE tasks SET state=?, reason=?, updated=?, "
+           "run_only=CASE WHEN ? THEN run_only ELSE 0 END WHERE id=? AND state=?")
+    args = [state, reason, time.time(), state in RUN_ONLY_KEEP, task_id, expect]
     if expect_reason is not ...:
         sql += " AND reason IS ?"
         args.append(expect_reason)
@@ -724,7 +733,7 @@ def archive_task(task_id: str, only_state: str | None = None) -> bool:
     which this timestamp also satisfies once set (both checks share the same field).
     With `only_state`, archives only if the task is still in that state and not yet
     archived (atomic); returns whether it applied."""
-    sql = "UPDATE tasks SET archived_at=?, updated=? WHERE id=?"
+    sql = "UPDATE tasks SET archived_at=?, updated=?, run_only=0 WHERE id=?"
     args: list = [time.time(), time.time(), task_id]
     if only_state is not None:
         sql += " AND state=? AND archived_at IS NULL"
@@ -833,17 +842,45 @@ def repo_priority() -> list[str]:
     return list(seen)
 
 
+@_retry_writes
+def set_run_only(task_id: str) -> bool:
+    """Mark one queued/on_hold, unarchived task as allowed to run while the factory is
+    off. One conditional UPDATE; False if the task is not in such a state."""
+    with _conn() as c:
+        return c.execute(
+            "UPDATE tasks SET run_only=1 WHERE id=? AND archived_at IS NULL "
+            "AND state IN ('queued','on_hold')", (task_id,)).rowcount == 1
+
+
+@_retry_writes
+def clear_run_only(task_id: str) -> None:
+    with _conn() as c:
+        c.execute("UPDATE tasks SET run_only=0 WHERE id=? AND run_only<>0", (task_id,))
+
+
 @_retry_reads
-def queued_tasks() -> list[dict]:
+def run_only_count() -> int:
+    """Marked tasks that are still live (not archived, in a state that keeps the mark,
+    or held/queued waiting to be started)."""
+    keep = sorted(RUN_ONLY_KEEP)
+    with _conn() as c:
+        r = c.execute("SELECT COUNT(*) FROM tasks WHERE run_only=1 AND archived_at IS NULL "
+                      f"AND state IN ({','.join('?' * len(keep))})", keep).fetchone()
+    return int(r[0] or 0)
+
+
+@_retry_reads
+def queued_tasks(run_only_only: bool = False) -> list[dict]:
     """Return unarchived queued tasks ordered by COXD_REPO_PRIORITY, then age.
 
     Unlisted repos follow listed ones in created order; empty/unset keeps created
     order. The scheduler's `supervisor.fair_order` honours the same priority.
+    With `run_only_only`, only tasks marked "run only this one" (factory-off mode).
     """
+    sql = ("SELECT * FROM tasks WHERE state='queued' AND archived_at IS NULL"
+           + (" AND run_only=1" if run_only_only else "") + " ORDER BY created")
     with _conn() as c:
-        rows = [dict(r) for r in
-                c.execute("SELECT * FROM tasks WHERE state='queued' "
-                          "AND archived_at IS NULL ORDER BY created")]
+        rows = [dict(r) for r in c.execute(sql)]
     rank = {name: i for i, name in enumerate(repo_priority())}
     if not rank:
         return rows
@@ -926,7 +963,8 @@ def hold_task(task_id: str, from_states,
             if r is None or r["state"] not in states:
                 return None
             now = time.time()
-            if c.execute("UPDATE tasks SET state='on_hold', reason=?, resume_at=NULL, updated=? "
+            if c.execute("UPDATE tasks SET state='on_hold', reason=?, resume_at=NULL, updated=?, "
+                         "run_only=0 "
                          "WHERE id=? AND state=? AND reason IS ?",
                          (f"held-{r['state']}", now, task_id, r["state"], r["reason"])
                          ).rowcount != 1:
