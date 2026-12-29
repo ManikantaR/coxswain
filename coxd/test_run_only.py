@@ -149,7 +149,8 @@ store.archive_task("ro-arch")
 check("archive clears", not ro("ro-arch"))
 mk("ro-stop")
 store.set_run_only("ro-stop")
-check("Stop (queued) clears", c.post("/api/task/ro-stop/stop").status_code == 200 and not ro("ro-stop"))
+check("Stop (queued) clears",
+      c.post("/api/task/ro-stop/stop").status_code == 200 and not ro("ro-stop"))
 mk("ro-hold2")
 store.set_run_only("ro-hold2")
 check("Hold endpoint clears", c.post("/api/task/ro-hold2/hold").status_code == 200
