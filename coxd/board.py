@@ -1487,7 +1487,9 @@ def _ci_payload(get_ci) -> dict:
 
 async def api_ci(_: Request) -> JSONResponse:
     import ci_view
-    return JSONResponse(await asyncio.to_thread(_ci_payload, ci_view.get_ci))
+    payload = await asyncio.to_thread(_ci_payload, ci_view.get_ci)
+    heavy = await asyncio.to_thread(ci_view.heavy_tests)
+    return JSONResponse({**payload, "heavy_tests": heavy} if heavy else payload)
 
 
 async def api_issue_counts(_: Request) -> JSONResponse:
@@ -2367,11 +2369,13 @@ function ciWaitHtml(q){const wl=q.wait_level==='red'?'red':(q.wait_level==='ambe
 function openCiTask(tid){if(!tid)return;expanded.add(tid);sig=null;const h='#task-'+encodeURIComponent(tid);if(location.hash!==h)location.hash=h;else setView('inbox');if(LAST)render(LAST);requestAnimationFrame(()=>{const el=document.querySelector('.card[data-id="'+CSS.escape(tid)+'"]');if(el)el.scrollIntoView({block:'center'})})}
 document.getElementById('cibody').addEventListener('click',e=>{const a=e.target&&e.target.closest?e.target.closest('a[data-tid]'):null;if(!a)return;e.preventDefault();openCiTask(a.dataset.tid)});
 function syncTaskHash(){const h=String(location.hash||'');if(!h.startsWith('#task-'))return;let tid='';try{tid=decodeURIComponent(h.slice(6))}catch(e){tid=h.slice(6)}if(!tid)return;expanded.add(tid);sig=null;if(LAST){render(LAST);requestAnimationFrame(()=>{const el=document.querySelector('.card[data-id="'+CSS.escape(tid)+'"]');if(el)el.scrollIntoView({block:'center'})})}}
+function heavyTestsHtml(m){if(!m||typeof m!=='object')return'';const where=m.where==='Split'?'GitHub and NAS':m.where;const left=Number(m.left).toLocaleString('en-US'),lim=Number(m.limit).toLocaleString('en-US');return '<div class=card id=heavytests><div class=row style="flex-wrap:wrap"><b>Heavy tests run on '+esc(where)+'</b><span class=spacer></span><span class=meta>'+esc(left)+' of '+esc(lim)+' free GitHub minutes left this month</span></div>'+(m.old?'<div class=cinote>Not updated since '+esc(fmtTime(m.checked_ts))+'</div>':'')+'</div>'}
 function renderCi(d){const el=document.getElementById('cibody');if(!d||typeof d!=='object'){el.innerHTML='<div class=empty>Could not load CI status.</div>';return}
 if(d.loading&&!(d.repos&&d.repos.length)){el.innerHTML='<div class=empty>Loading CI status…</div>';return}
 const rs=Array.isArray(d.repos)?d.repos:[];
 const upd=d.generated_at?'updated '+fmtTime(d.generated_at):'';
 let h='<div class=row><b>CI status</b><span class=spacer></span><span class=meta>'+esc(upd)+'</span></div>';
+h+=heavyTestsHtml(d.heavy_tests);
 if(!rs.length){el.innerHTML=h+'<div class=empty>No GitHub repos found.</div>';return}
 const fullRepos=[],hostedQuiet=[];
 for(const repo of rs){const st=repo.verdict&&repo.verdict.state;const hasQ=Array.isArray(repo.queue)&&repo.queue.length>0;const hasX=Array.isArray(repo.quarantine_expired)&&repo.quarantine_expired.length>0;if(repo.hosted&&st!=='stuck'&&!hasQ&&!hasX)hostedQuiet.push(repo);else fullRepos.push(repo)}
