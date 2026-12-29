@@ -418,14 +418,15 @@ async def _runner_tick(concurrency: int, worker_model: str, review_model: str,
     # still waiting, start nothing new — it would hit the same empty window.
     quota.release_due(_AUTO_RETRY)
     quota_blocked = quota.blocked_until() is not None
-    # Factory OFF: start nothing new; whatever is already running finishes.
-    if (len(_running) < concurrency and not factory.is_paused() and not quota_blocked
-            and _ownership_ready()):
+    # Factory OFF: start nothing new, except tasks the owner marked "run only this one";
+    # whatever is already running finishes. Cap, per-repo limit and usage-limit wait apply.
+    paused = factory.is_paused()
+    if len(_running) < concurrency and not quota_blocked and _ownership_ready():
         busy = _busy_repos()
         global _last_started_repo
         capped: dict[str | None, bool] = {}  # one cap check per repo per tick
         ci_held: dict[str | None, bool] = {}  # one CI back-pressure check per repo per tick
-        for t in fair_order(store.queued_tasks(), _last_started_repo):
+        for t in fair_order(store.queued_tasks(run_only_only=paused), _last_started_repo):
             if len(_running) >= concurrency:
                 break
             if t["id"] in _running or t.get("repo") in busy:
