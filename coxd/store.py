@@ -904,6 +904,64 @@ def dequeue_task(task_id: str, reason: str) -> bool:
     return True
 
 
+HOLDABLE_PARKED = ("queued", "waiting_quota", "needs_human")
+
+
+def hold_task(task_id: str, from_states,
+              extra: dict | None = None) -> tuple[str, str | None] | None:
+    """Put a task `on_hold` if (and only if) it is still in one of `from_states`.
+
+    One transaction: the state flip and the `held` event (which remembers the old state,
+    reason and usage-limit reset time, so `continue` can undo the hold) commit together.
+    Returns (previous_state, previous_reason), or None if the task moved on, was never
+    there, or lost the race to a concurrent claim (the supervisor's queued->working CAS and
+    this are both single conditional UPDATEs: exactly one of them wins)."""
+    states = tuple(from_states)
+
+    @_retry_writes
+    def _hold() -> tuple[str, str | None] | None:
+        with _conn() as c:
+            r = c.execute("SELECT state, reason, resume_at, session_id FROM tasks WHERE id=?",
+                          (task_id,)).fetchone()
+            if r is None or r["state"] not in states:
+                return None
+            now = time.time()
+            if c.execute("UPDATE tasks SET state='on_hold', reason=?, resume_at=NULL, updated=? "
+                         "WHERE id=? AND state=? AND reason IS ?",
+                         (f"held-{r['state']}", now, task_id, r["state"], r["reason"])
+                         ).rowcount != 1:
+                return None
+            data = {"from_state": r["state"], "from_reason": r["reason"],
+                    "resume_at": r["resume_at"], "had_session": bool(r["session_id"]),
+                    **(extra or {})}
+            c.execute("INSERT INTO events(task_id,ts,kind,data) VALUES(?,?,?,?)",
+                      (task_id, now, "held", json.dumps(data)))
+            c.execute("INSERT INTO events(task_id,ts,kind,data) VALUES(?,?,?,?)",
+                      (task_id, now, "state", json.dumps({"state": "on_hold",
+                                                          "reason": f"held-{r['state']}"})))
+            return r["state"], r["reason"]
+
+    out = _hold()
+    if out:
+        import status  # lazy: status imports store
+        status.refresh_for_task(task_id)
+    return out
+
+
+def held_info(task_id: str) -> dict:
+    """What the latest `held` event remembered: from_state, from_reason, resume_at,
+    had_session. {} if there is none."""
+    for e in reversed(events(task_id)):
+        if e["kind"] == "held":
+            return e["data"]
+    return {}
+
+
+def continue_task(task_id: str, state: str, reason: str | None) -> bool:
+    """Take a task off hold: CAS on_hold -> `state`/`reason`. False if it is no longer held."""
+    return cas_state(task_id, "on_hold", state, reason)
+
+
 @_retry_reads
 def cost_today(repo: str, now: float | None = None) -> float:
     """USD spent today (local midnight onward) on a repo's tasks, summed from the

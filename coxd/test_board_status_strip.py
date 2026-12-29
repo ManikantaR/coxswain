@@ -93,6 +93,7 @@ def test_status_counts_all_states_including_stalled():
         "ready": 1,
         "agy": 1,
         "quota": 1,
+        "hold": 0,
         "stalled": 1,
     }
     assert r["needs_you"] == 2
@@ -135,6 +136,7 @@ def test_repo_and_lane_filters_affect_status_counts():
         "ready": 0,
         "agy": 0,
         "quota": 0,
+        "hold": 0,
         "stalled": 0,
     }
     assert agy == {
@@ -144,6 +146,7 @@ def test_repo_and_lane_filters_affect_status_counts():
         "ready": 0,
         "agy": 1,
         "quota": 0,
+        "hold": 0,
         "stalled": 1,
     }
     # Clicking a status chip does not zero out other chip counts in C.status.
@@ -267,3 +270,18 @@ def test_payload_needs_you_excludes_pr_ready_and_waiting_agy():
             assert ids[2] == "task-test-5"
         finally:
             _restore_home(prev)
+
+
+def test_on_hold_has_its_own_group_and_count():
+    r = _run(
+        _TASKS
+        + "const H=mk('task-test-10','claude','repo-test-b','on_hold',{held:true});"
+        + "const A=T.concat([H]);"
+        + "console.log(JSON.stringify([inboxGroup(H),statusKey(H),filterCounts(A,F()).status,"
+        + "applyFilters(A,F({status:'hold'})).map(t=>t.id),stripHtml(filterCounts(A,F()),F())]))"
+    )
+    group, key, status, shown, strip = r
+    assert group == "hold" and key == "hold"
+    assert status["hold"] == 1 and status["needs"] == 2  # held is not "needs you"
+    assert shown == ["task-test-10"]
+    assert "On hold <b>1</b>" in strip and 'data-status="hold"' in strip

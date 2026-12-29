@@ -86,7 +86,7 @@ def test_empty_queue_and_claude_lane_unchanged() -> None:
         "Claude task preserves all existing keys",
         EXISTING_ROW_KEYS.issubset(set(crow.keys()))
         and set(crow.keys()) - EXISTING_ROW_KEYS <= {
-            "agy_wait", "ci_parity", "title", "status_text", "issue_num", "automerge_at",
+            "agy_wait", "held", "ci_parity", "title", "status_text", "issue_num", "automerge_at",
             "archived_at", "archive_kind", "outcome", "auto_fixed", "stalled", "idle_minutes",
             "needs_kind", "retry_in_s", "ci_hold",
         },

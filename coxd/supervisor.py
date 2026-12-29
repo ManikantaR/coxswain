@@ -55,6 +55,10 @@ _running: dict[str, asyncio.Task] = {}
 # a finished call) - see `_record_cancel`.
 _stopped_by_human: set[str] = set()
 _user_stopped = _stopped_by_human  # older name, same set
+# Subset of `_stopped_by_human` the human asked to HOLD (board Hold on a running task) rather
+# than Stop: `_record_cancel` then saves a local WIP commit and parks the task `on_hold`
+# instead of `needs_human`. Set BEFORE `cancel()`, like the stop set.
+_hold_requests: set[str] = set()
 _shutting_down: bool = False
 # How long an unexplained cancel waits before it is treated as a coxd error. A real
 # shutdown exits the process well within this, so the timer never fires and the task
@@ -79,6 +83,33 @@ def cancel(task_id: str) -> bool:
     return True
 
 
+def _finish_hold(task_id: str) -> None:
+    """A human Hold cancelled this running task: save uncommitted work as a local WIP commit
+    (never pushed), then park it `on_hold`. A failed commit still holds: the worktree is left
+    as it is and an event says so. No needs_human state and no alert."""
+    import wip
+    t = store.get_task(task_id) or {}
+    extra: dict = {}
+    try:
+        ok, detail = wip.commit_wip(t.get("worktree"), t.get("repo_path"))
+    except Exception as e:  # noqa: BLE001 - a hold must never be lost to a commit problem
+        ok, detail = False, type(e).__name__
+    if ok:
+        extra["wip"] = detail
+        if detail == "committed":
+            store.append_event(task_id, "held-wip", {"note": "uncommitted work saved as a "
+                                                     "local WIP commit (not pushed)"})
+    else:
+        extra["wip_failed"] = detail
+        store.append_event(task_id, "info", {
+            "note": f"WIP commit failed ({detail}); worktree left as it is. Task is on hold."})
+    state = t.get("state")
+    if not state or store.hold_task(task_id, (state,), extra) is None:
+        # The task moved on between the cancel and now: fall back to the Stop behaviour.
+        store.set_state(task_id, "needs_human", "stopped-by-user")
+        store.append_event(task_id, "error", {"error": "stopped by user"})
+
+
 def _record_cancel(task_id: str) -> None:
     """Classify a CancelledError in a worker task. Call from inside the
     `except CancelledError` block (it formats the active traceback).
@@ -91,12 +122,17 @@ def _record_cancel(task_id: str) -> None:
     """
     if not _shutting_down and task_id in _stopped_by_human:
         _stopped_by_human.discard(task_id)
+        if task_id in _hold_requests:
+            _hold_requests.discard(task_id)
+            _finish_hold(task_id)
+            return
         # Not retryable via /retry from here since real work may already be
         # committed; /resume is the un-stick.
         store.set_state(task_id, "needs_human", "stopped-by-user")
         store.append_event(task_id, "error", {"error": "stopped by user"})
         return
     _stopped_by_human.discard(task_id)
+    _hold_requests.discard(task_id)
     t = store.get_task(task_id)
     stage = (t or {}).get("state")
     store.append_event(task_id, "info", {
@@ -148,6 +184,8 @@ def _reclaim_orphans() -> None:
         it left off (no duplicated work, keeps any commits).
       - no session yet        → auto-RETRY fresh: it crashed during provisioning or the
         first worker call, before anything was committed — a clean re-run is safe."""
+    # `on_hold` is deliberately NOT in this scan (nor in board._ACTIVE): a held task is parked
+    # by a human and stays held across a restart until they press Continue.
     for t in store.list_tasks():
         if t["state"] not in board._ACTIVE:
             continue
@@ -193,6 +231,7 @@ async def _run_one(task_id: str, worker_model: str, review_model: str,
         loop._alert_needs_human(task_id)  # after the error event: it decides hold vs page
     finally:
         _user_stopped.discard(task_id)
+        _hold_requests.discard(task_id)
 
 
 async def _run_one_ship(task_id: str) -> None:
@@ -212,6 +251,7 @@ async def _run_one_ship(task_id: str) -> None:
         loop._alert_needs_human(task_id)  # after the error event: it decides hold vs page
     finally:
         _user_stopped.discard(task_id)
+        _hold_requests.discard(task_id)
 
 
 def _latest_resume_note(task_id: str) -> str:
@@ -245,6 +285,7 @@ async def _run_one_resume(task_id: str, worker_model: str, review_model: str,
         loop._alert_needs_human(task_id)  # after the error event: it decides hold vs page
     finally:
         _user_stopped.discard(task_id)
+        _hold_requests.discard(task_id)
 
 
 def _busy_repos() -> set[str]:

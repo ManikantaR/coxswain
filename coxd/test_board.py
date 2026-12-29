@@ -211,7 +211,8 @@ assert "bottom:calc(72px + env(safe-area-inset-bottom))" in H
 # group labels in order
 grp_src = H.split("const GROUPS=[")[1].split("];")[0]
 labels = [lab for _, lab in re.findall(r"\['(\w+)','([^']+)'\]", grp_src)]
-want_labels = ["Needs you", "Ready to merge", "Waiting on your Mac", "Running", "Queued", "Recent"]
+want_labels = ["Needs you", "On hold", "Ready to merge", "Waiting on your Mac", "Running",
+               "Queued", "Recent"]
 assert labels == want_labels, labels
 # view containers
 body = H.split("<body>")[1].split("<script>")[0]
