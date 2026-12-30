@@ -843,8 +843,13 @@ def _sync_ready_item(ready_ids: set[str]) -> None:
         notify.dequeue(_READY_KEY)
     elif len(entries) != len(old):
         first = next(iter(entries.values()))["cmd"]
-        notify.enqueue("agy-queue", "coxd · agy queue", _ready_text(entries),
-                       key=_READY_KEY, copy_text=first, data={"entries": entries})
+        errs = [ln for ln in str(item.get("line") or "").split("\n") if ln.startswith("errors:")]
+        text = "\n".join([_ready_text(entries), *errs])
+        copy = item.get("copy_text")
+        if copy and copy.strip() not in {e["cmd"] for e in entries.values()}:
+            copy = first  # the old copy text was for a task that was picked up
+        notify.enqueue("agy-queue", "coxd · agy queue", text,
+                       key=_READY_KEY, copy_text=copy or first, data={"entries": entries})
 
 
 def notify_queue(now: float | None = None) -> list[str]:
@@ -1170,7 +1175,8 @@ def delete_handoff_branch(task: dict) -> str:
         result = "error"
     print(f"agy_handoff: handoff branch {branch}: {result}")
     try:
-        store.append_event(tid, "agy-branch-cleanup", {"branch": branch, "result": result})
+        store.write_or_defer(store.append_event, tid, "agy-branch-cleanup",
+                             {"branch": branch, "result": result})
     except Exception as e:  # noqa: BLE001
         print(f"agy_handoff: event for {branch} failed: {type(e).__name__}")
     return result

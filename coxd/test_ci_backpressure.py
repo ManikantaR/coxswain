@@ -208,3 +208,14 @@ def test_non_github_repo_lookup_is_cached(monkeypatch):
     for _ in range(3):
         assert cb.is_held("/srv/not-github") is False
     assert calls == ["/srv/not-github"]
+
+
+def test_second_long_hold_is_reported_again():
+    """Each long hold (after a release) asks to be re-queued, so it is reported once more."""
+    sink = Sink()
+    for start in (1000.0, 100000.0):
+        run([repo(A, 8, 50)], sink, t=start)  # enters the hold
+        run([repo(A, 8, 50)], sink, t=start + cb.LONG_HOLD_S + 60)  # still held, over 2 h
+        run([repo(A, 0, 0)], sink, t=start + cb.LONG_HOLD_S + 120)  # released
+    long = [c for c in sink.calls if c[3].get("kind") == "ci-hold-long"]
+    assert len(long) == 2 and all(c[3].get("renew") is True for c in long)

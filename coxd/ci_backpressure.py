@@ -230,7 +230,7 @@ def refresh(get_ci: Callable[[], dict] | None = None,
                       f"CI on {slug} has been held for over 2 hours "
                       f"({hold_text(entry['queued'], entry['oldest_min'])}) — look at the runners",
                       "default", reason="ci-hold-long", kind="ci-hold-long",
-                      key=f"ci-hold:{slug}")
+                      key=f"ci-hold:{slug}", renew=True)
         except Exception:  # noqa: BLE001
             pass
     return [s for s, _, _ in alerts]

@@ -317,5 +317,84 @@ FAIL_SEND[0] = False
 check("failed send is tried again, once",
       notify.flush_due(at(2026, 11, 10, 13, 5)) == ["ntfy"] and len(SENT) == 1)
 
+# 12. a long digest arrives in parts; a failed channel is not repeated; a permanent refusal
+# closes the slot; a second long hold is reported
+import re  # noqa: E402
+import urllib.error  # noqa: E402
+
+reset()
+for i in range(40):
+    mk(f"task-test-L{i}", "pr_ready")
+    notify.enqueue("ready-to-merge", "t", f"repo-test#{i} " + "word " * 30 + f"END{i}",
+                   key=f"task-test-L{i}", task_id=f"task-test-L{i}")
+notify.enqueue("needs-human", "t", "z" * 5000, key="task-test-LONG")
+check("test digest is over the Telegram limit",
+      sum(len(i["line"]) for i in notify.pending()) > 6000)
+check("long digest is sent", notify.flush_due(at(2026, 11, 12, 13, 0)) == ["ntfy"])
+check("in several parts", len(SENT) > 1)
+check("each part is under the limit (UTF-16 units)",
+      all(notify._u16(m["title"]) + notify._u16(m["message"]) + 400 <= notify.TG_LIMIT
+          for m in SENT))
+whole = "\n".join(m["message"] for m in SENT)
+check("every item once", all(len(re.findall(rf"END{i}\b", whole)) == 1 for i in range(40)))
+check("group heading repeated for a continued part", "Ready to merge (cont.)" in whole)
+check("an over-long line is cut with an ellipsis", "…" in whole)
+check("the 'now' path is split too",
+      len(notify.split_message("t", "\n".join(["x" * 90] * 200))) > 1)
+
+# a channel that failed does not make the others repeat
+reset()
+mk("task-test-C1", "pr_ready")
+notify.enqueue("ready-to-merge", "t", "repo-test#50 Chan", key="task-test-C1",
+               task_id="task-test-C1")
+CALLS: list[str] = []
+TG_FAIL = [urllib.error.URLError("down")]
+
+
+importlib.reload(notify)  # the real _send again (earlier sections faked it)
+notify._config = lambda: {"ntfy_topic": "t", "telegram_token": "x", "telegram_chat": "1"}
+notify._ntfy = lambda *a, **k: CALLS.append("ntfy")
+
+
+def tg(*a, **k):
+    CALLS.append("telegram")
+    if TG_FAIL:
+        raise TG_FAIL[0]
+
+
+notify._telegram = tg
+check("telegram fails: slot stays open", notify.flush_due(at(2026, 11, 13, 13, 0)) == []
+      and CALLS == ["ntfy", "telegram"])
+TG_FAIL.clear()
+check("next pass sends only to telegram",
+      notify.flush_due(at(2026, 11, 13, 13, 5)) == ["ntfy", "telegram"]
+      and CALLS == ["ntfy", "telegram", "telegram"])
+check("and then nothing is open", notify.pending() == [])
+
+# a permanent 400 closes the slot and keeps the items
+reset()
+mk("task-test-C2", "pr_ready")
+notify.enqueue("ready-to-merge", "t", "repo-test#51 Refused", key="task-test-C2",
+               task_id="task-test-C2")
+CALLS.clear()
+TG_FAIL.append(urllib.error.HTTPError("http://x", 400, "bad", {}, None))
+check("permanent refusal: nothing sent", notify.flush_due(at(2026, 11, 14, 13, 0)) == [])
+n_calls = len(CALLS)
+check("slot closed: not retried every pass",
+      notify.flush_due(at(2026, 11, 14, 13, 5)) == [] and len(CALLS) == n_calls)
+check("items kept for the next slot", len(notify.pending()) == 1)
+
+# a second long hold after a release is reported again
+reset()
+cb.reset()
+notify.enqueue("ci-hold-long", "t", "held 1", key="ci-hold:repo-x")
+q = notify._load_queue()
+q["items"]["ci-hold:repo-x"]["sent_ts"] = 1.0
+notify._save_queue(q)
+notify.enqueue("ci-hold-long", "t", "held again", key="ci-hold:repo-x", renew=True)
+again = notify._load_queue()["items"]["ci-hold:repo-x"]
+check("renewed long hold is open again", again["sent_ts"] is None
+      and again["line"] == "held again")
+
 print("OK" if not fails else f"{fails} FAILED")
 raise SystemExit(1 if fails else 0)

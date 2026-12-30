@@ -10,11 +10,13 @@ fire-and-forget on a daemon thread so the loop never blocks on the network.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta
@@ -52,6 +54,57 @@ def _safe_copy_text(copy_text: str | None) -> str | None:
     return copy_text
 
 
+_CTX = threading.local()  # channels to skip for the part being sent (see flush_due)
+TG_LIMIT = 4096  # Telegram refuses more; counted in UTF-16 units like Telegram does
+
+
+class PermanentSendError(Exception):
+    """A channel refused the message for good (4xx other than 429): retrying is useless."""
+
+
+def _u16(s: str) -> int:
+    return len(s.encode("utf-16-le")) // 2
+
+
+def _clip(line: str, room: int) -> str:
+    if _u16(line) <= room:
+        return line
+    while line and _u16(line) > room - 1:
+        line = line[:-1]
+    return line.rstrip() + "…"
+
+
+def split_message(title: str, body: str, copy_text: str | None = None,
+                  board_url: str | None = None, limit: int = TG_LIMIT) -> list[tuple[str, str]]:
+    """[(title, body)] parts, each under `limit` UTF-16 units INCLUDING title, copy text
+    and board link (+ slack for the sender's own framing). Breaks between lines; a line
+    that alone is too long is cut with an ellipsis; a group heading is repeated at the
+    top of a part that continues its list."""
+    overhead = _u16(title) + _u16(copy_text or "") + _u16(board_url or "") + 400
+    room = max(200, limit - overhead)
+    if _u16(body) <= room:
+        return [(title, body)]
+    parts: list[list[str]] = [[]]
+    size = 0
+    heading = ""
+    for raw in body.split("\n"):
+        line = _clip(raw, room - 40)
+        is_heading = line in GROUPS
+        if is_heading:
+            heading = line
+        add = _u16(line) + 1
+        if size + add > room and parts[-1]:
+            parts.append([])
+            size = 0
+            if heading and not is_heading and line.strip():
+                parts[-1].append(f"{heading} (cont.)")
+                size = _u16(parts[-1][0]) + 1
+        parts[-1].append(line)
+        size += add
+    n = len(parts)
+    return [(f"{title} ({i}/{n})", "\n".join(p).strip("\n")) for i, p in enumerate(parts, 1)]
+
+
 def notify(title: str, message: str, priority: str = "default",
            copy_text: str | None = None, *,
            task_id: str | None = None, reason: str | None = None,
@@ -75,17 +128,20 @@ def notify(title: str, message: str, priority: str = "default",
     silent = priority == "low" or in_quiet_hours()
     sent: list[str] = []
     try:
-        _send(title, message, "min" if priority == "low" else priority, silent, safe_copy,
-              out=sent)
+        url = _config().get("board_url")
+        for ptitle, pmsg in split_message(title, message, safe_copy, url):
+            _send(ptitle, pmsg, "min" if priority == "low" else priority, silent, safe_copy,
+                  out=sent)
     finally:
         _log(title, priority, reason, sent, silent, task_id, kind, level)
     return sent
 
 
 def _log(title, priority, reason, sent, silent, task_id, kind, level) -> None:
-    try:
-        store.log_notify(title, priority, reason, sent, silent, task_id=task_id,
-                         kind=kind, level=level)
+    sent = list(dict.fromkeys(sent))  # a split message names each channel once
+    try:  # a locked db defers the log row instead of dropping it
+        store.write_or_defer(store.log_notify, title, priority, reason, sent, silent,
+                             task_id=task_id, kind=kind, level=level)
     except Exception:  # noqa: BLE001 - logging must never break an alert
         pass
 
@@ -99,12 +155,18 @@ def _send(title: str, message: str, priority: str, silent: bool,
     use_ntfy = bool(cfg.get("ntfy_topic"))
     use_tg = bool(cfg.get("telegram_token") and cfg.get("telegram_chat"))
     sent: list[str] = out if out is not None else []  # filled as channels succeed
-    if use_ntfy:
-        _ntfy(cfg, title, message, url, "min" if silent else priority, copy_text=copy_text)
-        sent.append("ntfy")
-    if use_tg:
-        _telegram(cfg, title, message, url, silent=silent, copy_text=copy_text)
-        sent.append("telegram")
+    skip = getattr(_CTX, "skip", None) or set()
+    try:
+        if use_ntfy and "ntfy" not in skip:
+            _ntfy(cfg, title, message, url, "min" if silent else priority, copy_text=copy_text)
+            sent.append("ntfy")
+        if use_tg and "telegram" not in skip:
+            _telegram(cfg, title, message, url, silent=silent, copy_text=copy_text)
+            sent.append("telegram")
+    except urllib.error.HTTPError as e:
+        if 400 <= e.code < 500 and e.code != 429:
+            raise PermanentSendError(f"HTTP {e.code}") from e
+        raise
     return sent
 
 
@@ -317,7 +379,8 @@ def enqueue(kind: str, title: str, message: str, *, key: str | None = None,
             before = json.dumps(it, sort_keys=True)
             if renew:
                 it["sent_ts"], it["line"] = None, line  # reported afresh (e.g. a new head)
-                it["copy_text"], it["data"] = copy_text, data
+                it["copy_text"], it["data"] = (copy_text if copy_text is not None
+                                               else it.get("copy_text")), data
             if kind not in it["kinds"]:
                 it["kinds"].append(kind)
                 it["sent_ts"] = None  # a new kind of report about it is news
@@ -325,7 +388,8 @@ def enqueue(kind: str, title: str, message: str, *, key: str | None = None,
                     it["group"], it["line"] = group, line
             elif it["sent_ts"] is None and not renew:
                 it["line"] = line  # same kind again, not yet sent: keep the freshest text
-                it["copy_text"], it["data"] = copy_text, data
+                it["copy_text"], it["data"] = (copy_text if copy_text is not None
+                                               else it.get("copy_text")), data
             it["copy_text"] = it.get("copy_text") or copy_text
             if json.dumps(it, sort_keys=True) != before:
                 it["rev"] = int(it.get("rev") or 0) + 1  # a send in flight must not close it
@@ -460,17 +524,49 @@ def flush_due(now: datetime | None = None, *, summary_fn=None) -> list[str]:
                 extra = ""
         title, body, copy = compose(items, extra)
         silent = in_quiet_hours(now)
+        safe = _safe_copy_text(copy) if copy else None
+        parts = split_message(title, body, safe, _config().get("board_url"))
+        sig = hashlib.sha1(json.dumps(parts).encode()).hexdigest()[:16]  # noqa: S324
+        with _DLOCK:
+            prog = _load_queue().get("progress") or {}
+        done: set[str] = set(prog.get("done") or []) if (
+            prog.get("slot") == slot_id and prog.get("sig") == sig) else set()
+        sent: list[str] = []
         try:
-            sent = _send(title, body, "default", silent, _safe_copy_text(copy) if copy else None)
+            for i, (ptitle, pbody) in enumerate(parts):
+                out: list[str] = []
+                _CTX.skip = {c.split(":", 1)[1] for c in done if c.startswith(f"{i}:")}
+                try:
+                    ret = _send(ptitle, pbody, "default", silent, safe, out=out)
+                    if not out and isinstance(ret, list):
+                        out.extend(ret)  # a sender that only returns its channels
+                finally:
+                    _CTX.skip = None
+                    done.update(f"{i}:{c}" for c in out)
+                    sent.extend(out)
+                    _save_progress(slot_id, sig, done)  # what already went out, even on failure
+        except PermanentSendError:
+            # refused for good: close this slot, keep every item open for the next one
+            _log(title, "default", "digest-refused", [], silent, None, "digest", TOGETHER)
+            _commit_flush(slot_id, {}, {}, None)
+            return []
         except Exception:  # noqa: BLE001 - keep everything; the slot stays open, retried next pass
             _log(title, "default", "digest-failed", [], silent, None, "digest", TOGETHER)
             return []
         _commit_flush(slot_id, marks, settled, time.time())
+        sent = list(dict.fromkeys(c.split(":", 1)[1] for c in sorted(done)))
         _log(title, "default", "digest", sent, silent, None, "digest", TOGETHER)
         return sent
     finally:
         with _DLOCK:
             _SENDING = False
+
+
+def _save_progress(slot_id: str, sig: str, done: set[str]) -> None:
+    with _DLOCK:
+        q = _load_queue()
+        q["progress"] = {"slot": slot_id, "sig": sig, "done": sorted(done)}
+        _save_queue(q)
 
 
 def _commit_flush(slot_id: str, marks: dict[str, int], settled: dict[str, int],
@@ -488,4 +584,5 @@ def _commit_flush(slot_id: str, marks: dict[str, int], settled: dict[str, int],
             if it is not None and it["sent_ts"] is None and int(it.get("rev") or 0) == rev:
                 it["sent_ts"] = ts
         q["last_slot"] = slot_id
+        q.pop("progress", None)
         _save_queue(q)

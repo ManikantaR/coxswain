@@ -300,8 +300,10 @@ def _record_streak(t: dict, slug: str) -> None:
         except ValueError:
             reasons = []
         clean = is_clean_merge(t.get("greenlight_tier"), ci_green, commits, bots, reasons)
-        store.record_merge(t["repo"], clean, task_id=t["id"],
-                           foreign_commits=_foreign_commits(commits, bots))
+        # idempotent per task (deduped on its 'streak' event), so a give-up is replayed later
+        # rather than lost: the streak decides auto-merge, and the demotion below needs it.
+        store.write_or_defer(store.record_merge, t["repo"], clean, task_id=t["id"],
+                             foreign_commits=_foreign_commits(commits, bots))
         if (not already and not clean and registry.merge_level(t["repo"]) == "auto"
                 and registry.demote_auto_merge(t["repo"])):
             why = _unclean_reason(t.get("greenlight_tier"), ci_green, commits, bots, reasons)
@@ -742,8 +744,8 @@ def _deploy_bg(t: dict, slug: str, *, manual: bool, sha: str | None = None) -> b
         except Exception as e:  # never let the thread die without a terminal event
             print(f"[deploy {tid}] crashed: {e!r}", flush=True)
             try:
-                store.append_event(tid, "deploy-failed",
-                                   {"rc": -1, "err": f"coxd error: {e!r}"[-400:]})
+                store.write_or_defer(store.append_event, tid, "deploy-failed",
+                                     {"rc": -1, "err": f"coxd error: {e!r}"[-400:]})
                 _notify_async("coxd: deploy FAILED",
                               f"{slug}: coxd error — {e!r}"[:200], "high",
                               task_id=tid, reason="deploy-failed", kind="deploy-failed")
