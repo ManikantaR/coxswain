@@ -216,6 +216,24 @@ def _reclaim_orphans() -> None:
             })
 
 
+def _park_needs_human(task_id: str, reason: str) -> None:
+    """Park a failed step. If the db is still locked the write is deferred as a
+    compare-and-set from the state seen now: a task that was resumed / re-queued before the
+    replay keeps its newer state. The alert decision is made when the park lands."""
+    t = store.get_task(task_id) or {}
+    expect, expect_reason = t.get("state"), t.get("reason")
+
+    def park() -> None:
+        if expect is None or not store.cas_state(task_id, expect, "needs_human", reason,
+                                                 expect_reason=expect_reason):
+            print(f"deferred park of {task_id} dropped: task moved on")
+            return
+        loop._alert_needs_human(task_id)  # the decision happens when the park lands
+
+    park.__qualname__ = "set_state"
+    store.write_or_defer(park)
+
+
 async def _run_one(task_id: str, worker_model: str, review_model: str,
                    effort: str) -> None:
     _stopped_by_human.discard(task_id)  # a stale Stop must not label this run
@@ -231,9 +249,8 @@ async def _run_one(task_id: str, worker_model: str, review_model: str,
         # writes may hit the same lock, so they are deferred (replayed each tick), not lost.
         locked = isinstance(e, store.LockGiveUp)
         reason = f"store-locked: {e.fn_name}" if locked else "coxd-error"
-        store.write_or_defer(store.set_state, task_id, "needs_human", reason)
         store.write_or_defer(store.append_event, task_id, "error", {"error": str(e)[:500]})
-        loop._alert_needs_human(task_id)  # after the error event: it decides hold vs page
+        _park_needs_human(task_id, reason)  # alerts when it lands (after the error event)
     finally:
         _user_stopped.discard(task_id)
         _hold_requests.discard(task_id)

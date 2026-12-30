@@ -159,6 +159,14 @@ TRIAGE: dict[str, dict] = {
             "resume the task."
         ),
     },
+    "store-locked": {
+        "retry": True,
+        "owner_only": False,
+        "next_step": (
+            "The coxd database stayed locked past every retry, so this step stopped. "
+            "It retries once automatically; if it stops again, resume it."
+        ),
+    },
     "coxd-error": {
         "retry": False,
         "owner_only": False,

@@ -309,7 +309,8 @@ def flush_deferred() -> int:
             with _DEFERRED_LOCK:
                 if not _DEFERRED:
                     return done
-                name, fn, a, kw = _DEFERRED[0]
+                entry = _DEFERRED[0]
+                name, fn, a, kw = entry
             try:
                 fn(*a, **kw)
             except LockGiveUp:
@@ -317,7 +318,7 @@ def flush_deferred() -> int:
             except Exception as e:  # noqa: BLE001 - replay must never raise into the tick
                 record_health("lock_deferred", f"fn={name} replay_failed={type(e).__name__}")
             with _DEFERRED_LOCK:
-                if _DEFERRED and _DEFERRED[0][1] is fn:
+                if _DEFERRED and _DEFERRED[0] is entry:  # an overflow may have dropped it
                     _DEFERRED.pop(0)
             done += 1
     finally:

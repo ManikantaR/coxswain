@@ -82,7 +82,7 @@ _ARCHIVE_DAYS = store.ARCHIVE_DAYS
 # every needs_human task showed at "review" regardless of where it really failed
 # (a worker-error during implement looked identical to a real review rejection).
 _REASON_STAGE = {
-    "worker-error": 0, "coxd-error": 0, "no-changes": 0, "merge-conflict": 3,
+    "worker-error": 0, "coxd-error": 0, "store-locked": 0, "no-changes": 0, "merge-conflict": 3,
     "gate-red": 1, "gate-infra": 1, "worker-stalled": 1,
     "review-error": 2, "review-findings": 2, "review-cap": 2, "empty-diff": 2,
     "push-rejected": 3, "pr-error": 3,
@@ -262,6 +262,7 @@ REASON_SENTENCES: dict[str, str] = {
     "pii-scan-error": (
         "The privacy scan could not complete. Check the scanner setup and resume."
     ),
+    "store-locked": "The database was locked too long, so this step stopped. It retries once on its own; if it stops again, resume it.",
     "coxd-error": "An internal error interrupted this task. Check the events, then resume or retry.",
     "orphaned-on-restart": (
         "The service restarted while a pull request was already open. "

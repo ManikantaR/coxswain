@@ -23,6 +23,7 @@ _SAFE = re.compile(r"[^A-Za-z0-9._-]")
 _NEXT = (
     ("orphaned-on-restart", "PR may exist: check it, then Resume or archive on the board"),
     ("stopped-by-user", "Resume from the board if still wanted, else archive"),
+    ("store-locked", "Wait for the one automatic retry; if it stops again, Resume"),
     ("coxd-error", "Read the task events; Resume once the cause is fixed"),
 )
 
