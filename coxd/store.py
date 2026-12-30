@@ -9,6 +9,7 @@ if the board (or coxd) restarts, the db is the truth and sessions resume.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import json
 import os
@@ -48,22 +49,81 @@ def _is_locked(e: BaseException) -> bool:
     return "locked" in m or "busy" in m
 
 
-def _retry_locked(fn):
+class LockGiveUp(sqlite3.OperationalError):
+    """A store call was still refused with 'database is locked' after all its retries.
+    Subclass of OperationalError, so existing handlers keep working; carries the store
+    function name and how long it waited so a caller can park, retry or fail with a reason."""
+
+    def __init__(self, msg: str, fn_name: str = "?", waited_s: float = 0.0):
+        super().__init__(msg)
+        self.fn_name = fn_name
+        self.waited_s = waited_s
+
+
+# Which store write is running, per thread, in this process. Only used to name the holder
+# in a lock_wait / lock_giveup health row; a holder in another process is simply unknown.
+_HOLDERS: dict[int, tuple[str, float]] = {}
+_HOLDERS_LOCK = threading.Lock()
+_TLS = threading.local()  # .fast: short single attempt (see flush_deferred)
+
+
+@contextlib.contextmanager
+def _writing(name: str):
+    tid = threading.get_ident()
+    with _HOLDERS_LOCK:
+        prev = _HOLDERS.get(tid)
+        _HOLDERS[tid] = (name, time.monotonic())
+    try:
+        yield
+    finally:
+        with _HOLDERS_LOCK:
+            if prev is None:
+                _HOLDERS.pop(tid, None)
+            else:
+                _HOLDERS[tid] = prev
+
+
+def _holder() -> tuple[str, float] | None:
+    """The longest-running write in another thread of this process, as (name, seconds)."""
+    me, now = threading.get_ident(), time.monotonic()
+    with _HOLDERS_LOCK:
+        others = [(n, now - t0) for tid, (n, t0) in _HOLDERS.items() if tid != me]
+    return max(others, key=lambda x: x[1]) if others else None
+
+
+def _lock_detail(name: str, waited: float, e: BaseException) -> str:
+    """Health detail for a wait/give-up: function names and seconds only — never task
+    ids, SQL parameters or any task content."""
+    h = _holder()
+    held = f" holder={h[0]} held={h[1]:.1f}s" if h else ""
+    return f"fn={name} waited={waited:.1f}s{held} err={str(e)[:100]}"
+
+
+def _retry_locked(fn, name: str = "?"):
     """Run fn(); on a sqlite 'locked'/'busy' error count a lock wait, back off with jitter
     and retry — at least RETRY_TRIES attempts and at least RETRY_BUDGET_S seconds in total.
-    Any other error is raised at once. Past both limits record a give-up and re-raise."""
+    Any other error is raised at once. Past both limits record a give-up and raise
+    LockGiveUp (an OperationalError)."""
     start = time.monotonic()
     attempt = 0
+    if getattr(_TLS, "fast", False):  # flush_deferred: one short try, no health spam
+        try:
+            return fn()
+        except sqlite3.OperationalError as e:
+            if not _is_locked(e):
+                raise
+            raise LockGiveUp(str(e), name, time.monotonic() - start) from e
     while True:
         try:
             result = fn()
         except sqlite3.OperationalError as e:
             if not _is_locked(e):
                 raise
-            record_health("lock_wait", str(e)[:100])
-            if attempt >= RETRY_TRIES - 1 and time.monotonic() - start >= RETRY_BUDGET_S:
-                record_health("lock_giveup", str(e)[:100])
-                raise
+            waited = time.monotonic() - start
+            record_health("lock_wait", _lock_detail(name, waited, e))
+            if attempt >= RETRY_TRIES - 1 and waited >= RETRY_BUDGET_S:
+                record_health("lock_giveup", _lock_detail(name, waited, e))
+                raise LockGiveUp(str(e), name, waited) from e
             delay = min(RETRY_MAX_S, RETRY_BASE_S * (2 ** min(attempt, 10)))
             time.sleep(delay * (0.5 + random.random() / 2))
             attempt += 1
@@ -77,9 +137,14 @@ def _retry_writes(fn):
     """Decorator: run a whole write function under _retry_locked. Each write function is
     a single transaction (or one transaction plus idempotent follow-ups kept outside), so a
     retry re-runs it from a fresh connection."""
+    name = fn.__qualname__.split(".<locals>")[0]
+
     @functools.wraps(fn)
     def wrapper(*a, **kw):
-        return _retry_locked(lambda: fn(*a, **kw))
+        def attempt():
+            with _writing(name):
+                return fn(*a, **kw)
+        return _retry_locked(attempt, name)
     return wrapper
 
 
@@ -87,17 +152,33 @@ def _retry_reads(fn):
     """Decorator: like _retry_writes, for read functions. Reads have no side effects, so
     re-running one from a fresh connection after a 'database is locked' is always safe.
     Do not stack it on a function that calls another decorated one (budgets would multiply)."""
+    name = fn.__qualname__.split(".<locals>")[0]
+
     @functools.wraps(fn)
     def wrapper(*a, **kw):
-        return _retry_locked(lambda: fn(*a, **kw))
+        return _retry_locked(lambda: fn(*a, **kw), name)
     return wrapper
+
+
+class _Conn(sqlite3.Connection):
+    """`with _conn() as c:` commits (or rolls back) AND closes. The stock Connection only
+    ends the transaction, so the handle lived until garbage collection — and an open handle
+    kept alive by a traceback or a returned object can still hold the write lock."""
+
+    def __exit__(self, *exc):
+        try:
+            return super().__exit__(*exc)
+        finally:
+            self.close()
 
 
 def _conn(busy_ms: int | None = None) -> sqlite3.Connection:
     p = db_path()
     p.parent.mkdir(parents=True, exist_ok=True)
-    c = sqlite3.connect(p, timeout=30)
-    c.execute(f"PRAGMA busy_timeout={int(BUSY_MS if busy_ms is None else busy_ms)}")
+    c = sqlite3.connect(p, timeout=30, factory=_Conn)
+    if busy_ms is None:
+        busy_ms = 250 if getattr(_TLS, "fast", False) else BUSY_MS
+    c.execute(f"PRAGMA busy_timeout={int(busy_ms)}")
     try:
         return _setup(c, p)
     except BaseException:
@@ -174,10 +255,80 @@ def _setup(c: sqlite3.Connection, p: Path) -> sqlite3.Connection:
     return c
 
 
+# --- writes that must not be lost -----------------------------------------------------
+# A caller that cannot stop its step for a refused write (a cleanup event, an error note,
+# a notify log) hands it to write_or_defer: on a give-up the call is kept in memory and
+# replayed by flush_deferred() (the supervisor calls it every tick), so it is delayed, never
+# dropped silently. Only single-transaction store calls belong here (a replay re-runs the
+# whole call). In memory only: a crash loses the queue, which the lock_deferred health row
+# makes visible.
+_DEFERRED: list[tuple[str, object, tuple, dict]] = []
+_DEFERRED_LOCK = threading.Lock()
+DEFERRED_MAX = 1000
+_FLUSH_LOCK = threading.Lock()  # one replayer at a time, or a call could land twice
+
+
+def deferred_count() -> int:
+    with _DEFERRED_LOCK:
+        return len(_DEFERRED)
+
+
+def write_or_defer(fn, *a, **kw) -> bool:
+    """Run store write `fn(*a, **kw)`. True if it landed now; False if the db was locked
+    past every retry and the call was queued for flush_deferred()."""
+    name = str(getattr(fn, "__qualname__", "?")).split(".<locals>")[0]
+    if deferred_count():
+        flush_deferred()  # keep earlier writes ahead of this one
+    if not deferred_count():
+        try:
+            fn(*a, **kw)
+            return True
+        except LockGiveUp:
+            pass
+    with _DEFERRED_LOCK:
+        _DEFERRED.append((name, fn, a, kw))
+        dropped = None
+        if len(_DEFERRED) > DEFERRED_MAX:
+            dropped = _DEFERRED.pop(0)[0]
+        n = len(_DEFERRED)
+    record_health("lock_deferred", f"fn={name} queued={n}"
+                  + (f" overflow_dropped={dropped}" if dropped else ""))
+    return False
+
+
+def flush_deferred() -> int:
+    """Replay queued writes in order, one short attempt each; stop at the first one that
+    is still locked. A call that fails for another reason can never succeed on replay, so
+    it is dropped and recorded (not retried forever). Returns how many landed. Never raises."""
+    if not _FLUSH_LOCK.acquire(blocking=False):
+        return 0
+    done = 0
+    _TLS.fast = True
+    try:
+        while True:
+            with _DEFERRED_LOCK:
+                if not _DEFERRED:
+                    return done
+                name, fn, a, kw = _DEFERRED[0]
+            try:
+                fn(*a, **kw)
+            except LockGiveUp:
+                return done
+            except Exception as e:  # noqa: BLE001 - replay must never raise into the tick
+                record_health("lock_deferred", f"fn={name} replay_failed={type(e).__name__}")
+            with _DEFERRED_LOCK:
+                if _DEFERRED and _DEFERRED[0][1] is fn:
+                    _DEFERRED.pop(0)
+            done += 1
+    finally:
+        _TLS.fast = False
+        _FLUSH_LOCK.release()
+
+
 # --- orchestrator health counters ---------------------------------------------------
 _PENDING: list[tuple[float, str, str | None]] = []  # health rows not yet persisted
 _PENDING_LOCK = threading.Lock()
-_HEALTH_KINDS = ("lock_wait", "lock_giveup", "restart", "crash")
+_HEALTH_KINDS = ("lock_wait", "lock_giveup", "lock_deferred", "restart", "crash")
 
 
 def _flush_health() -> None:
@@ -222,7 +373,8 @@ def health_summary(now: float | None = None) -> dict:
         rows = list(_PENDING)
     out = {"restarts_24h": 0, "restarts_7d": 0, "last_restart_ts": None,
            "last_restart_reason": None, "lock_waits_24h": 0, "lock_giveups_24h": 0,
-           "last_crash_ts": None, "last_crash_reason": None}
+           "last_crash_ts": None, "last_crash_reason": None,
+           "deferred_writes": deferred_count()}  # writes waiting for flush_deferred
     try:
         c = _conn()
         try:
@@ -271,41 +423,55 @@ def _migrated(c: sqlite3.Connection, key: str) -> bool:
 _MARGIN = 60.0  # seconds: result events are emitted just before their add_cost row
 
 
+def _ledger_plan(c: sqlite3.Connection) -> tuple[float | None, list[tuple[str, float, float]]]:
+    """Read-only half of the ledger backfill: (earliest ledger ts, rows to insert). The
+    duplicate check uses an in-memory per-task index of the ledger instead of one table
+    scan per result event (cost_ledger has no task_id index), so it is linear, not O(N*M)."""
+    first = c.execute("SELECT MIN(ts) FROM cost_ledger").fetchone()[0]
+    q = "SELECT task_id, ts, data FROM events WHERE kind='result'"
+    args: tuple = ()
+    if first is not None:
+        q += " AND ts < ?"
+        args = (first - _MARGIN,)
+    ledger: dict[str, list[tuple[float, float]]] = {}
+    for t, ts, d in c.execute("SELECT task_id, ts, delta FROM cost_ledger"):
+        ledger.setdefault(t, []).append((ts, d))
+    rows: list[tuple[str, float, float]] = []
+    for r in c.execute(q + " ORDER BY seq", args):
+        try:
+            cost = json.loads(r["data"] or "{}").get("cost")
+        except (ValueError, AttributeError):
+            continue
+        if not isinstance(cost, (int, float)) or isinstance(cost, bool) or not cost:
+            continue
+        if not any(abs(ts - r["ts"]) <= _MARGIN and abs(d - cost) < 1e-9
+                   for ts, d in ledger.get(r["task_id"], ())):
+            rows.append((r["task_id"], r["ts"], float(cost)))
+    return first, rows
+
+
 def backfill_ledger(c: sqlite3.Connection) -> int:
     """One-time migration (marker 'ledger_backfill_v1'): cost_ledger was introduced after
     result events already existed, so month-to-date undercounted. Insert a ledger row
     (event ts, event cost) for each result event that predates the ledger: ts is more than
     _MARGIN before the earliest ledger row AND its task has no ledger row with the same
-    delta within _MARGIN of the event. Runs in one BEGIN IMMEDIATE transaction with the
-    marker check inside it, so concurrent first-openers produce exactly one backfill."""
+    delta within _MARGIN of the event. The scan runs WITHOUT the write lock (it used to run
+    inside BEGIN IMMEDIATE and held every other writer off for minutes on a big db); the lock
+    is taken only for the inserts, with the marker re-checked inside it so concurrent
+    first-openers produce exactly one backfill. If a ledger row appeared meanwhile (the
+    earliest ts moved) the plan is recomputed under the lock, which keeps it exact."""
     if _migrated(c, "ledger_backfill_v1"):
         return 0
     c.execute("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY)")
     c.commit()
+    first, rows = _ledger_plan(c)
     c.execute("BEGIN IMMEDIATE")
     try:
         if c.execute("SELECT 1 FROM meta WHERE key='ledger_backfill_v1'").fetchone():
             c.rollback()
             return 0
-        first = c.execute("SELECT MIN(ts) FROM cost_ledger").fetchone()[0]
-        q = "SELECT task_id, ts, data FROM events WHERE kind='result'"
-        args: tuple = ()
-        if first is not None:
-            q += " AND ts < ?"
-            args = (first - _MARGIN,)
-        rows = []
-        for r in c.execute(q + " ORDER BY seq", args).fetchall():
-            try:
-                cost = json.loads(r["data"] or "{}").get("cost")
-            except (ValueError, AttributeError):
-                continue
-            if not isinstance(cost, (int, float)) or isinstance(cost, bool) or not cost:
-                continue
-            dup = c.execute(
-                "SELECT 1 FROM cost_ledger WHERE task_id=? AND ABS(ts-?)<=? AND ABS(delta-?)<1e-9",
-                (r["task_id"], r["ts"], _MARGIN, cost)).fetchone()
-            if not dup:
-                rows.append((r["task_id"], r["ts"], float(cost)))
+        if c.execute("SELECT MIN(ts) FROM cost_ledger").fetchone()[0] != first:
+            first, rows = _ledger_plan(c)
         c.executemany("INSERT INTO cost_ledger(task_id,ts,delta) VALUES(?,?,?)", rows)
         c.execute("INSERT INTO meta(key) VALUES('ledger_backfill_v1')")
         c.commit()
@@ -322,27 +488,29 @@ def backfill_best_streaks(c: sqlite3.Connection) -> int:
         return 0
     c.execute("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY)")
     c.commit()
+    best_by_repo: dict[str, int] = {}
+    # the scan of every streak event is read-only: do it before taking the write lock. A
+    # streak event that lands meanwhile can only be <= the repo's clean_streak, which the
+    # UPDATE below (inside the lock) folds in, so nothing is missed.
+    for r in c.execute(
+        "SELECT t.repo, e.data FROM events e JOIN tasks t ON t.id=e.task_id "
+        "WHERE e.kind='streak' ORDER BY e.seq"
+    ):
+        repo = r["repo"]
+        if not repo:
+            continue
+        try:
+            val = json.loads(r["data"] or "{}").get("streak")
+        except (ValueError, AttributeError):
+            continue
+        if (isinstance(val, int) and not isinstance(val, bool)
+                and val > best_by_repo.get(repo, 0)):
+            best_by_repo[repo] = val
     c.execute("BEGIN IMMEDIATE")
     try:
         if c.execute("SELECT 1 FROM meta WHERE key='best_streak_backfill_v1'").fetchone():
             c.rollback()
             return 0
-        best_by_repo: dict[str, int] = {}
-        rows = c.execute(
-            "SELECT t.repo, e.data FROM events e JOIN tasks t ON t.id=e.task_id "
-            "WHERE e.kind='streak' ORDER BY e.seq"
-        ).fetchall()
-        for r in rows:
-            repo = r["repo"]
-            if not repo:
-                continue
-            try:
-                val = json.loads(r["data"] or "{}").get("streak")
-            except (ValueError, AttributeError):
-                continue
-            if (isinstance(val, int) and not isinstance(val, bool)
-                    and val > best_by_repo.get(repo, 0)):
-                best_by_repo[repo] = val
         updated = 0
         now = time.time()
         for repo, best in best_by_repo.items():
@@ -466,9 +634,10 @@ def create_task(task_id: str, repo: str, brief: str, worktree: str,
                 (task_id, repo, repo_path, brief, intent or brief, "queued", worktree, now, now,
                  lane, size, title),
             )
+            _insert_event(c, task_id, "created", {"repo": repo})
 
     _insert()
-    append_event(task_id, "created", {"repo": repo})
+    _refresh_status(task_id, "created")
 
 
 # "Run only this one" (factory off): states in which the mark stays on. Any other state
@@ -478,16 +647,31 @@ RUN_ONLY_KEEP = frozenset({"queued", "waiting_quota", "planning", "provisioning"
 RUN_ONLY_SETTABLE = ("queued", "on_hold")
 
 
+def _insert_event(c: sqlite3.Connection, task_id: str, kind: str, data: dict | None) -> None:
+    c.execute("INSERT INTO events(task_id,ts,kind,data) VALUES(?,?,?,?)",
+              (task_id, time.time(), kind, json.dumps(data or {})))
+
+
+def _refresh_status(task_id: str, kind: str) -> None:
+    if kind in _STATUS_KINDS:
+        import status  # lazy: status imports store
+        status.refresh_for_task(task_id)
+
+
 def set_state(task_id: str, state: str, reason: str | None = None) -> None:
+    """Move the task and record the `state` event in ONE transaction: one lock
+    acquisition instead of two, and a lock give-up can no longer leave a state change
+    without the event that later steps read."""
     @_retry_writes
     def _update() -> None:
         with _conn() as c:
             c.execute("UPDATE tasks SET state=?, reason=?, updated=?, "
                       "run_only=CASE WHEN ? THEN run_only ELSE 0 END WHERE id=?",
                       (state, reason, time.time(), state in RUN_ONLY_KEEP, task_id))
+            _insert_event(c, task_id, "state", {"state": state, "reason": reason})
 
     _update()
-    append_event(task_id, "state", {"state": state, "reason": reason})
+    _refresh_status(task_id, "state")
 
 
 def cas_state(task_id: str, expect: str, state: str, reason: str | None = None,
@@ -503,11 +687,14 @@ def cas_state(task_id: str, expect: str, state: str, reason: str | None = None,
     @_retry_writes
     def _update() -> bool:
         with _conn() as c:
-            return c.execute(sql, args).rowcount == 1
+            if c.execute(sql, args).rowcount != 1:
+                return False
+            _insert_event(c, task_id, "state", {"state": state, "reason": reason})
+            return True
 
     ok = _update()
     if ok:
-        append_event(task_id, "state", {"state": state, "reason": reason})
+        _refresh_status(task_id, "state")
     return ok
 
 
@@ -770,13 +957,10 @@ def append_event(task_id: str, kind: str, data: dict | None = None) -> None:
     @_retry_writes
     def _insert() -> None:
         with _conn() as c:
-            c.execute("INSERT INTO events(task_id,ts,kind,data) VALUES(?,?,?,?)",
-                      (task_id, time.time(), kind, json.dumps(data or {})))
+            _insert_event(c, task_id, kind, data)
 
     _insert()
-    if kind in _STATUS_KINDS:
-        import status  # lazy: status imports store
-        status.refresh_for_task(task_id)
+    _refresh_status(task_id, kind)
 
 
 def log_notify(title: str, priority: str, reason: str | None, channels: list[str],
@@ -794,16 +978,12 @@ def log_notify(title: str, priority: str, reason: str | None, channels: list[str
                 (time.time(), task_id, title, priority, reason, json.dumps(ch),
                  1 if is_silent else 0),
             )
+            if task_id:  # same transaction: a replay can never double the notify_log row
+                _insert_event(c, task_id, "notify-sent", {
+                    "title": title, "priority": priority, "reason": reason,
+                    "channels": ch, "silent": is_silent})
 
     _insert()
-    if task_id:
-        append_event(task_id, "notify-sent", {
-            "title": title,
-            "priority": priority,
-            "reason": reason,
-            "channels": ch,
-            "silent": is_silent,
-        })
 
 
 @_retry_reads

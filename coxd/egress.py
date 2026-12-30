@@ -131,7 +131,8 @@ def record(task_id: str, host: str, port: int | None, mode: object,
     if d.would_block:
         try:
             import store  # lazy: keep this module import-light and side-effect-free
-            store.append_event(task_id, EVENT_KIND, event_data(host, port, mode, d.allowed))
+            store.write_or_defer(store.append_event, task_id, EVENT_KIND,
+                                 event_data(host, port, mode, d.allowed))
         except Exception as e:  # noqa: BLE001 — logging must never change the decision
             print(f"egress: failed to record {EVENT_KIND} for {task_id}: {e}", file=sys.stderr)
     return d

@@ -74,9 +74,10 @@ def notify(title: str, message: str, priority: str = "default",
             _telegram(cfg, title, message, url, silent=silent, copy_text=safe_copy)
             sent.append("telegram")
     finally:
-        try:
-            store.log_notify(title, priority, reason, sent, silent, task_id=task_id)
-        except Exception:
+        try:  # a locked db defers the log row instead of dropping it
+            store.write_or_defer(store.log_notify, title, priority, reason, sent, silent,
+                                 task_id=task_id)
+        except Exception:  # noqa: BLE001
             pass
     return sent
 

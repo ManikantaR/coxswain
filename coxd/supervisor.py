@@ -226,8 +226,13 @@ async def _run_one(task_id: str, worker_model: str, review_model: str,
     except asyncio.CancelledError:
         _record_cancel(task_id)
     except Exception as e:  # a crashing task must not take down the supervisor
-        store.set_state(task_id, "needs_human", "coxd-error")
-        store.append_event(task_id, "error", {"error": str(e)})
+        # A store write that was refused past every retry stops the step with a clear
+        # reason (store-locked: <function>) instead of an opaque coxd-error. These two
+        # writes may hit the same lock, so they are deferred (replayed each tick), not lost.
+        locked = isinstance(e, store.LockGiveUp)
+        reason = f"store-locked: {e.fn_name}" if locked else "coxd-error"
+        store.write_or_defer(store.set_state, task_id, "needs_human", reason)
+        store.write_or_defer(store.append_event, task_id, "error", {"error": str(e)[:500]})
         loop._alert_needs_human(task_id)  # after the error event: it decides hold vs page
     finally:
         _user_stopped.discard(task_id)
@@ -405,12 +410,18 @@ def _over_cap(repo: str | None) -> bool:
 def _note_lock(name: str, e: sqlite3.OperationalError) -> None:
     """A 'database is locked' that outlived the store's retry budget hit a background loop:
     log it and record a lock_wait health row (best-effort); the loop tries again next tick."""
-    print(f"{name}: {type(e).__name__}: {str(e)[:100]} — retrying next tick")
-    store.record_health("lock_wait", f"{name}: {str(e)[:100]}")
+    fn = getattr(e, "fn_name", None)
+    waited = getattr(e, "waited_s", None)
+    where = f" fn={fn} waited={waited:.1f}s" if fn and waited is not None else ""
+    print(f"{name}: {type(e).__name__}: {str(e)[:100]}{where} — retrying next tick")
+    # keeps the "<loop>:" prefix that readers of the health rows match on
+    store.record_health("lock_wait", f"{name}:{where} err={str(e)[:100]}")
 
 
 async def _runner_tick(concurrency: int, worker_model: str, review_model: str,
                        effort: str) -> None:
+    if store.deferred_count():  # writes a give-up could not land: replay them (short try)
+        await asyncio.to_thread(store.flush_deferred)
     for tid in [t for t, task in _running.items() if task.done()]:
         del _running[tid]
         _stopped_by_human.discard(tid)

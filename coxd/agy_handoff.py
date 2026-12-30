@@ -1131,7 +1131,8 @@ def delete_handoff_branch(task: dict) -> str:
         result = "error"
     print(f"agy_handoff: handoff branch {branch}: {result}")
     try:
-        store.append_event(tid, "agy-branch-cleanup", {"branch": branch, "result": result})
+        store.write_or_defer(store.append_event, tid, "agy-branch-cleanup",
+                             {"branch": branch, "result": result})
     except Exception as e:  # noqa: BLE001
         print(f"agy_handoff: event for {branch} failed: {type(e).__name__}")
     return result
