@@ -34,7 +34,8 @@ def _run(script: str):
         "const esc=s=>String(s==null?'':s).replace(/[&<>\"]/g,c=>({'&':'&amp;','<':'&lt;',"
         "'>':'&gt;','\"':'&quot;'}[c]));"
         "const num=v=>typeof v==='number'&&isFinite(v)&&v>=0;\n")
-    names = ("dur", "issueStale", "issueChipHtml", "issueRowHtml", "issueListHtml")
+    names = ("dur", "issueStale", "issueChipHtml", "issueSummaryText",
+             "issueFoldHtml", "issueRowHtml", "issueListHtml")
     prog = prelude + "\n".join(_fn(n) for n in names) + "\n" + script
     with tempfile.TemporaryDirectory() as d:
         f = os.path.join(d, "t.js")
@@ -125,6 +126,63 @@ def test_existing_repo_chips_untouched():
     assert "function renderFilters(" in html
     assert 'aria-label="Open GitHub issues per repo (not task counts)"' in html
     assert html.index("id=frow") < html.index("id=orow") < html.index("id=fsum")
+
+
+def test_summary_sums():
+    rs = [{"name": "app-one", "total": 12, "not_queued": 3},
+          {"name": "svc-test-2", "total": 100, "not_queued": 90}]
+    out = _run("console.log(JSON.stringify(issueSummaryText(" + json.dumps(rs) + ")));")
+    assert out == "Open issues: 112 open, 93 not queued"
+
+
+def test_summary_one_never_read():
+    rs = [{"name": "app-one", "total": 12, "not_queued": 3},
+          {"name": "svc-test-2", "total": 100, "not_queued": 90},
+          {"name": "lib-test-3", "total": None, "not_queued": None},
+          {"name": "zero-test-4", "total": 0, "not_queued": 0}]
+    out = _run(
+        "console.log(JSON.stringify({"
+        "all:issueSummaryText(" + json.dumps(rs) + "),"
+        "zero:issueSummaryText([{'name':'zero-test-4','total':0,'not_queued':0}])}));"
+    )
+    assert out["all"] == "Open issues: 112 open, 93 not queued \u00b7 1 not read yet"
+    assert out["all"].endswith(" \u00b7 1 not read yet")
+    assert out["zero"] == "Open issues: 0 open, 0 not queued"
+
+
+def test_fold_button_aria():
+    rs = [REPO, {"name": "svc-test-2", "total": 4, "not_queued": 1, "age_s": 30, "error": None}]
+    out = _run("const rs=" + json.dumps(rs) + ";console.log(JSON.stringify({"
+               "c:issueFoldHtml(rs,false),o:issueFoldHtml(rs,true)}));")
+    assert out["c"].startswith("<button") and "type=button" in out["c"]
+    assert 'aria-expanded="false"' in out["c"] and "aria-controls=" in out["c"]
+    assert 'aria-expanded="true"' in out["o"]
+
+
+def test_closed_output_has_no_chips():
+    rs = [REPO, {"name": "svc-test-2", "total": 4, "not_queued": 1, "age_s": 30, "error": None},
+          {"name": "lib-test-3", "total": None, "not_queued": None, "age_s": None, "error": "X"}]
+    out = _run("console.log(JSON.stringify(issueFoldHtml(" + json.dumps(rs) + ",false)));")
+    assert "data-oc" not in out
+    for name in ("app-one", "svc-test-2", "lib-test-3"):
+        assert name not in out
+
+
+def test_open_output_has_all_chips():
+    rs = [REPO, {"name": "svc-test-2", "total": 4, "not_queued": 1, "age_s": 30, "error": None},
+          {"name": "lib-test-3", "total": None, "not_queued": None, "age_s": None, "error": "X"}]
+    out = _run("console.log(JSON.stringify(issueFoldHtml(" + json.dumps(rs) + ",true,600,'')));")
+    assert "id=orchips" in out
+    for name in ("app-one", "svc-test-2", "lib-test-3"):
+        assert f'data-oc="{name}"' in out
+
+
+def test_fold_escapes_markup():
+    rs = [{**REPO, "name": XSS}]
+    out = _run("const rs=" + json.dumps(rs) + ";console.log(JSON.stringify({"
+               "c:issueFoldHtml(rs,false),o:issueFoldHtml(rs,true,600,'')}));")
+    assert "<img" not in out["c"] and "<img" not in out["o"]
+    assert "&lt;img" in out["o"]
 
 
 def test_api_route_serves_cache_and_is_get_only(tmp_path, monkeypatch):
