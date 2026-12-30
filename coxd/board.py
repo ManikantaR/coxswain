@@ -2183,7 +2183,7 @@ function paintConn(){const c=document.getElementById('conn'),t=document.getEleme
 function setConn(st){connState=st;paintConn()}
 setInterval(paintConn,1000);
 const num=v=>typeof v==='number'&&isFinite(v)&&v>=0;
-function dur(sec){if(!num(sec))return '';const m=Math.floor(sec/60);if(m<1)return Math.floor(sec)+'s';const h=Math.floor(m/60);return h?h+'h'+String(m%60).padStart(2,'0')+'m':m+'m'}
+function dur(sec){if(!num(sec))return '';const m=Math.floor(sec/60);if(m<1)return Math.floor(sec)+'s';const h=Math.floor(m/60);if(h>=48)return Math.floor(h/24)+'d';return h?h+'h'+String(m%60).padStart(2,'0')+'m':m+'m'}
 function amFmt(s){s=Math.max(0,Math.ceil(s));const m=Math.floor(s/60),r=s%60;return m?m+'m '+String(r).padStart(2,'0')+'s':r+'s'}
 function fmtIdle(m){m=Math.max(0,Math.round(Number(m)||0));const h=Math.floor(m/60),r=m%60;return h?h+'h'+(r?' '+r+'m':''):r+'m'}
 function fmtRetry(s){s=Math.max(1,Math.ceil(Number(s)||0));return s>=60?Math.round(s/60)+'m':s+'s'}
