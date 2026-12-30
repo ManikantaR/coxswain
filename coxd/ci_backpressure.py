@@ -224,7 +224,7 @@ def refresh(get_ci: Callable[[], dict] | None = None,
                           "default", reason="ci-hold-release", kind="ci-hold-release")
         except Exception:  # noqa: BLE001 - an alert failure must not break the loop
             pass
-    for slug, entry in long_holds:  # waits for the next collected message; dropped if released first
+    for slug, entry in long_holds:  # waits for the next collected message
         try:
             notify_fn(f"coxd · CI hold on {slug}",
                       f"CI on {slug} has been held for over 2 hours "

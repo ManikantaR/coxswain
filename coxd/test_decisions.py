@@ -298,7 +298,8 @@ def test_reminders_24h_window_and_pruning() -> None:
     with _fresh_home() as home:
         sent: list[tuple[str, str]] = []
 
-        def fake_notify(title: str, msg: str, priority: str = "default", copy_text=None, **kw) -> None:
+        def fake_notify(title: str, msg: str, priority: str = "default", copy_text=None,
+                        **kw) -> None:
             sent.append((title, msg))
 
         item1 = {

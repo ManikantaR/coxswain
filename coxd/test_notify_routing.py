@@ -112,7 +112,8 @@ def _async_recorder():
 def _sync_recorder():
     calls: list[dict] = []
 
-    def _rec(title: str, message: str, priority: str = "default", copy_text: str | None = None, **kw):
+    def _rec(title: str, message: str, priority: str = "default",
+             copy_text: str | None = None, **kw):
         calls.append({
             "title": title,
             "message": message,

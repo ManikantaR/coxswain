@@ -204,7 +204,8 @@ LEVELS: dict[str, str] = {
     "deployed": BOARD,
     "auto-merge": BOARD,
 }
-G_READY, G_ANSWER, G_MAC, G_OTHER = "Ready to merge", "Needs your answer", "Run on your Mac", "Other"
+G_READY, G_ANSWER = "Ready to merge", "Needs your answer"
+G_MAC, G_OTHER = "Run on your Mac", "Other"
 GROUPS = (G_READY, G_ANSWER, G_MAC, G_OTHER)  # also the priority order (first wins)
 KIND_GROUP = {"ready-to-merge": G_READY, "open-decisions": G_ANSWER, "needs-choice": G_ANSWER,
               "agy-queue": G_MAC}

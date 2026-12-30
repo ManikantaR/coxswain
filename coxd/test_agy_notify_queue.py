@@ -377,7 +377,8 @@ def test_quiet_hours_uses_min_priority() -> None:
             check("agy queue is collected, not sent at once", queued == [] and not ntfy_calls)
             from datetime import datetime
             from zoneinfo import ZoneInfo
-            sent = notify.flush_due(datetime(2026, 11, 2, 8, 0, tzinfo=ZoneInfo("America/New_York")))
+            sent = notify.flush_due(
+                datetime(2026, 11, 2, 8, 0, tzinfo=ZoneInfo("America/New_York")))
 
         check("both channels fired in quiet hours", sent == ["ntfy", "telegram"])
         check(
@@ -414,7 +415,8 @@ def test_ntfy_copy_action_and_telegram() -> None:
             agy_handoff.notify_queue(now=100.0)
             from datetime import datetime
             from zoneinfo import ZoneInfo
-            sent = notify.flush_due(datetime(2026, 11, 2, 8, 0, tzinfo=ZoneInfo("America/New_York")))
+            sent = notify.flush_due(
+                datetime(2026, 11, 2, 8, 0, tzinfo=ZoneInfo("America/New_York")))
 
         expected_cmd = "agy-next task-test-c --model gemini-4-neon-high"
         check("ntfy and telegram sent", sent == ["ntfy", "telegram"] and len(reqs) == 2)

@@ -293,7 +293,8 @@ def test_quiet_hours_still_notifies_silently() -> None:
             ready_digest.flush(now=100.0)
             from datetime import datetime
             from zoneinfo import ZoneInfo
-            sent = notify.flush_due(datetime(2026, 11, 2, 8, 0, tzinfo=ZoneInfo("America/New_York")))
+            sent = notify.flush_due(
+                datetime(2026, 11, 2, 8, 0, tzinfo=ZoneInfo("America/New_York")))
 
         check("both channels fired during quiet hours", sent == ["ntfy", "telegram"])
         check(
