@@ -396,5 +396,99 @@ again = notify._load_queue()["items"]["ci-hold:repo-x"]
 check("renewed long hold is open again", again["sent_ts"] is None
       and again["line"] == "held again")
 
+# back to the plain fake sender (the sections above swapped in channel-level fakes)
+notify._send = fake_send
+# every `together` kind, enqueued in the state it is really raised in, is delivered
+# exactly once in the next message (and never repeated by the same-day slots)
+def _case_task(tid, state, **kw):
+    mk(tid, state)
+    return dict(task_id=tid, key=kw.get("key", tid))
+
+
+def _deploy_held_task(tid):
+    mk(tid, "landed")
+    store.append_event(tid, "deploy-held", {"reason": "needs a person"})
+    return dict(task_id=tid, key=tid)
+
+
+TOGETHER_CASES = {  # kind -> list of (label, setup returning notify kwargs)
+    "ready-to-merge": [("pr_ready", lambda t: _case_task(t, "pr_ready"))],
+    "open-decisions": [("needs_human", lambda t: _case_task(t, "needs_human")),
+                       ("deploy-held landed", _deploy_held_task),
+                       ("waiting_quota", lambda t: _case_task(t, "waiting_quota")),
+                       ("pii-block, no task", lambda t: dict(key=f"pii-block:{t}"))],
+    "agy-queue": [("no task", lambda t: dict(key="agy-queue-ready"))],
+    "needs-human": [("needs_human", lambda t: _case_task(t, "needs_human"))],
+    "needs-choice": [("needs_choice", lambda t: _case_task(t, "needs_choice"))],
+    "auto-merge-demoted": [("landed", lambda t: _case_task(t, "landed", key=None))],
+    "post-grade": [("landed", lambda t: _case_task(t, "landed", key=None))],
+    "task-quiet": [("working", lambda t: _case_task(t, "working"))],
+    "monthly-spend": [("no task", lambda t: {})],
+    "denylist-review": [("no task", lambda t: {})],
+}
+check("every together kind has a delivery case",
+      set(TOGETHER_CASES) | {"ci-hold-long"}
+      == {k for k, v in notify.LEVELS.items() if v == "together"})
+for n_case, (kind, cases) in enumerate(sorted(TOGETHER_CASES.items())):
+    for label, setup in cases:
+        reset()
+        cb.reset()
+        tid = f"task-test-T{n_case}{label[:2].replace(' ', '')}"
+        kw = setup(tid)
+        if kw.get("key", 0) is None:
+            kw.pop("key")
+        mark = f"zz-marker-{kind}-{n_case}"
+        notify.notify(f"coxd · {kind}", mark, kind=kind, **kw)
+        notify.flush_due(at(2026, 11, 20, 13, 0))
+        once = len(SENT) == 1 and SENT[0]["message"].count(mark) == 1
+        check(f"{kind} ({label}): in the next message exactly once", once)
+        notify.flush_due(at(2026, 11, 20, 18, 0))
+        check(f"{kind} ({label}): not repeated in the same-day slot",
+              len(SENT) == 1)
+reset()
+cb.reset()
+notify.enqueue("ci-hold-long", "t", "zz-marker-ci-hold-long", key="ci-hold:acme/repo-q")
+state_q = {"repos": [{"slug": "acme/repo-q", "summary": {"jobs_waiting": 99},
+                      "queue": [{"waited_s": 6000}]}]}
+t1 = _t.time() - 2 * 3600 - 400
+cb.refresh(get_ci=lambda: state_q, notify_fn=notify.notify, now=lambda: t1)
+cb.refresh(get_ci=lambda: state_q, notify_fn=notify.notify, now=lambda: t1 + 2 * 3600 + 300)
+notify.flush_due(at(2026, 11, 20, 13, 0))
+check("ci-hold-long (held): in the next message exactly once",
+      len(SENT) == 1 and SENT[0]["message"].count("repo-q") == 1)
+
+# a landed PR graded below clean is delivered once, then dropped (not repeated at 08:00)
+reset()
+mk("task-test-G1", "landed")
+notify.notify("coxd: landed PR graded B", "repo-test: PR graded below clean",
+              kind="post-grade", task_id="task-test-G1")
+check("post-grade on a landed task stays queued", len(notify.pending()) == 1)
+notify.flush_due(at(2026, 11, 21, 13, 0))
+check("post-grade delivered once", len(SENT) == 1 and "graded below clean" in SENT[0]["message"])
+notify.flush_due(at(2026, 11, 22, 8, 0))
+check("post-grade not repeated in the 08:00 message", len(SENT) == 1
+      and notify._load_queue()["items"] == {})
+
+# an auto-merge demotion for a PR that landed before the flush is delivered once
+reset()
+mk("task-test-G2", "pr_ready")
+notify.notify("coxd: auto-merge demoted", "repo-test: returned to manual",
+              kind="auto-merge-demoted", task_id="task-test-G2")
+store.set_state("task-test-G2", "landed")
+notify.flush_due(at(2026, 11, 21, 13, 0))
+check("demotion that landed before the flush: delivered once",
+      len(SENT) == 1 and SENT[0]["message"].count("returned to manual") == 1)
+notify.flush_due(at(2026, 11, 22, 8, 0))
+check("demotion not repeated", len(SENT) == 1)
+
+# an archived landed task's grade is still delivered; ready-to-merge for it is not
+reset()
+mk("task-test-G3", "landed")
+notify.notify("t", "graded line", kind="post-grade", task_id="task-test-G3")
+notify.notify("t", "ready line", kind="ready-to-merge", task_id="task-test-G3")
+notify.flush_due(at(2026, 11, 21, 13, 0))
+m3 = SENT[-1]["message"] if SENT else ""
+check("grade kept, stale ready line dropped", "graded line" in m3 and "ready line" not in m3)
+
 print("OK" if not fails else f"{fails} FAILED")
 raise SystemExit(1 if fails else 0)

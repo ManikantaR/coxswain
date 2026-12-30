@@ -277,7 +277,13 @@ _OPEN_STATES: dict[str, frozenset[str] | None] = {
     "ready-to-merge": frozenset({"pr_ready"}),
     "needs-human": frozenset({"needs_human", "needs_choice"}),
     "needs-choice": frozenset({"needs_choice"}),
+    # decisions come from needs_human tasks, deploy-held landed tasks and parked quota tasks
+    "open-decisions": frozenset({"needs_human", "landed", "waiting_quota"}),
 }
+# Kinds that report ABOUT a task that has already landed: the task state can never
+# settle them, so they go out once in the next collected message and are then dropped
+# (never repeated in the morning message). They get their own line per task.
+_ABOUT_LANDED = frozenset({"post-grade", "auto-merge-demoted"})
 _TERMINAL = frozenset({"landed", "failed"})
 DEFAULT_DIGEST_TIMES = "08:00,13:00,18:00"
 _DLOCK = threading.RLock()
@@ -365,6 +371,8 @@ def enqueue(kind: str, title: str, message: str, *, key: str | None = None,
     already sent is not re-queued by a repeat report of the same kind (unless `renew`).
     When the line is replaced, the copy text and `data` come from the newest report."""
     group = group or KIND_GROUP.get(kind, G_OTHER)
+    if key is None and task_id and kind in _ABOUT_LANDED:
+        key = f"{kind}:{task_id}"  # not the task's own line (that one is settled by state)
     key = key or task_id or f"{kind}:{title}"
     line = message.strip() or title
     with _DLOCK:
@@ -411,6 +419,14 @@ def dequeue(key: str) -> None:
             _save_queue(q)
 
 
+def _deploy_held(tid: str) -> bool:
+    try:
+        import decisions
+        return decisions._latest_deploy_held(store.events(tid)) is not None
+    except Exception:  # noqa: BLE001 - can't tell: keep it rather than lose it
+        return True
+
+
 def _still_open(it: dict) -> bool:
     """False once what the item reported has been settled in the meantime."""
     kinds = it.get("kinds") or []
@@ -423,6 +439,8 @@ def _still_open(it: dict) -> bool:
     tid = it.get("task_id")
     if not tid:
         return it.get("sent_ts") is None  # nothing to settle against: sent once, then done
+    if all(k in _ABOUT_LANDED for k in kinds):
+        return it.get("sent_ts") is None  # no state can settle it (even if archived)
     try:
         t = store.get_task(tid)
         if not t or store.is_archived(t):
@@ -430,7 +448,13 @@ def _still_open(it: dict) -> bool:
     except Exception:  # noqa: BLE001 - can't tell: keep it rather than lose it
         return True
     for k in kinds:
+        if k in _ABOUT_LANDED:
+            if it.get("sent_ts") is None:
+                return True  # about a landed task: sent once, then dropped
+            continue
         allowed = _OPEN_STATES.get(k)
+        if k == "open-decisions" and t["state"] == "landed" and not _deploy_held(tid):
+            continue  # the held deploy went out meanwhile
         if (t["state"] in allowed) if allowed else (t["state"] not in _TERMINAL):
             return True
     return False
