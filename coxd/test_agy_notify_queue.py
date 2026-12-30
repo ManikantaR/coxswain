@@ -348,10 +348,11 @@ def test_merge_order_and_message() -> None:
 
 
 def test_quiet_hours_uses_min_priority() -> None:
-    # A window centred on the current hour, so the test does not depend on the time of day.
-    _h = notify.local_now().hour
+    # A window around the fake 08:00 slot the flush runs at, so the test does not depend on
+    # the time of day.
     with _fresh_home(), _env(
-        COXD_QUIET=f"{(_h - 1) % 24:02d}:00-{(_h + 1) % 24:02d}:59",
+        COXD_QUIET="07:00-09:00",
+        COXD_TZ="America/New_York",
         COXD_NTFY_TOPIC="test-topic",
         COXD_TG_TOKEN="bot-token",
         COXD_TG_CHAT="99999",
