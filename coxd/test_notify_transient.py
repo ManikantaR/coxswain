@@ -55,7 +55,7 @@ def _patch(obj, attr, value):
 def _recorder():
     calls: list[tuple[str, str, str]] = []
 
-    def _rec(title, msg, priority="default", copy_text=None):
+    def _rec(title, msg, priority="default", copy_text=None, **kw):
         calls.append((title, msg, priority))
 
     return calls, _rec
@@ -108,7 +108,7 @@ def test_retry_fails_one_send() -> None:
         store.set_state(tid, "fixing")
         loop._terminal(tid, "needs_human", "worker-error")
         check("retry failed: exactly one send", len(calls) == 1)
-        check("title", calls[0][0] == "coxd · needs you (worker-error)")
+        check("title", calls[0][0] == "coxd · needs you")
 
 
 def test_scan_keeps_hold() -> None:
@@ -174,7 +174,7 @@ def test_stale_login_error_ignored() -> None:
         store.append_event(tid, "error", {"error": "tool crashed"})
         loop._terminal(tid, "needs_human", "worker-error")
         check("stale login error: normal needs-you alert",
-              len(calls) == 1 and calls[0][0] == "coxd · needs you (worker-error)")
+              len(calls) == 1 and calls[0][0] == "coxd · needs you")
         check("stale login error: login alert not claimed",
               not loop._login_alert_path().exists())
         # no auto-retry: a human resume also starts a new attempt

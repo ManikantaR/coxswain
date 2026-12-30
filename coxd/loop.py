@@ -799,7 +799,8 @@ async def _agy_continue(task_id: str, t: dict, emit) -> str:
         store.set_state(task_id, "needs_choice", "review-findings")
         _notify_async("coxd · needs your choice (agy)",
                       f"{task_id}: review has findings — Send to agy or Let Claude fix",
-                      "high", task_id=task_id, reason="review-findings")
+                      "high", task_id=task_id, reason="review-findings",
+                      kind="needs-choice")
         return "needs_choice"
     return _terminal(task_id, "needs_human", "review-findings")
 
@@ -1049,20 +1050,22 @@ async def _resume_fix(task_id: str, wt: Path, model: str, emit, feedback: str,
 
 
 def _notify_async(title: str, message: str, priority: str = "default", *,
-                  task_id: str | None = None, reason: str | None = None) -> None:
+                  task_id: str | None = None, reason: str | None = None,
+                  kind: str | None = None) -> None:
     fn = notify.notify_async
+    wanted = {"task_id": task_id, "reason": reason, "kind": kind}
     try:
         params = inspect.signature(fn).parameters
-        accepts_meta = (
-            "task_id" in params
-            or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
-        )
+        if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            kw = wanted
+        else:  # an older/fake sender: pass only what it accepts
+            kw = {k: v for k, v in wanted.items() if k in params}
     except (TypeError, ValueError):
-        accepts_meta = True
-    if accepts_meta:
-        fn(title, message, priority, task_id=task_id, reason=reason)
-    else:
-        fn(title, message, priority)
+        kw = wanted
+    fn(title, message, priority, **kw)
+
+
+_PRIVACY_REASONS = frozenset({"pii-block", "pii-block-pushed", "pii-scan-error"})
 
 
 def _lead_mode() -> str:
@@ -1115,7 +1118,7 @@ def _login_alert(now: float | None = None) -> bool:
         "coxd · coxd login expired",
         "Claude login has expired on the host. Run `claude login` there, then "
         "resume the affected tasks.",
-        priority="high")
+        priority="high", kind="login-expired")
     return True
 
 
@@ -1149,16 +1152,20 @@ def _alert_needs_human(task_id: str) -> None:
             return
         if triage.retry_pending(t, evs):
             return  # held: the auto-retry (~10 min) goes first; its failure pings
-        title = f"coxd · needs you ({reason})"
-        msg = f"{task_id} ({t['repo']})\n{triage.next_step_line(t)}"
+        title = "coxd · needs you"
+        msg = f"{task_id} ({t['repo']}): {triage.next_step_line(t)}"
         if triage.owner_only(reason):
-            _notify_async(title, msg, "high", task_id=task_id, reason=reason)
+            kind = "privacy-block" if reason in _PRIVACY_REASONS else "needs-human-owner"
+            _notify_async(title, msg, "high", task_id=task_id, reason=reason, kind=kind)
         else:
             mode = _lead_mode()
+            # high = the owner wants these at once; silent (default) = next collected message
             if mode == "high":
-                _notify_async(title, msg, "high", task_id=task_id, reason=reason)
+                _notify_async(title, msg, "high", task_id=task_id, reason=reason,
+                              kind="needs-human-owner")
             elif mode == "silent" and t.get("lane") != AGY_LANE:
-                _notify_async(title, msg, "low", task_id=task_id, reason=reason)
+                _notify_async(title, msg, "low", task_id=task_id, reason=reason,
+                              kind="needs-human")
     except Exception:  # an alert must never break a task
         pass
 

@@ -500,16 +500,11 @@ def remind_due(items: list[dict], now: float | None = None) -> list[dict]:
         if reminded != raw or (due and not existed):
             _write_reminded(reminded)
 
-    if due:
-        lines = [
-            f"• {d['key']} ({format_age(d['age_s'])}) — {d['summary']} → {d['action']}"
-            for d in due[:20]
-        ]
-        if len(due) > 20:
-            lines.append(f"... and {len(due) - 20} more")
-        noun = "decision" if len(due) == 1 else "decisions"
+    for d in due[:50]:  # each decision joins the next collected message (one line per task)
+        tid = d.get("task_id")
         notify.notify_async(
-            f"coxd · {len(due)} open {noun}",
-            "\n".join(lines),
-        )
+            f"coxd · open decision {d['key']}",
+            f"{d['key'].split(':', 1)[-1]} ({format_age(d['age_s'])}) — {d['summary']}"
+            f" → {d['action']}",
+            task_id=tid, kind="open-decisions", key=tid or d["key"])
     return due

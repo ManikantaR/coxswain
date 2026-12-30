@@ -298,7 +298,7 @@ def test_reminders_24h_window_and_pruning() -> None:
     with _fresh_home() as home:
         sent: list[tuple[str, str]] = []
 
-        def fake_notify(title: str, msg: str, priority: str = "default", copy_text=None) -> None:
+        def fake_notify(title: str, msg: str, priority: str = "default", copy_text=None, **kw) -> None:
             sent.append((title, msg))
 
         item1 = {
@@ -328,17 +328,17 @@ def test_reminders_24h_window_and_pruning() -> None:
                 "needs_human:task-test-1",
                 "waiting_quota:task-test-2",
             ]
-            assert len(sent) == 1
+            assert len(sent) == 2  # one queued line per decision, for the next collected message
 
             # +1 h: inside 24h window -> returns nothing, sends nothing.
             due1 = decisions.remind_due([item1, item2], now=2000.0 + 3600.0)
             assert due1 == []
-            assert len(sent) == 1
+            assert len(sent) == 2
 
             # +25 h with item2 resolved -> only item1 returned, item2 pruned from file.
             due2 = decisions.remind_due([item1], now=2000.0 + 25 * 3600.0)
             assert [d["key"] for d in due2] == ["needs_human:task-test-1"]
-            assert len(sent) == 2
+            assert len(sent) == 3
 
         saved = json.loads((home / "decisions_reminded.json").read_text(encoding="utf-8"))
         assert set(saved) == {"needs_human:task-test-1"}

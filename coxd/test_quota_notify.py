@@ -31,7 +31,7 @@ sent: list[tuple[str, str, str]] = []
 
 
 def fake_notify_async(title: str, message: str, priority: str = "default",
-                      copy_text: str | None = None) -> None:
+                      copy_text: str | None = None, **kw) -> None:
     sent.append((title, message, priority))
 
 

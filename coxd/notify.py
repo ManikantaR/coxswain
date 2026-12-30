@@ -12,10 +12,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
+import time
 import urllib.parse
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import registry
@@ -52,32 +54,57 @@ def _safe_copy_text(copy_text: str | None) -> str | None:
 
 def notify(title: str, message: str, priority: str = "default",
            copy_text: str | None = None, *,
-           task_id: str | None = None, reason: str | None = None) -> list[str]:
-    """Send to every configured channel. Returns which fired (for tests/logs).
+           task_id: str | None = None, reason: str | None = None,
+           kind: str | None = None, key: str | None = None,
+           renew: bool = False) -> list[str]:
+    """Route one notification by its level (see LEVELS). Returns the channels that
+    fired (empty for `together`/`board`, which are queued/recorded, not sent).
 
-    Low-priority messages, and anything inside the household quiet window, arrive
-    silently (no sound/vibration) — still delivered, just not waking anyone."""
-    cfg = _config()
-    url = cfg.get("board_url")
-    silent = priority == "low" or in_quiet_hours()
+    `now` goes out at once; low-priority messages, and anything inside the household
+    quiet window, arrive silently (no sound/vibration) — still delivered."""
+    level = level_of(kind)
     safe_copy = _safe_copy_text(copy_text)
-    use_ntfy = bool(cfg.get("ntfy_topic"))
-    use_tg = bool(cfg.get("telegram_token") and cfg.get("telegram_chat"))
-    if not (use_ntfy or use_tg):
+    if level == "board":
+        _log(title, priority, reason, [], False, task_id, kind, level)
         return []
+    if level == "together":
+        enqueue(kind or "other", title, message, key=key, task_id=task_id,
+                copy_text=safe_copy, renew=renew)
+        _log(title, priority, reason, [], False, task_id, kind, level)
+        return []
+    silent = priority == "low" or in_quiet_hours()
     sent: list[str] = []
     try:
-        if use_ntfy:
-            _ntfy(cfg, title, message, url, "min" if silent else priority, copy_text=safe_copy)
-            sent.append("ntfy")
-        if use_tg:
-            _telegram(cfg, title, message, url, silent=silent, copy_text=safe_copy)
-            sent.append("telegram")
+        _send(title, message, "min" if priority == "low" else priority, silent, safe_copy,
+              out=sent)
     finally:
-        try:
-            store.log_notify(title, priority, reason, sent, silent, task_id=task_id)
-        except Exception:
-            pass
+        _log(title, priority, reason, sent, silent, task_id, kind, level)
+    return sent
+
+
+def _log(title, priority, reason, sent, silent, task_id, kind, level) -> None:
+    try:
+        store.log_notify(title, priority, reason, sent, silent, task_id=task_id,
+                         kind=kind, level=level)
+    except Exception:  # noqa: BLE001 - logging must never break an alert
+        pass
+
+
+def _send(title: str, message: str, priority: str, silent: bool,
+          copy_text: str | None, out: list[str] | None = None) -> list[str]:
+    """Deliver to every configured channel; raises if a channel fails. No channel
+    configured = silent no-op ([]). Tests replace this with a fake sender."""
+    cfg = _config()
+    url = cfg.get("board_url")
+    use_ntfy = bool(cfg.get("ntfy_topic"))
+    use_tg = bool(cfg.get("telegram_token") and cfg.get("telegram_chat"))
+    sent: list[str] = out if out is not None else []  # filled as channels succeed
+    if use_ntfy:
+        _ntfy(cfg, title, message, url, "min" if silent else priority, copy_text=copy_text)
+        sent.append("ntfy")
+    if use_tg:
+        _telegram(cfg, title, message, url, silent=silent, copy_text=copy_text)
+        sent.append("telegram")
     return sent
 
 
@@ -100,12 +127,13 @@ def in_quiet_hours(now: datetime | None = None) -> bool:
 
 def notify_async(title: str, message: str, priority: str = "default",
                  copy_text: str | None = None, *,
-                 task_id: str | None = None, reason: str | None = None) -> None:
+                 task_id: str | None = None, reason: str | None = None,
+                 kind: str | None = None, key: str | None = None) -> None:
     """Fire-and-forget on a daemon thread (never blocks the event loop)."""
     def _run() -> None:
         try:
             notify(title, message, priority, copy_text=copy_text,
-                   task_id=task_id, reason=reason)
+                   task_id=task_id, reason=reason, kind=kind, key=key)
         except Exception:  # a failed notification must never break a task
             pass
     threading.Thread(target=_run, daemon=True).start()
@@ -141,3 +169,274 @@ def _telegram(cfg: dict, title: str, message: str, url: str | None,
     urllib.request.urlopen(  # noqa: S310
         f"https://api.telegram.org/bot{cfg['telegram_token']}/sendMessage",
         data=data, timeout=10)
+
+
+# --- levels -----------------------------------------------------------------
+# One table decides what every notification does. A notification means the owner
+# has to do something; everything else is on the board.
+#   now       sent at once (quiet hours still deliver it silently)
+#   together  collected into one message at the COXD_DIGEST_TIMES slots
+#   board     never sent, only recorded in the notify log
+# A kind that is missing here is treated as `now`, so a new alert can never get
+# lost; test_notify_levels fails until the new kind is added.
+NOW, TOGETHER, BOARD = "now", "together", "board"
+LEVELS: dict[str, str] = {
+    "login-expired": NOW,        # Claude login expired on the host
+    "needs-human-owner": NOW,    # stopped for a reason only the owner can fix
+    "privacy-block": NOW,        # privacy scanner / denylist blocks work
+    "deploy-failed": NOW,        # deploy failed, rolled back, held or not started
+    "coxd-crash": NOW,           # coxd itself crashed
+    "revert-detected": NOW,      # a merged PR was reverted; auto-merge switched off
+    "ready-to-merge": TOGETHER,
+    "open-decisions": TOGETHER,
+    "agy-queue": TOGETHER,
+    "needs-human": TOGETHER,     # other "needs you" tasks
+    "needs-choice": TOGETHER,    # an agy review waiting for Send to agy / Let Claude fix
+    "auto-merge-demoted": TOGETHER,
+    "task-quiet": TOGETHER,
+    "monthly-spend": TOGETHER,
+    "denylist-review": TOGETHER,
+    "ci-hold-long": TOGETHER,    # a CI hold that has lasted more than 2 hours
+    "post-grade": TOGETHER,      # a landed PR graded below clean
+    "ci-hold": BOARD,
+    "ci-hold-release": BOARD,
+    "usage-limit": BOARD,
+    "deployed": BOARD,
+    "auto-merge": BOARD,
+}
+G_READY, G_ANSWER, G_MAC, G_OTHER = "Ready to merge", "Needs your answer", "Run on your Mac", "Other"
+GROUPS = (G_READY, G_ANSWER, G_MAC, G_OTHER)  # also the priority order (first wins)
+KIND_GROUP = {"ready-to-merge": G_READY, "open-decisions": G_ANSWER, "needs-choice": G_ANSWER,
+              "agy-queue": G_MAC}
+# A queued item is dropped at compose time when its task no longer matches: the
+# task states in which each kind is still open (None = any non-terminal state).
+_OPEN_STATES: dict[str, frozenset[str] | None] = {
+    "ready-to-merge": frozenset({"pr_ready"}),
+    "needs-human": frozenset({"needs_human", "needs_choice"}),
+    "needs-choice": frozenset({"needs_choice"}),
+}
+_TERMINAL = frozenset({"landed", "failed"})
+DEFAULT_DIGEST_TIMES = "08:00,13:00,18:00"
+LONG_HOLD_S = 2 * 3600
+_DLOCK = threading.RLock()
+
+
+def level_of(kind: str | None) -> str:
+    """The level of a kind; unknown or missing = `now`."""
+    return LEVELS.get(kind or "", NOW)
+
+
+def digest_times(raw: str | None = None) -> list[tuple[int, int]]:
+    """COXD_DIGEST_TIMES as sorted (hour, minute) pairs; any bad value = the default."""
+    raw = os.environ.get("COXD_DIGEST_TIMES", "") if raw is None else raw
+    for spec in (raw, DEFAULT_DIGEST_TIMES):
+        try:
+            out = set()
+            for part in spec.split(","):
+                hh, mm = part.strip().split(":")
+                h, m = int(hh), int(mm)
+                if not (0 <= h < 24 and 0 <= m < 60 and len(mm) == 2):
+                    raise ValueError(part)
+                out.add((h, m))
+            if out:
+                return sorted(out)
+        except ValueError:
+            continue
+    return [(8, 0), (13, 0), (18, 0)]
+
+
+def _tz() -> ZoneInfo:
+    try:
+        return ZoneInfo(os.environ.get("COXD_TZ", "America/New_York"))
+    except Exception:  # noqa: BLE001 - bad zone name: fall back like local_now's default
+        return ZoneInfo("America/New_York")
+
+
+def latest_slot(now: datetime) -> tuple[str, bool] | None:
+    """(slot id, is the first slot of its day) of the newest slot at or before `now`.
+    Each slot is built as a local wall-clock datetime, so a DST change never skips or
+    doubles one; the id is the local date+time, so it compares in order."""
+    tz = _tz()
+    now = now.astimezone(tz)
+    times = digest_times()
+    best = None
+    for back in (0, 1, 2):
+        d = (now - timedelta(days=back)).date()
+        for h, m in times:
+            at = datetime(d.year, d.month, d.day, h, m, tzinfo=tz)
+            if at <= now and (best is None or at > best[0]):
+                best = (at, f"{d.isoformat()}T{h:02d}:{m:02d}", (h, m) == times[0])
+        if best:
+            break
+    return (best[1], best[2]) if best else None
+
+
+def _queue_path():
+    return registry.home() / "digest_queue.json"
+
+
+def _load_queue() -> dict:
+    try:
+        raw = json.loads(_queue_path().read_text(encoding="utf-8"))
+        if isinstance(raw, dict) and isinstance(raw.get("items"), dict):
+            raw.setdefault("last_slot", "")
+            return raw
+    except (OSError, ValueError):
+        pass
+    return {"items": {}, "last_slot": ""}
+
+
+def _save_queue(q: dict) -> None:
+    p = _queue_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + f".{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(json.dumps(q), encoding="utf-8")
+    os.replace(tmp, p)  # atomic: a crash leaves the old or the new file, never half
+
+
+def enqueue(kind: str, title: str, message: str, *, key: str | None = None,
+            task_id: str | None = None, group: str | None = None,
+            copy_text: str | None = None, now: float | None = None,
+            renew: bool = False) -> None:
+    """Add one thing to the next collected message. Reports of the same key (a task
+    id, or kind+title) collapse into one line; the higher-priority group wins. An item
+    already sent is not re-queued by a repeat report of the same kind."""
+    group = group or KIND_GROUP.get(kind, G_OTHER)
+    key = key or task_id or f"{kind}:{title}"
+    line = message.strip() or title
+    with _DLOCK:
+        q = _load_queue()
+        it = q["items"].get(key)
+        if it is None:
+            q["items"][key] = {"key": key, "group": group, "line": line, "kinds": [kind],
+                               "task_id": task_id, "copy_text": copy_text,
+                               "first_ts": time.time() if now is None else now,
+                               "sent_ts": None}
+        else:
+            if renew:
+                it["sent_ts"], it["line"] = None, line  # reported afresh (e.g. a new head)
+            if kind not in it["kinds"]:
+                it["kinds"].append(kind)
+                it["sent_ts"] = None  # a new kind of report about it is news
+                if GROUPS.index(group) < GROUPS.index(it["group"]):
+                    it["group"], it["line"] = group, line
+            elif it["sent_ts"] is None:
+                it["line"] = line  # same kind again, not yet sent: keep the freshest text
+            it["copy_text"] = it.get("copy_text") or copy_text
+        _save_queue(q)
+
+
+def _still_open(it: dict) -> bool:
+    """False once what the item reported has been settled in the meantime."""
+    kinds = it.get("kinds") or []
+    if "ci-hold-long" in kinds:
+        try:
+            import ci_backpressure
+            return ci_backpressure.hold_info(it["key"].split(":", 1)[-1]) is not None
+        except Exception:  # noqa: BLE001
+            return True
+    tid = it.get("task_id")
+    if not tid:
+        return it.get("sent_ts") is None  # nothing to settle against: sent once, then done
+    try:
+        t = store.get_task(tid)
+        if not t or store.is_archived(t):
+            return False
+    except Exception:  # noqa: BLE001 - can't tell: keep it rather than lose it
+        return True
+    for k in kinds:
+        allowed = _OPEN_STATES.get(k)
+        if (t["state"] in allowed) if allowed else (t["state"] not in _TERMINAL):
+            return True
+    return False
+
+
+def pending(now: float | None = None) -> list[dict]:
+    """What is waiting for the next collected message (still-open, never sent)."""
+    with _DLOCK:
+        return [it for it in _load_queue()["items"].values()
+                if it["sent_ts"] is None and _still_open(it)]
+
+
+_CODE_RE = re.compile(r"\[[a-z][a-z0-9_-]*\]\s*")
+
+
+def _plain(text: str) -> str:
+    """Strip internal codes from a line: `[review-findings] x` -> `x`; any bare
+    triage reason code (gate-infra, review-findings, ...) -> plain words."""
+    text = _CODE_RE.sub("", text)
+    try:
+        import triage
+        codes = sorted((c for c in triage.TRIAGE if "-" in c), key=len, reverse=True)
+    except Exception:  # noqa: BLE001
+        codes = []
+    for c in codes:
+        text = text.replace(c, c.replace("-", " "))
+    return text
+
+
+def compose(items: list[dict], extra: str = "") -> tuple[str, str, str | None]:
+    """(title, body, copy_text) for one collected message, grouped, each thing once."""
+    by_group: dict[str, list[dict]] = {g: [] for g in GROUPS}
+    for it in sorted(items, key=lambda i: (i["first_ts"], i["key"])):
+        by_group.get(it["group"], by_group[G_OTHER]).append(it)
+    parts = []
+    for g in GROUPS:
+        if by_group[g]:
+            parts.append(g + "\n" + "\n".join(f"• {_plain(i['line'])}" for i in by_group[g]))
+    if extra:
+        parts.append(extra.strip())
+    n = len(items)
+    title = f"coxd · {n} thing{'s' if n != 1 else ''} for you"
+    copy = next((i["copy_text"] for i in by_group[G_MAC] if i.get("copy_text")), None)
+    return title, "\n\n".join(parts), copy
+
+
+def flush_due(now: datetime | None = None, *, summary_fn=None) -> list[str]:
+    """Send the collected message if a slot has come up since the last one. Returns
+    the channels used ([] = nothing sent). Safe to call every pass: each slot is
+    handled once, a failed send leaves the slot open so the next pass retries, and
+    the queue is on disk so a restart in between loses nothing. New items go in
+    every slot; items already sent but still open are repeated only in the first
+    slot of the day (which also carries `summary_fn()`'s overnight summary)."""
+    now = now or local_now()
+    slot = latest_slot(now)
+    if slot is None:
+        return []
+    slot_id, first_of_day = slot
+    with _DLOCK:
+        q = _load_queue()
+        if slot_id <= q["last_slot"]:
+            return []
+        live = {}
+        for k, it in q["items"].items():
+            if _still_open(it):
+                live[k] = it
+        new = [i for i in live.values() if i["sent_ts"] is None]
+        repeat = [i for i in live.values() if i["sent_ts"] is not None] if first_of_day else []
+        items = new + repeat
+        if not items:
+            q["items"], q["last_slot"] = live, slot_id
+            _save_queue(q)
+            return []
+        extra = ""
+        if first_of_day and summary_fn:
+            try:
+                extra = "Overnight\n" + summary_fn()
+            except Exception:  # noqa: BLE001 - the summary is a bonus, never block the send
+                extra = ""
+        title, body, copy = compose(items, extra)
+        silent = in_quiet_hours(now)
+        try:
+            sent = _send(title, body, "default", silent, _safe_copy_text(copy) if copy else None)
+        except Exception:  # noqa: BLE001 - keep everything; the slot stays open, retried next pass
+            _log(title, "default", "digest-failed", [], silent, None, "digest", TOGETHER)
+            return []
+        ts = time.time()
+        for i in new:
+            live[i["key"]]["sent_ts"] = ts
+        q["items"] = live  # settled items were dropped above, so the file stays small
+        q["last_slot"] = slot_id
+        _save_queue(q)
+        _log(title, "default", "digest", sent, silent, None, "digest", TOGETHER)
+        return sent

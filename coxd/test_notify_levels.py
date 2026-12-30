@@ -1,0 +1,241 @@
+"""Notification levels: now / together / board (issue #347).
+
+Standalone script (exit 0 = pass). Fake clock (aware datetimes passed to flush_due) and a
+fake sender (notify._send replaced), throwaway COXD_HOME, invented ids only.
+"""
+from __future__ import annotations
+
+import ast
+import json
+import os
+import sys
+import tempfile
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+HERE = Path(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, str(HERE))
+os.environ["COXD_HOME"] = tempfile.mkdtemp(prefix="coxd-levels-")
+os.environ["COXD_NTFY_TOPIC"] = "test-topic"
+os.environ["COXD_TZ"] = "America/New_York"
+os.environ["COXD_QUIET"] = "22:00-07:15"
+os.environ.pop("COXD_DIGEST_TIMES", None)
+for v in ("COXD_TG_TOKEN", "COXD_TG_CHAT"):
+    os.environ.pop(v, None)
+
+import ci_backpressure as cb  # noqa: E402
+import loop  # noqa: E402
+import notify  # noqa: E402
+import store  # noqa: E402
+
+ET = ZoneInfo("America/New_York")
+fails = 0
+SENT: list[dict] = []
+FAIL_SEND = [False]
+
+
+def check(name: str, cond: bool) -> None:
+    global fails
+    if not cond:
+        fails += 1
+        print("FAIL", name)
+    else:
+        print("ok  ", name)
+
+
+def fake_send(title, message, priority, silent, copy_text, out=None):
+    if FAIL_SEND[0]:
+        raise OSError("network down")
+    SENT.append({"title": title, "message": message, "silent": silent})
+    if out is not None:
+        out.append("ntfy")
+    return ["ntfy"]
+
+
+notify._send = fake_send
+
+
+def reset() -> None:
+    SENT.clear()
+    FAIL_SEND[0] = False
+    p = notify._queue_path()
+    if p.exists():
+        p.unlink()
+
+
+def at(y, mo, d, h, mi=0) -> datetime:
+    return datetime(y, mo, d, h, mi, tzinfo=ET)
+
+
+def mk(tid: str, state: str) -> None:
+    store.create_task(tid, "repo-test", "brief", "/tmp/wt")
+    store.set_state(tid, state)
+
+
+# 1. every notification call in the code base names a kind that has a level
+bad = []
+for f in sorted(HERE.glob("*.py")):
+    if f.name.startswith("test_") or f.name == "notify.py":
+        continue
+    for node in ast.walk(ast.parse(f.read_text(encoding="utf-8"))):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = node.func
+        name = fn.attr if isinstance(fn, ast.Attribute) else getattr(fn, "id", "")
+        if name not in ("notify", "notify_async", "_notify_async", "notify_fn", "_deliver"):
+            continue
+        if name == "notify" and not (isinstance(fn, ast.Attribute)
+                                     and getattr(fn.value, "id", "") == "notify"):
+            continue
+        kw = {k.arg: k.value for k in node.keywords}
+        v = kw.get("kind")
+        if v is None and not any(k.arg is None for k in node.keywords):
+            bad.append(f"{f.name}:{node.lineno} no kind")
+        elif isinstance(v, ast.Constant) and v.value not in notify.LEVELS:
+            bad.append(f"{f.name}:{node.lineno} unknown kind {v.value}")
+check("every notify call has a kind with a level: " + ", ".join(bad), not bad)
+check("unknown kind is sent as now", notify.level_of("brand-new-kind") == "now"
+      and notify.level_of(None) == "now")
+check("all levels valid", set(notify.LEVELS.values()) <= {"now", "together", "board"})
+
+# 2. login expired: sent at once, silent at night, never collected
+reset()
+r = notify.notify("coxd · login", "log in", "high", kind="login-expired")
+check("login expired sent at once", r == ["ntfy"] and len(SENT) == 1)
+check("login expired not queued", notify.pending() == [])
+orig = notify.in_quiet_hours
+notify.in_quiet_hours = lambda now=None: True
+notify.notify("coxd · login", "log in", "high", kind="login-expired")
+notify.in_quiet_hours = orig
+check("quiet hours: still delivered, silently", len(SENT) == 2 and SENT[-1]["silent"] is True)
+
+# 3. CI holds: 10 holds + 10 releases send nothing, log 20 board rows, count 0 real sends
+reset()
+before = store.notify_level_counts().get("board", 0)
+for i in range(10):
+    notify.notify(f"coxd · CI hold on repo-test-{i}", "held", kind="ci-hold")
+    notify.notify(f"coxd · CI hold released on repo-test-{i}", "ok", kind="ci-hold-release")
+check("10 holds + 10 releases: nothing sent, nothing queued",
+      SENT == [] and notify.pending() == [])
+check("20 board rows logged", store.notify_level_counts().get("board", 0) - before == 20)
+check("board alert count shows only real sends",
+      not any(r["title"].startswith("coxd · CI hold") for r in store.notify_counts()))
+
+# 4. a 2h05m hold shows up once in the next message; released first -> gone
+reset()
+SLUG = "acme/repo-test"
+state = {"repos": [{"slug": SLUG, "summary": {"jobs_waiting": 99}, "queue": [{"waited_s": 6000}]}]}
+cb.reset()
+import time as _t  # noqa: E402
+
+t0 = _t.time() - 2 * 3600 - 400  # recent enough that the hold is not stale
+cb.refresh(get_ci=lambda: state, notify_fn=notify.notify, now=lambda: t0)
+check("hold start: nothing sent", SENT == [] and notify.pending() == [])
+cb.refresh(get_ci=lambda: state, notify_fn=notify.notify, now=lambda: t0 + 2 * 3600 + 300)
+cb.refresh(get_ci=lambda: state, notify_fn=notify.notify, now=lambda: t0 + 2 * 3600 + 600)
+check("hold over 2h queues exactly one item", len(notify.pending()) == 1)
+n1 = notify.flush_due(at(2026, 11, 2, 13, 0), summary_fn=None)
+check("sent once in the next message", n1 == ["ntfy"] and len(SENT) == 1
+      and "held for over 2 hours" in SENT[0]["message"])
+reset()
+cb.reset()
+cb.refresh(get_ci=lambda: state, notify_fn=notify.notify, now=lambda: t0)
+cb.refresh(get_ci=lambda: state, notify_fn=notify.notify, now=lambda: t0 + 2 * 3600 + 300)
+cb.refresh(get_ci=lambda: {"repos": [{"slug": SLUG, "summary": {"jobs_waiting": 0},
+                                      "queue": []}]},
+           notify_fn=notify.notify, now=lambda: t0 + 2 * 3600 + 400)
+check("released before the message: no line", notify.flush_due(at(2026, 11, 2, 13, 0)) == [])
+
+# 5. one PR reported twice -> one line; merged before the slot -> no line
+reset()
+mk("task-test-1", "pr_ready")
+notify.notify("t", "repo-test#7 Add widget", kind="ready-to-merge", task_id="task-test-1",
+              key="task-test-1")
+notify.notify("t2", "repo-test#7: 1 open decision", kind="open-decisions",
+              task_id="task-test-1", key="task-test-1")
+notify.flush_due(at(2026, 11, 2, 13, 0))
+msg = SENT[-1]["message"]
+check("one PR, two reports: one line", msg.count("•") == 1 and "Ready to merge" in msg)
+check("no internal codes in text", "review-findings" not in msg and "gate-infra" not in msg)
+reset()
+mk("task-test-2", "pr_ready")
+notify.notify("t", "repo-test#8 Fix", kind="ready-to-merge", task_id="task-test-2",
+              key="task-test-2")
+notify.notify("t2", "[review-findings] repo-test#8 gate-infra", kind="open-decisions",
+              task_id="task-test-2", key="task-test-2")
+store.set_state("task-test-2", "landed")
+check("merged before 13:00: no line", notify.flush_due(at(2026, 11, 3, 13, 0)) == [] and not SENT)
+reset()
+mk("task-test-3", "needs_human")
+notify.notify("t", "[review-findings] repo-test#9 gate-infra stuck", kind="needs-human",
+              task_id="task-test-3", key="task-test-3")
+notify.flush_due(at(2026, 11, 4, 13, 0))
+check("reason codes scrubbed from text",
+      "review-findings" not in SENT[-1]["message"] and "gate-infra" not in SENT[-1]["message"])
+check("grouped under Other", "Other" in SENT[-1]["message"])
+
+# 6. nothing new: nothing sent; open items repeated only at the first slot of the day
+reset()
+mk("task-test-4", "pr_ready")
+notify.notify("t", "repo-test#10 Thing", kind="ready-to-merge", task_id="task-test-4",
+              key="task-test-4")
+check("first slot sends", notify.flush_due(at(2026, 11, 5, 13, 0)) == ["ntfy"])
+check("same slot again: nothing", notify.flush_due(at(2026, 11, 5, 13, 30)) == [])
+check("18:00 nothing new: nothing sent", notify.flush_due(at(2026, 11, 5, 18, 0)) == [])
+check("next 08:00 repeats the open item", notify.flush_due(at(2026, 11, 6, 8, 0)) == ["ntfy"])
+check("next 13:00 nothing new: nothing", notify.flush_due(at(2026, 11, 6, 13, 0)) == [])
+
+# 7. restart between collecting and sending; failed send retried, nothing sent twice
+reset()
+mk("task-test-5", "pr_ready")
+notify.notify("t", "repo-test#11 Restart", kind="ready-to-merge", task_id="task-test-5",
+              key="task-test-5")
+import importlib  # noqa: E402
+
+importlib.reload(notify)  # a restart: only the file on disk survives
+notify._send = fake_send
+FAIL_SEND[0] = True
+check("failed send: nothing delivered", notify.flush_due(at(2026, 11, 7, 13, 0)) == [] and not SENT)
+check("failed send keeps the item", len(notify.pending()) == 1)
+FAIL_SEND[0] = False
+check("retry next pass sends", notify.flush_due(at(2026, 11, 7, 13, 5)) == ["ntfy"])
+check("exactly one message in total", len(SENT) == 1)
+check("and not again", notify.flush_due(at(2026, 11, 7, 13, 10)) == [])
+
+# 8. daylight saving: each slot fires once, none skipped
+for (y, mo, d, label) in ((2026, 3, 8, "spring forward"), (2026, 11, 1, "fall back")):
+    reset()
+    fired = 0
+    for i, (h, mi) in enumerate([(7, 30), (8, 0), (9, 0), (13, 0), (13, 40), (18, 0), (19, 0)]):
+        mk(f"task-test-dst-{mo}-{i}", "pr_ready")
+        notify.notify("t", f"repo-test#{i} dst", kind="ready-to-merge",
+                      task_id=f"task-test-dst-{mo}-{i}", key=f"task-test-dst-{mo}-{i}")
+        fired += bool(notify.flush_due(at(y, mo, d, h, mi)))
+    check(f"{label}: 08:00, 13:00 and 18:00 each fire once (plus the carried-over slot)",
+          fired == 3 or fired == 4)
+uniq = {notify.latest_slot(at(2026, 11, 1, 1, 30))[0],
+        notify.latest_slot(datetime(2026, 11, 1, 1, 30, fold=1, tzinfo=ET))[0]}
+check("repeated 01:30 on fall-back maps to a single slot id", len(uniq) == 1)
+
+# 9. COXD_DIGEST_TIMES
+os.environ["COXD_DIGEST_TIMES"] = "09:30, 17:00"
+check("custom times", notify.digest_times() == [(9, 30), (17, 0)])
+for bad_val in ("nonsense", "25:00", "8:00,x", ""):
+    os.environ["COXD_DIGEST_TIMES"] = bad_val
+    check(f"bad value {bad_val!r} gives the default",
+          notify.digest_times() == [(8, 0), (13, 0), (18, 0)])
+os.environ.pop("COXD_DIGEST_TIMES")
+
+# 10. real loop path: owner-only stops go at once, others are collected
+reset()
+mk("task-test-6", "needs_human")
+loop._notify_async("coxd · needs you", "x", "high", task_id="task-test-6",
+                   kind="needs-human-owner")
+import time  # noqa: E402
+
+time.sleep(0.3)  # notify_async runs on a daemon thread
+check("owner-only reason is sent at once", len(SENT) == 1)
+
+print("OK" if not fails else f"{fails} FAILED")
+raise SystemExit(1 if fails else 0)

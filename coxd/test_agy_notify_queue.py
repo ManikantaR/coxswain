@@ -139,7 +139,8 @@ def _plan_ev(files: list[str], *, rnd: int = 1, ts: float = 10.0) -> dict:
 def _recorder():
     calls: list[dict] = []
 
-    def _rec(title: str, message: str, priority: str = "default", copy_text: str | None = None):
+    def _rec(title: str, message: str, priority: str = "default", copy_text: str | None = None,
+             **kw):
         calls.append({
             "title": title,
             "message": message,
@@ -372,7 +373,11 @@ def test_quiet_hours_uses_min_priority() -> None:
             _patch(notify, "_telegram", fake_tg),
             _patch(agy_handoff, "queue_inputs", lambda: ([t], evs, {}, {})),
         ):
-            sent = agy_handoff.notify_queue(now=100.0)
+            queued = agy_handoff.notify_queue(now=100.0)
+            check("agy queue is collected, not sent at once", queued == [] and not ntfy_calls)
+            from datetime import datetime
+            from zoneinfo import ZoneInfo
+            sent = notify.flush_due(datetime(2026, 11, 2, 8, 0, tzinfo=ZoneInfo("America/New_York")))
 
         check("both channels fired in quiet hours", sent == ["ntfy", "telegram"])
         check(
@@ -406,7 +411,10 @@ def test_ntfy_copy_action_and_telegram() -> None:
             _patch(urllib.request, "urlopen", fake_urlopen),
             _patch(agy_handoff, "queue_inputs", lambda: ([t], evs, {}, {})),
         ):
-            sent = agy_handoff.notify_queue(now=100.0)
+            agy_handoff.notify_queue(now=100.0)
+            from datetime import datetime
+            from zoneinfo import ZoneInfo
+            sent = notify.flush_due(datetime(2026, 11, 2, 8, 0, tzinfo=ZoneInfo("America/New_York")))
 
         expected_cmd = "agy-next task-test-c --model gemini-4-neon-high"
         check("ntfy and telegram sent", sent == ["ntfy", "telegram"] and len(reqs) == 2)

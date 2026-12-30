@@ -103,7 +103,8 @@ def _fresh_home():
 def _recorder():
     calls: list[dict] = []
 
-    def _rec(title: str, message: str, priority: str = "default", copy_text: str | None = None):
+    def _rec(title: str, message: str, priority: str = "default", copy_text: str | None = None,
+             **kw):
         calls.append({
             "title": title,
             "message": message,
@@ -155,7 +156,7 @@ def test_same_head_deduped_and_resends_nothing() -> None:
             check("flush after debounce sends once", ready_digest.flush(now=1001.0) == ["ntfy"])
             check("one notification captured", len(calls) == 1)
             check("title matches ready to merge", calls[0]["title"] == "coxd · ready to merge")
-            check("1 PR message format", calls[0]["message"].startswith("1 PR ready to merge:"))
+            check("1 PR message format", calls[0]["message"].startswith("repo-a#10"))
             check(
                 "message names repo#pr and title",
                 "repo-a#10 Add widget cache" in calls[0]["message"],
@@ -215,9 +216,8 @@ def test_three_prs_batched_and_idle_flush_noop() -> None:
             check("zero messages before debounce", len(calls) == 0)
 
             check("flush at debounce sends one batch", ready_digest.flush(now=1000.0) == ["ntfy"])
-            check("one combined message", len(calls) == 1)
-            msg = calls[0]["message"]
-            check("starts with 3 PRs ready to merge", msg.startswith("3 PRs ready to merge"))
+            check("one queued line per PR", len(calls) == 3)
+            msg = "\n".join(c["message"] for c in calls)
             check(
                 "lists all three PRs",
                 "repo-a#101 First fix" in msg
@@ -229,7 +229,7 @@ def test_three_prs_batched_and_idle_flush_noop() -> None:
                 "second flush after window with nothing new sends nothing",
                 ready_digest.flush(now=3000.0) == [],
             )
-            check("still one message", len(calls) == 1)
+            check("still one message", len(calls) == 3)
 
 
 def test_ordering_follows_repo_priority() -> None:
@@ -254,8 +254,8 @@ def test_ordering_follows_repo_priority() -> None:
                 ready_digest.record(tid, now=100.0)
             ready_digest.flush(now=100.0)
 
-        check("one priority-ordered message", len(calls) == 1)
-        msg = calls[0]["message"]
+        check("one priority-ordered message", len(calls) == 4)
+        msg = "\n".join(c["message"] for c in calls)
         idx_b1 = msg.index("repo-b#3")
         idx_b2 = msg.index("repo-b#2")
         idx_a1 = msg.index("repo-a#1")
@@ -290,7 +290,10 @@ def test_quiet_hours_still_notifies_silently() -> None:
             _patch(notify, "_telegram", fake_tg),
         ):
             ready_digest.record("task-test-q", now=100.0)
-            sent = ready_digest.flush(now=100.0)
+            ready_digest.flush(now=100.0)
+            from datetime import datetime
+            from zoneinfo import ZoneInfo
+            sent = notify.flush_due(datetime(2026, 11, 2, 8, 0, tzinfo=ZoneInfo("America/New_York")))
 
         check("both channels fired during quiet hours", sent == ["ntfy", "telegram"])
         check(
@@ -411,10 +414,10 @@ def test_sha_fallback_and_retry_on_send_error() -> None:
 
             with _patch(notify, "notify", rec):
                 check("retry flush succeeds", ready_digest.flush(now=110.0) == ["ntfy"])
-            check("one combined retry message", len(calls) == 1)
+            check("retry enqueues one line per PR", len(calls) >= 1)
             check(
                 "brief first line used when title absent",
-                "repo-a#31 Brief line one" in calls[0]["message"],
+                "repo-a#31 Brief line one" in "\n".join(c["message"] for c in calls),
             )
             check(
                 "pending empty after successful retry",

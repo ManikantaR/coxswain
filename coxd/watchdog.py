@@ -46,7 +46,8 @@ def check_stalls(now: float | None = None) -> list[str]:
         store.append_event(t["id"], "stall-alert", {"quiet_minutes": round(quiet_min)})
         notify.notify_async("coxd · task gone quiet",
                             f"{t['id']} ({t['repo']}) — no progress for {round(quiet_min)} min "
-                            f"in '{t['state']}'. Check the board.")
+                            f"in '{t['state']}'. Check the board.",
+                            task_id=t["id"], kind="task-quiet")
         pinged.append(t["id"])
     return pinged
 
@@ -131,23 +132,23 @@ def summary_text(now: float | None = None, since: float | None = None) -> str:
     return "\n".join(out)
 
 
-def maybe_send_morning_summary(now_local=None) -> bool:
-    """Send once per local day, at/after COXD_DIGEST_AT. Marker file in COXD_HOME."""
-    now_local = now_local or notify.local_now()
-    hh, mm = (int(x) for x in os.environ.get("COXD_DIGEST_AT", "07:20").split(":"))
-    if (now_local.hour, now_local.minute) < (hh, mm):
-        return False
-    marker = registry.home() / f"digest-{now_local:%Y-%m-%d}"
-    if marker.exists():
-        return False
-    marker.parent.mkdir(parents=True, exist_ok=True)
-    since = _previous_digest_ts(time.time())  # before this marker is written
-    marker.write_text("sent")
-    for old in registry.home().glob("digest-*"):  # keep the folder tidy
-        if old != marker and old.stat().st_mtime < time.time() - 7 * 86400:
-            old.unlink(missing_ok=True)
-    notify.notify_async("coxd · morning summary", summary_text(since=since))
-    return True
+def flush_digest(now_local=None) -> list[str]:
+    """Send the collected message when a COXD_DIGEST_TIMES slot has come up. The first
+    slot of the day (08:00) replaces the old morning summary and carries its body."""
+    def _summary() -> str:
+        return summary_text(since=_previous_digest_ts(time.time()))
+    sent = notify.flush_due(now_local, summary_fn=_summary)
+    if sent:  # keep the marker folder the summary window is measured from
+        try:
+            marker = registry.home() / f"digest-{(now_local or notify.local_now()):%Y-%m-%d}"
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text("sent")
+            for old in registry.home().glob("digest-*"):
+                if old != marker and old.stat().st_mtime < time.time() - 7 * 86400:
+                    old.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return sent
 
 
 def _remind_decisions() -> None:
@@ -165,9 +166,11 @@ async def run() -> None:
     while True:
         try:
             check_stalls()
-            maybe_send_morning_summary()
+            flush_digest()
             spend.maybe_alert()
-            pii_health.maybe_ping(notify.local_now(), notify.notify_async)
+            pii_health.maybe_ping(
+                notify.local_now(),
+                lambda t, m: notify.notify_async(t, m, kind="denylist-review"))
             # Remind first: it runs the (slow) `gh` fetch off the event loop and
             # warms the PII cache that the offline STATUS render reads.
             await asyncio.to_thread(_remind_decisions)

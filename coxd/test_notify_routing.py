@@ -103,7 +103,7 @@ def _fresh_home():
 def _async_recorder():
     calls: list[tuple[str, str, str]] = []
 
-    def _rec(title: str, msg: str, priority: str = "default", copy_text: str | None = None):
+    def _rec(title: str, msg: str, priority: str = "default", copy_text: str | None = None, **kw):
         calls.append((title, msg, priority))
 
     return calls, _rec
@@ -112,7 +112,7 @@ def _async_recorder():
 def _sync_recorder():
     calls: list[dict] = []
 
-    def _rec(title: str, message: str, priority: str = "default", copy_text: str | None = None):
+    def _rec(title: str, message: str, priority: str = "default", copy_text: str | None = None, **kw):
         calls.append({
             "title": title,
             "message": message,
@@ -197,8 +197,8 @@ def test_owner_only_reasons_high() -> None:
                 check(f"{reason}: priority is high", priority == "high")
                 check(
                     f"{reason}: title and msg preserved",
-                    title == f"coxd · needs you ({reason})"
-                    and msg == f"{tid} (repo-test)\n{triage.next_step_line(t)}",
+                    title == "coxd · needs you"
+                    and msg == f"{tid} (repo-test): {triage.next_step_line(t)}",
                 )
 
 
@@ -225,8 +225,8 @@ def test_lead_reasons_default_silent_and_unknown_env() -> None:
                 check(f"default env {reason}: priority is low", priority == "low")
                 check(
                     f"default env {reason}: text identical to old text",
-                    title == f"coxd · needs you ({reason})"
-                    and msg == f"{tid} (repo-test)\n{triage.next_step_line(t)}",
+                    title == "coxd · needs you"
+                    and msg == f"{tid} (repo-test): {triage.next_step_line(t)}",
                 )
 
         # Unknown env value falls back to silent (priority="low")

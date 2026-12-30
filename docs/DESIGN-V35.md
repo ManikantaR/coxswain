@@ -129,3 +129,22 @@ v3.5 is DONE and attempt 3 is a SUCCESS when the remaining MoneyPulse #98 backlo
 5. Central repo registry + first-contact scout; deploy coxd on the NAS.
 
 **Then:** run MoneyPulse #98's issues through it until §3 is met. Nothing else.
+
+## Notification levels (issue #347)
+
+A notification means the owner has to do something; everything else is on the board. Every kind has
+a level in the single `LEVELS` table in `coxd/notify.py` (an unknown kind is sent as `now`, and
+`coxd/test_notify_levels.py` fails until it is added):
+
+| Level | Behaviour | Kinds |
+|---|---|---|
+| `now` | sent at once (silent in quiet hours) | login expired; owner-only stop; privacy/denylist block; deploy failed/rolled back/held; coxd crash; revert detected |
+| `together` | one message at each `COXD_DIGEST_TIMES` slot (default `08:00,13:00,18:00`, in `COXD_TZ`) | ready to merge; open decisions; agy queue; other needs-you; task gone quiet; monthly spend; denylist review; CI hold over 2 h |
+| `board` | recorded only | CI hold/release; usage-limit pause; deployed; auto-merge proposed/done |
+
+The collected message groups `Ready to merge`, `Needs your answer`, `Run on your Mac`, `Other`; each
+task once; settled items are dropped; nothing new sends nothing; open items already sent repeat only
+in the first (08:00) message, which replaces the old morning summary (`COXD_DIGEST_AT` is retired).
+The queue lives in `COXD_HOME/digest_queue.json` (atomic writes), so it survives a restart; a failed
+send leaves the slot open and is retried on the next watchdog pass. `notify_log` records every
+event with `kind` and `level`; the board's "Alerts sent (7 d)" counts only rows that reached a channel.

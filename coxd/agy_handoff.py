@@ -805,6 +805,13 @@ def _errors_line(errors: list[tuple[str, str, float]]) -> str:
     return "errors: " + ", ".join(f"{tid} ({reason})" for tid, reason, _ in errors)
 
 
+def _queue_key(msg: str) -> str:
+    """Queue key: one line per distinct agy message, so a later batch is never merged
+    into (or hidden behind) an earlier one that was already sent."""
+    import hashlib
+    return "agy-queue:" + hashlib.sha1(msg.encode()).hexdigest()[:12]  # noqa: S324
+
+
 def notify_queue(now: float | None = None) -> list[str]:
     """Debounced, deduplicated queue and merge-order notifications for agy-handoff.
 
@@ -941,7 +948,8 @@ def notify_queue(now: float | None = None) -> list[str]:
                     lines.append(_errors_line(unlisted_errors))
                 msg = "\n".join(lines)
                 try:
-                    ch = notify.notify("coxd · agy queue", msg, copy_text=first_cmd)
+                    ch = notify.notify("coxd · agy queue", msg, copy_text=first_cmd,
+                                       kind="agy-queue", key=_queue_key(msg))
                 except Exception as e:  # noqa: BLE001
                     print(f"agy_handoff: notify_queue ready send failed: {type(e).__name__}")
                 else:
@@ -1003,7 +1011,8 @@ def notify_queue(now: float | None = None) -> list[str]:
             if unlisted_errors:
                 merge_msg += "\n" + _errors_line(unlisted_errors)
             try:
-                ch = notify.notify("coxd · agy queue", merge_msg)
+                ch = notify.notify("coxd · agy queue", merge_msg,
+                                   kind="agy-queue", key=_queue_key(merge_msg))
             except Exception as e:  # noqa: BLE001
                 print(f"agy_handoff: notify_queue merge send failed: {type(e).__name__}")
             else:
