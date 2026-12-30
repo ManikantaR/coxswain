@@ -166,7 +166,7 @@ async def run() -> None:
     while True:
         try:
             check_stalls()
-            flush_digest()
+            await asyncio.to_thread(flush_digest)  # sends over the network: off the loop
             spend.maybe_alert()
             pii_health.maybe_ping(
                 notify.local_now(),

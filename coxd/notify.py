@@ -56,7 +56,7 @@ def notify(title: str, message: str, priority: str = "default",
            copy_text: str | None = None, *,
            task_id: str | None = None, reason: str | None = None,
            kind: str | None = None, key: str | None = None,
-           renew: bool = False) -> list[str]:
+           renew: bool = False, data: dict | None = None) -> list[str]:
     """Route one notification by its level (see LEVELS). Returns the channels that
     fired (empty for `together`/`board`, which are queued/recorded, not sent).
 
@@ -69,7 +69,7 @@ def notify(title: str, message: str, priority: str = "default",
         return []
     if level == "together":
         enqueue(kind or "other", title, message, key=key, task_id=task_id,
-                copy_text=safe_copy, renew=renew)
+                copy_text=safe_copy, renew=renew, data=data)
         _log(title, priority, reason, [], False, task_id, kind, level)
         return []
     silent = priority == "low" or in_quiet_hours()
@@ -218,7 +218,6 @@ _OPEN_STATES: dict[str, frozenset[str] | None] = {
 }
 _TERMINAL = frozenset({"landed", "failed"})
 DEFAULT_DIGEST_TIMES = "08:00,13:00,18:00"
-LONG_HOLD_S = 2 * 3600
 _DLOCK = threading.RLock()
 
 
@@ -298,10 +297,11 @@ def _save_queue(q: dict) -> None:
 def enqueue(kind: str, title: str, message: str, *, key: str | None = None,
             task_id: str | None = None, group: str | None = None,
             copy_text: str | None = None, now: float | None = None,
-            renew: bool = False) -> None:
+            renew: bool = False, data: dict | None = None) -> None:
     """Add one thing to the next collected message. Reports of the same key (a task
     id, or kind+title) collapse into one line; the higher-priority group wins. An item
-    already sent is not re-queued by a repeat report of the same kind."""
+    already sent is not re-queued by a repeat report of the same kind (unless `renew`).
+    When the line is replaced, the copy text and `data` come from the newest report."""
     group = group or KIND_GROUP.get(kind, G_OTHER)
     key = key or task_id or f"{kind}:{title}"
     line = message.strip() or title
@@ -310,21 +310,41 @@ def enqueue(kind: str, title: str, message: str, *, key: str | None = None,
         it = q["items"].get(key)
         if it is None:
             q["items"][key] = {"key": key, "group": group, "line": line, "kinds": [kind],
-                               "task_id": task_id, "copy_text": copy_text,
+                               "task_id": task_id, "copy_text": copy_text, "data": data,
                                "first_ts": time.time() if now is None else now,
-                               "sent_ts": None}
+                               "sent_ts": None, "rev": 0}
         else:
+            before = json.dumps(it, sort_keys=True)
             if renew:
                 it["sent_ts"], it["line"] = None, line  # reported afresh (e.g. a new head)
+                it["copy_text"], it["data"] = copy_text, data
             if kind not in it["kinds"]:
                 it["kinds"].append(kind)
                 it["sent_ts"] = None  # a new kind of report about it is news
                 if GROUPS.index(group) < GROUPS.index(it["group"]):
                     it["group"], it["line"] = group, line
-            elif it["sent_ts"] is None:
+            elif it["sent_ts"] is None and not renew:
                 it["line"] = line  # same kind again, not yet sent: keep the freshest text
+                it["copy_text"], it["data"] = copy_text, data
             it["copy_text"] = it.get("copy_text") or copy_text
+            if json.dumps(it, sort_keys=True) != before:
+                it["rev"] = int(it.get("rev") or 0) + 1  # a send in flight must not close it
         _save_queue(q)
+
+
+def open_item(key: str) -> dict | None:
+    """The queued, not yet sent item with this key (None if there is none)."""
+    with _DLOCK:
+        it = _load_queue()["items"].get(key)
+        return it if it and it["sent_ts"] is None else None
+
+
+def dequeue(key: str) -> None:
+    """Remove an item that has nothing left to say (settled before it was sent)."""
+    with _DLOCK:
+        q = _load_queue()
+        if q["items"].pop(key, None) is not None:
+            _save_queue(q)
 
 
 def _still_open(it: dict) -> bool:
@@ -393,33 +413,45 @@ def compose(items: list[dict], extra: str = "") -> tuple[str, str, str | None]:
     return title, "\n\n".join(parts), copy
 
 
+_SENDING = False  # a collected message is being sent right now (guarded by _DLOCK)
+
+
 def flush_due(now: datetime | None = None, *, summary_fn=None) -> list[str]:
     """Send the collected message if a slot has come up since the last one. Returns
     the channels used ([] = nothing sent). Safe to call every pass: each slot is
     handled once, a failed send leaves the slot open so the next pass retries, and
     the queue is on disk so a restart in between loses nothing. New items go in
     every slot; items already sent but still open are repeated only in the first
-    slot of the day (which also carries `summary_fn()`'s overnight summary)."""
+    slot of the day (which also carries `summary_fn()`'s overnight summary).
+
+    The lock is NOT held while sending: the items are taken under it, the message is
+    sent, then the lock is taken again to mark only those items (as they were) as sent,
+    so something added or replaced meanwhile stays open for the next message. A second
+    flush that overlaps a send returns at once instead of sending the same message."""
+    global _SENDING
     now = now or local_now()
     slot = latest_slot(now)
     if slot is None:
         return []
     slot_id, first_of_day = slot
     with _DLOCK:
+        if _SENDING:
+            return []
         q = _load_queue()
         if slot_id <= q["last_slot"]:
             return []
-        live = {}
-        for k, it in q["items"].items():
-            if _still_open(it):
-                live[k] = it
+        live = {k: it for k, it in q["items"].items() if _still_open(it)}
+        settled = {k: int(it.get("rev") or 0) for k, it in q["items"].items()
+                   if k not in live}
         new = [i for i in live.values() if i["sent_ts"] is None]
         repeat = [i for i in live.values() if i["sent_ts"] is not None] if first_of_day else []
         items = new + repeat
         if not items:
-            q["items"], q["last_slot"] = live, slot_id
-            _save_queue(q)
+            _commit_flush(slot_id, {}, settled, None)
             return []
+        marks = {i["key"]: int(i.get("rev") or 0) for i in new}
+        _SENDING = True
+    try:
         extra = ""
         if first_of_day and summary_fn:
             try:
@@ -433,11 +465,27 @@ def flush_due(now: datetime | None = None, *, summary_fn=None) -> list[str]:
         except Exception:  # noqa: BLE001 - keep everything; the slot stays open, retried next pass
             _log(title, "default", "digest-failed", [], silent, None, "digest", TOGETHER)
             return []
-        ts = time.time()
-        for i in new:
-            live[i["key"]]["sent_ts"] = ts
-        q["items"] = live  # settled items were dropped above, so the file stays small
-        q["last_slot"] = slot_id
-        _save_queue(q)
+        _commit_flush(slot_id, marks, settled, time.time())
         _log(title, "default", "digest", sent, silent, None, "digest", TOGETHER)
         return sent
+    finally:
+        with _DLOCK:
+            _SENDING = False
+
+
+def _commit_flush(slot_id: str, marks: dict[str, int], settled: dict[str, int],
+                  ts: float | None) -> None:
+    """After a send: mark the items that were in the message (only if unchanged since),
+    drop the ones settled at compose time (only if unchanged), and close the slot."""
+    with _DLOCK:
+        q = _load_queue()
+        for k, rev in settled.items():
+            it = q["items"].get(k)
+            if it is not None and int(it.get("rev") or 0) == rev:
+                del q["items"][k]
+        for k, rev in marks.items():
+            it = q["items"].get(k)
+            if it is not None and it["sent_ts"] is None and int(it.get("rev") or 0) == rev:
+                it["sent_ts"] = ts
+        q["last_slot"] = slot_id
+        _save_queue(q)

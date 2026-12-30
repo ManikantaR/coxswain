@@ -211,8 +211,8 @@ for (y, mo, d, label) in ((2026, 3, 8, "spring forward"), (2026, 11, 1, "fall ba
         notify.notify("t", f"repo-test#{i} dst", kind="ready-to-merge",
                       task_id=f"task-test-dst-{mo}-{i}", key=f"task-test-dst-{mo}-{i}")
         fired += bool(notify.flush_due(at(y, mo, d, h, mi)))
-    check(f"{label}: 08:00, 13:00 and 18:00 each fire once (plus the carried-over slot)",
-          fired == 3 or fired == 4)
+    # fixed: the carried-over 18:00 slot of the day before (07:30), then 08:00, 13:00, 18:00
+    check(f"{label}: each slot fires once, none skipped or doubled", fired == 4)
 uniq = {notify.latest_slot(at(2026, 11, 1, 1, 30))[0],
         notify.latest_slot(datetime(2026, 11, 1, 1, 30, fold=1, tzinfo=ET))[0]}
 check("repeated 01:30 on fall-back maps to a single slot id", len(uniq) == 1)
@@ -235,6 +235,87 @@ import time  # noqa: E402
 
 time.sleep(0.3)  # notify_async runs on a daemon thread
 check("owner-only reason is sent at once", len(SENT) == 1)
+
+# 11. a slow send: the event loop keeps running, the lock is not held while sending, an
+# item replaced meanwhile stays open, and two flushes together send once
+import asyncio  # noqa: E402
+import inspect  # noqa: E402
+import threading  # noqa: E402
+import time as _time  # noqa: E402
+
+import watchdog  # noqa: E402
+
+check("watchdog runs flush_digest off the event loop",
+      "asyncio.to_thread(flush_digest)" in inspect.getsource(watchdog.run))
+
+ENTERED, RELEASE = threading.Event(), threading.Event()
+
+
+def slow_send(title, message, priority, silent, copy_text, out=None):
+    ENTERED.set()
+    RELEASE.wait(10)  # a fake: released by the test, never a real wait
+    SENT.append({"title": title, "message": message, "silent": silent})
+    return ["ntfy"]
+
+
+async def slow_case() -> dict:
+    res: dict = {}
+    loop_ = asyncio.get_running_loop()
+    ticks = [0]
+
+    async def ticker():
+        while not RELEASE.is_set():
+            ticks[0] += 1
+            await asyncio.sleep(0.01)
+
+    tick_task = asyncio.create_task(ticker())
+    first = asyncio.create_task(asyncio.to_thread(notify.flush_due, at(2026, 11, 9, 13, 0)))
+    await loop_.run_in_executor(None, ENTERED.wait, 5)
+    before = ticks[0]
+    await asyncio.sleep(0.1)
+    res["loop_ran"] = ticks[0] > before
+    t0 = _time.monotonic()
+    await asyncio.to_thread(
+        notify.enqueue, "ready-to-merge", "t", "repo-test#20 NEWER", key="task-test-7",
+        task_id="task-test-7", renew=True)  # from another thread, during the send
+    res["enqueue_fast"] = _time.monotonic() - t0 < 1.0
+    res["second_flush"] = await asyncio.to_thread(notify.flush_due, at(2026, 11, 9, 13, 5))
+    RELEASE.set()
+    res["first"] = await first
+    tick_task.cancel()
+    return res
+
+
+reset()
+mk("task-test-7", "pr_ready")
+mk("task-test-8", "pr_ready")
+notify.enqueue("ready-to-merge", "t", "repo-test#20 OLDER", key="task-test-7",
+               task_id="task-test-7")
+notify.enqueue("ready-to-merge", "t", "repo-test#21 Other", key="task-test-8",
+               task_id="task-test-8")
+notify._send = slow_send
+r11 = asyncio.run(slow_case())
+notify._send = fake_send
+check("slow send: the event loop keeps running", r11["loop_ran"])
+check("slow send: enqueue from another thread returns at once", r11["enqueue_fast"])
+check("two flushes together: the second sends nothing", r11["second_flush"] == [])
+check("two flushes together: sent once", r11["first"] == ["ntfy"] and len(SENT) == 1)
+check("the sent message had the older text", "OLDER" in SENT[0]["message"])
+left = [i["line"] for i in notify.pending()]
+check("item replaced during the send is still open", left == ["repo-test#20 NEWER"])
+check("the replaced item goes in the next message",
+      notify.flush_due(at(2026, 11, 9, 18, 0)) == ["ntfy"] and "NEWER" in SENT[-1]["message"])
+check("and then nothing is left", notify.pending() == [])
+reset()
+mk("task-test-9", "pr_ready")
+notify.enqueue("ready-to-merge", "t", "repo-test#22 Retry", key="task-test-9",
+               task_id="task-test-9")
+FAIL_SEND[0] = True
+check("failed send after a slow-path change: nothing sent",
+      notify.flush_due(at(2026, 11, 10, 13, 0)) == [] and not SENT)
+FAIL_SEND[0] = False
+check("failed send is tried again, once",
+      notify.flush_due(at(2026, 11, 10, 13, 5)) == ["ntfy"] and len(SENT) == 1)
 
 print("OK" if not fails else f"{fails} FAILED")
 raise SystemExit(1 if fails else 0)

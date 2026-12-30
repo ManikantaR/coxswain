@@ -415,7 +415,7 @@ def test_sha_fallback_and_retry_on_send_error() -> None:
 
             with _patch(notify, "notify", rec):
                 check("retry flush succeeds", ready_digest.flush(now=110.0) == ["ntfy"])
-            check("retry enqueues one line per PR", len(calls) >= 1)
+            check("retry enqueues one line per PR", len(calls) == 2)
             check(
                 "brief first line used when title absent",
                 "repo-a#31 Brief line one" in "\n".join(c["message"] for c in calls),

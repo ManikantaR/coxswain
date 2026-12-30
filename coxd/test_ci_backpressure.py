@@ -159,17 +159,23 @@ def test_no_payload_is_noop():
     assert cb.refresh(get_ci=lambda: {}, notify_fn=sink) == []
 
 
-def test_alert_passes_through_in_quiet_hours(monkeypatch):
-    """The hold alert goes through notify.notify, which delivers silently in quiet hours."""
-    monkeypatch.setattr(notify, "in_quiet_hours", lambda now=None: True)
+def test_hold_alert_is_board_level_not_sent():
+    """A CI hold/release needs no action: it goes through notify.notify at `board` level,
+    so nothing is sent (quiet hours or not) and the event is only recorded."""
     sent = []
-    monkeypatch.setattr(notify, "_config", lambda: {"ntfy_topic": "t", "ntfy_server": "http://x"})
-    monkeypatch.setattr(notify, "_ntfy", lambda cfg, title, msg, url, prio, copy_text=None:
-                        sent.append((title, msg, prio)))
-    monkeypatch.setattr(notify.store, "log_notify", lambda *a, **k: None)
-    cb.refresh(get_ci=lambda: {"repos": [repo(A, 8, 50)]}, notify_fn=notify.notify,
-               now=lambda: 5.0)
-    assert len(sent) == 1 and sent[0][2] == "min" and "CI queue deep" in sent[0][1]
+    logged = []
+    orig = (notify._config, notify._ntfy, notify.store.log_notify)
+    notify._config = lambda: {"ntfy_topic": "t", "ntfy_server": "http://x"}
+    notify._ntfy = lambda cfg, title, msg, url, prio, copy_text=None: sent.append(
+        (title, msg, prio))
+    notify.store.log_notify = lambda *a, **k: logged.append(k)
+    try:
+        cb.refresh(get_ci=lambda: {"repos": [repo(A, 8, 50)]}, notify_fn=notify.notify,
+                   now=lambda: 5.0)
+    finally:
+        notify._config, notify._ntfy, notify.store.log_notify = orig
+    assert sent == []
+    assert len(logged) == 1 and logged[0].get("level") == "board"
 
 
 def test_hold_text_and_info():

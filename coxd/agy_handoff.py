@@ -805,11 +805,46 @@ def _errors_line(errors: list[tuple[str, str, float]]) -> str:
     return "errors: " + ", ".join(f"{tid} ({reason})" for tid, reason, _ in errors)
 
 
-def _queue_key(msg: str) -> str:
-    """Queue key: one line per distinct agy message, so a later batch is never merged
-    into (or hidden behind) an earlier one that was already sent."""
-    import hashlib
-    return "agy-queue:" + hashlib.sha1(msg.encode()).hexdigest()[:12]  # noqa: S324
+_READY_KEY, _MERGE_KEY = "agy-queue:ready", "agy-queue:merge"
+
+
+def _ready_text(entries: dict[str, dict]) -> str:
+    """The "ready:" lines for a set of {task id: {cmd, unblocked_by}} entries."""
+    groups: dict[str, list[str]] = {}
+    plain: list[str] = []
+    for e in entries.values():
+        gone = e.get("unblocked_by") or []
+        if gone:
+            groups.setdefault(", ".join(gone), []).append(e["cmd"])
+        else:
+            plain.append(e["cmd"])
+    lines = [f"{blocker} merged -> ready: {', '.join(cmds)}" for blocker, cmds in groups.items()]
+    if plain:
+        lines.append(f"ready: {', '.join(plain)}")
+    return "\n".join(lines)
+
+
+def _open_ready_entries(ready_ids: set[str]) -> dict[str, dict]:
+    """Commands in the unsent ready item whose task is still ready (not picked up)."""
+    item = notify.open_item(_READY_KEY)
+    entries = ((item or {}).get("data") or {}).get("entries") or {}
+    return {tid: e for tid, e in entries.items() if tid in ready_ids}
+
+
+def _sync_ready_item(ready_ids: set[str]) -> None:
+    """Drop commands for tasks picked up since they were queued; remove the item when
+    nothing is left to say. The text is rebuilt from what is still ready."""
+    item = notify.open_item(_READY_KEY)
+    if item is None:
+        return
+    entries = _open_ready_entries(ready_ids)
+    old = ((item.get("data") or {}).get("entries")) or {}
+    if not entries:
+        notify.dequeue(_READY_KEY)
+    elif len(entries) != len(old):
+        first = next(iter(entries.values()))["cmd"]
+        notify.enqueue("agy-queue", "coxd · agy queue", _ready_text(entries),
+                       key=_READY_KEY, copy_text=first, data={"entries": entries})
 
 
 def notify_queue(now: float | None = None) -> list[str]:
@@ -921,35 +956,29 @@ def notify_queue(now: float | None = None) -> list[str]:
             del pending_ready[tid]
 
     sent: list[str] = []
+    _sync_ready_item(ready_ids)
 
     if pending_ready:
         oldest_ts = min(e["ts"] for e in pending_ready.values())
         if ts - oldest_ts >= debounce_s:
             to_announce = [r for r in ready_rows if r["id"] in pending_ready]
             if to_announce:
+                # Newest text replaces the older unsent one: keep the older commands that
+                # are still ready, then add this batch (newest copy text comes first).
+                entries = {
+                    r["id"]: {"cmd": r["cmd"],
+                              "unblocked_by": pending_ready[r["id"]].get("unblocked_by") or []}
+                    for r in to_announce
+                }
+                entries = {**_open_ready_entries(ready_ids), **entries}
                 first_cmd = to_announce[0]["cmd"]
-                unblock_groups: dict[str, list[str]] = {}
-                plain_cmds: list[str] = []
-                for r in to_announce:
-                    entry = pending_ready[r["id"]]
-                    gone = entry.get("unblocked_by") or []
-                    if gone:
-                        key = ", ".join(gone)
-                        unblock_groups.setdefault(key, []).append(r["cmd"])
-                    else:
-                        plain_cmds.append(r["cmd"])
-                lines = [
-                    f"{blocker} merged -> ready: {', '.join(cmds)}"
-                    for blocker, cmds in unblock_groups.items()
-                ]
-                if plain_cmds:
-                    lines.append(f"ready: {', '.join(plain_cmds)}")
+                msg = _ready_text(entries)
                 if unlisted_errors:
-                    lines.append(_errors_line(unlisted_errors))
-                msg = "\n".join(lines)
+                    msg += "\n" + _errors_line(unlisted_errors)
                 try:
                     ch = notify.notify("coxd · agy queue", msg, copy_text=first_cmd,
-                                       kind="agy-queue", key=_queue_key(msg))
+                                       kind="agy-queue", key=_READY_KEY, renew=True,
+                                       data={"entries": entries})
                 except Exception as e:  # noqa: BLE001
                     print(f"agy_handoff: notify_queue ready send failed: {type(e).__name__}")
                 else:
@@ -996,6 +1025,7 @@ def notify_queue(now: float | None = None) -> list[str]:
     if not current_sig:
         state["prs_ready_sig"] = []
         pending_merge = None
+        notify.dequeue(_MERGE_KEY)  # nothing left to say about the merge order
     elif current_sig == state["prs_ready_sig"]:
         pending_merge = None
     else:
@@ -1012,7 +1042,7 @@ def notify_queue(now: float | None = None) -> list[str]:
                 merge_msg += "\n" + _errors_line(unlisted_errors)
             try:
                 ch = notify.notify("coxd · agy queue", merge_msg,
-                                   kind="agy-queue", key=_queue_key(merge_msg))
+                                   kind="agy-queue", key=_MERGE_KEY, renew=True)
             except Exception as e:  # noqa: BLE001
                 print(f"agy_handoff: notify_queue merge send failed: {type(e).__name__}")
             else:
