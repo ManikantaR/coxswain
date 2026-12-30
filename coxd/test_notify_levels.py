@@ -6,7 +6,6 @@ fake sender (notify._send replaced), throwaway COXD_HOME, invented ids only.
 from __future__ import annotations
 
 import ast
-import json
 import os
 import sys
 import tempfile
