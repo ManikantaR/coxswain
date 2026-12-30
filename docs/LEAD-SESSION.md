@@ -40,7 +40,7 @@ Each `$COXD_HOME/status/<repo>.md` contains:
   - `Merge level` (latest greenlight tier from active tasks, or `n/a`)
   - `Clean streak` (repo clean-merge count from `store.get_clean_streak`)
 
-`coxd/watchdog.py` also generates a once-daily morning digest (`COXD_DIGEST_AT`, default `07:20` in `COXD_TZ`, tracked via `$COXD_HOME/digest-YYYY-MM-DD`) grouped by repo: Ready to merge, Needs you (with triage next steps), Running, Waiting for usage window, Landed in the last 24 h, Deploys since last digest, Merge-level (`greenlight`) changes since last digest, PII denylist health (when not `ok`), 24 h cost, and month-to-date spend.
+The 08:00 collected message (`COXD_DIGEST_TIMES`, default `08:00,13:00,18:00` in `COXD_TZ`; `COXD_DIGEST_AT` is retired) replaces the old morning summary: it repeats open items and carries the overnight digest (grouped by repo: Needs you with triage next steps, Running, Waiting for usage window, Landed in the last 24 h, Deploys, merge-level changes, PII denylist health, 24 h cost, month-to-date spend). Nothing new since the last message: nothing is sent.
 
 ### 2. Board endpoints and CLI inspection
 

@@ -442,8 +442,7 @@ def sweep(now: float | None = None, window_s: int = DEFAULT_WINDOW_S) -> list[di
             f"Cancel on the board if needed.\n{t['pr_url']}",
             "default",
             task_id=tid,
-            reason="automerge-scheduled",
-        )
+            reason="automerge-scheduled", kind="auto-merge")
         actions.append({"task_id": tid, "action": "scheduled", "sha": head_sha,
                         "deadline": deadline})
 

@@ -249,15 +249,17 @@ def flush(now: float | None = None) -> list[str]:
             str(t.get("id") or ""),
         ),
     )
-    items = [_format_item(t) for t in ordered_tasks]
-    noun = "PR" if len(ordered_tasks) == 1 else "PRs"
-    msg = f"{len(ordered_tasks)} {noun} ready to merge: {', '.join(items)}"
-
+    sent_ch: list[str] = []
     try:
-        ch = notify.notify("coxd · ready to merge", msg)
+        for t in ordered_tasks:  # one line per PR in the next collected message
+            r = notify.notify(
+                "coxd · ready to merge", _format_item(t), task_id=t["id"],
+                kind="ready-to-merge", key=t["id"], renew=True)
+            sent_ch.extend(r if isinstance(r, list) else [])
     except Exception as e:  # noqa: BLE001 - keep pending to retry on next pass
-        print(f"ready_digest: notify failed: {type(e).__name__}")
+        print(f"ready_digest: enqueue failed: {type(e).__name__}")
         return []
+    ch: list[str] = sorted(set(sent_ch))
 
     with _LOCK:
         state = _load_state()

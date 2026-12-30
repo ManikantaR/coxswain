@@ -69,5 +69,5 @@ def maybe_alert(now_local=None) -> bool:
         if old != m:
             old.unlink(missing_ok=True)
     notify.notify_async("coxd · monthly spend alert", banner_text(mtd, limit)
-                        + ". Work continues — this is an alert, not a stop.")
+                        + ". Work continues — this is an alert, not a stop.", kind="monthly-spend")
     return True

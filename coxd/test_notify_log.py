@@ -179,13 +179,14 @@ check(
     rows[-1]["silent"] == 1 and evs_low[-1]["data"]["silent"] is True,
 )
 
-# 5. Unconfigured notify logs nothing
+# 5. Unconfigured notify sends nothing but still logs the event (channels [])
 os.environ.pop("COXD_NTFY_TOPIC", None)
 before_unconf = len(_rows())
 res_unconf = notify.notify("title-unconfigured", "body", task_id="task-test-1", reason="noop")
 check(
-    "unconfigured notify returns [] and logs nothing",
-    res_unconf == [] and len(_rows()) == before_unconf,
+    "unconfigured notify returns [] and logs an unsent event",
+    res_unconf == [] and len(_rows()) == before_unconf + 1
+    and json.loads(_rows()[-1]["channels"]) == [],
 )
 os.environ["COXD_NTFY_TOPIC"] = "test-topic"
 

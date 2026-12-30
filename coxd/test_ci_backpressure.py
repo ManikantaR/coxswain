@@ -159,17 +159,23 @@ def test_no_payload_is_noop():
     assert cb.refresh(get_ci=lambda: {}, notify_fn=sink) == []
 
 
-def test_alert_passes_through_in_quiet_hours(monkeypatch):
-    """The hold alert goes through notify.notify, which delivers silently in quiet hours."""
-    monkeypatch.setattr(notify, "in_quiet_hours", lambda now=None: True)
+def test_hold_alert_is_board_level_not_sent():
+    """A CI hold/release needs no action: it goes through notify.notify at `board` level,
+    so nothing is sent (quiet hours or not) and the event is only recorded."""
     sent = []
-    monkeypatch.setattr(notify, "_config", lambda: {"ntfy_topic": "t", "ntfy_server": "http://x"})
-    monkeypatch.setattr(notify, "_ntfy", lambda cfg, title, msg, url, prio, copy_text=None:
-                        sent.append((title, msg, prio)))
-    monkeypatch.setattr(notify.store, "log_notify", lambda *a, **k: None)
-    cb.refresh(get_ci=lambda: {"repos": [repo(A, 8, 50)]}, notify_fn=notify.notify,
-               now=lambda: 5.0)
-    assert len(sent) == 1 and sent[0][2] == "min" and "CI queue deep" in sent[0][1]
+    logged = []
+    orig = (notify._config, notify._ntfy, notify.store.log_notify)
+    notify._config = lambda: {"ntfy_topic": "t", "ntfy_server": "http://x"}
+    notify._ntfy = lambda cfg, title, msg, url, prio, copy_text=None: sent.append(
+        (title, msg, prio))
+    notify.store.log_notify = lambda *a, **k: logged.append(k)
+    try:
+        cb.refresh(get_ci=lambda: {"repos": [repo(A, 8, 50)]}, notify_fn=notify.notify,
+                   now=lambda: 5.0)
+    finally:
+        notify._config, notify._ntfy, notify.store.log_notify = orig
+    assert sent == []
+    assert len(logged) == 1 and logged[0].get("level") == "board"
 
 
 def test_hold_text_and_info():
@@ -202,3 +208,14 @@ def test_non_github_repo_lookup_is_cached(monkeypatch):
     for _ in range(3):
         assert cb.is_held("/srv/not-github") is False
     assert calls == ["/srv/not-github"]
+
+
+def test_second_long_hold_is_reported_again():
+    """Each long hold (after a release) asks to be re-queued, so it is reported once more."""
+    sink = Sink()
+    for start in (1000.0, 100000.0):
+        run([repo(A, 8, 50)], sink, t=start)  # enters the hold
+        run([repo(A, 8, 50)], sink, t=start + cb.LONG_HOLD_S + 60)  # still held, over 2 h
+        run([repo(A, 0, 0)], sink, t=start + cb.LONG_HOLD_S + 120)  # released
+    long = [c for c in sink.calls if c[3].get("kind") == "ci-hold-long"]
+    assert len(long) == 2 and all(c[3].get("renew") is True for c in long)

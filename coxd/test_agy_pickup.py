@@ -64,7 +64,7 @@ git(repo, "push", "origin", "main")
 git(root, "clone", str(origin), str(human))
 
 pings: list = []
-notify.notify_async = lambda title, msg, priority="default": pings.append((title, msg))
+notify.notify_async = lambda title, msg, priority="default", **kw: pings.append((title, msg))
 registry.save("widgets", {"agy_send_enabled": True})  # today's paths; default is off
 ci_triage.repo_slug = lambda p: None  # no CI watch
 n = [0]

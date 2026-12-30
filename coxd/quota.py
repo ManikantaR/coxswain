@@ -110,8 +110,7 @@ def park(task_id: str, reset_at: float, stage: str) -> float:
     notify.notify_async(
         "coxd · paused for usage limit",
         f"{count} {noun} parked — resume ~{when}, no action needed",
-        priority="low",
-    )
+        priority="low", kind="usage-limit")
     return resume_at
 
 

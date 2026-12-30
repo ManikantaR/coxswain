@@ -124,6 +124,9 @@ def reset() -> None:
         _SLUGS.clear()
 
 
+LONG_HOLD_S = 2 * 3600  # a hold longer than this is worth a line in the next digest
+
+
 # --- refresh ---------------------------------------------------------------
 
 def _repo_cfg(repo: dict) -> dict | None:
@@ -174,6 +177,7 @@ def refresh(get_ci: Callable[[], dict] | None = None,
         return []
     ts = float(now())
     alerts: list[tuple[str, dict, bool]] = []
+    long_holds: list[tuple[str, dict]] = []
     with _LOCK:
         state = _load()
         for repo in repos_list:
@@ -196,6 +200,12 @@ def refresh(get_ci: Callable[[], dict] | None = None,
                      "since": (prev.get("since") if was and nowheld else
                                ts if nowheld else None),
                      "seen": ts}
+            if nowheld and was and prev.get("long_notified"):
+                entry["long_notified"] = True
+            elif (nowheld and entry["since"] is not None
+                  and ts - float(entry["since"]) > LONG_HOLD_S):
+                entry["long_notified"] = True  # once per hold: it needs a person now
+                long_holds.append((slug, entry))
             state[slug] = entry
             if nowheld != was:
                 alerts.append((slug, entry, nowheld))
@@ -206,13 +216,22 @@ def refresh(get_ci: Callable[[], dict] | None = None,
                 notify_fn(f"coxd · CI hold on {slug}",
                           f"{hold_text(entry['queued'], entry['oldest_min'])} — "
                           "no new tasks or PRs until it drains",
-                          "default", reason="ci-hold")
+                          "default", reason="ci-hold", kind="ci-hold")
             else:
                 notify_fn(f"coxd · CI hold released on {slug}",
                           f"CI queue drained ({entry['queued']} queued, oldest "
                           f"{entry['oldest_min']} min) — resuming",
-                          "default", reason="ci-hold-release")
+                          "default", reason="ci-hold-release", kind="ci-hold-release")
         except Exception:  # noqa: BLE001 - an alert failure must not break the loop
+            pass
+    for slug, entry in long_holds:  # waits for the next collected message
+        try:
+            notify_fn(f"coxd · CI hold on {slug}",
+                      f"CI on {slug} has been held for over 2 hours "
+                      f"({hold_text(entry['queued'], entry['oldest_min'])}) — look at the runners",
+                      "default", reason="ci-hold-long", kind="ci-hold-long",
+                      key=f"ci-hold:{slug}", renew=True)
+        except Exception:  # noqa: BLE001
             pass
     return [s for s, _, _ in alerts]
 

@@ -139,7 +139,8 @@ def _plan_ev(files: list[str], *, rnd: int = 1, ts: float = 10.0) -> dict:
 def _recorder():
     calls: list[dict] = []
 
-    def _rec(title: str, message: str, priority: str = "default", copy_text: str | None = None):
+    def _rec(title: str, message: str, priority: str = "default", copy_text: str | None = None,
+             **kw):
         calls.append({
             "title": title,
             "message": message,
@@ -347,10 +348,11 @@ def test_merge_order_and_message() -> None:
 
 
 def test_quiet_hours_uses_min_priority() -> None:
-    # A window centred on the current hour, so the test does not depend on the time of day.
-    _h = notify.local_now().hour
+    # A window around the fake 08:00 slot the flush runs at, so the test does not depend on
+    # the time of day.
     with _fresh_home(), _env(
-        COXD_QUIET=f"{(_h - 1) % 24:02d}:00-{(_h + 1) % 24:02d}:59",
+        COXD_QUIET="07:00-09:00",
+        COXD_TZ="America/New_York",
         COXD_NTFY_TOPIC="test-topic",
         COXD_TG_TOKEN="bot-token",
         COXD_TG_CHAT="99999",
@@ -372,7 +374,12 @@ def test_quiet_hours_uses_min_priority() -> None:
             _patch(notify, "_telegram", fake_tg),
             _patch(agy_handoff, "queue_inputs", lambda: ([t], evs, {}, {})),
         ):
-            sent = agy_handoff.notify_queue(now=100.0)
+            queued = agy_handoff.notify_queue(now=100.0)
+            check("agy queue is collected, not sent at once", queued == [] and not ntfy_calls)
+            from datetime import datetime
+            from zoneinfo import ZoneInfo
+            sent = notify.flush_due(
+                datetime(2026, 11, 2, 8, 0, tzinfo=ZoneInfo("America/New_York")))
 
         check("both channels fired in quiet hours", sent == ["ntfy", "telegram"])
         check(
@@ -406,7 +413,11 @@ def test_ntfy_copy_action_and_telegram() -> None:
             _patch(urllib.request, "urlopen", fake_urlopen),
             _patch(agy_handoff, "queue_inputs", lambda: ([t], evs, {}, {})),
         ):
-            sent = agy_handoff.notify_queue(now=100.0)
+            agy_handoff.notify_queue(now=100.0)
+            from datetime import datetime
+            from zoneinfo import ZoneInfo
+            sent = notify.flush_due(
+                datetime(2026, 11, 2, 8, 0, tzinfo=ZoneInfo("America/New_York")))
 
         expected_cmd = "agy-next task-test-c --model gemini-4-neon-high"
         check("ntfy and telegram sent", sent == ["ntfy", "telegram"] and len(reqs) == 2)
@@ -589,6 +600,56 @@ def test_send_exception_does_not_mark_announced() -> None:
             check("subsequent call retries and succeeds", out2 == ["ntfy"] and len(calls) == 1)
 
 
+def _agy_items() -> list[dict]:
+    return [i for i in notify.pending() if i["key"].startswith("agy-queue:")]
+
+
+def test_newest_merge_order_replaces_older_and_ready_drops_picked_up() -> None:
+    with _fresh_home(), _env(COXD_AGY_PING_DEBOUNCE_S="0"):
+        def pr(n: int):
+            return _task(f"task-pr-{n}", issue=n, state="pr_ready",
+                         pr_url=f"https://github.com/acme/widgets/pull/{n}", created=float(n))
+
+        evs = {f"task-pr-{n}": [_plan_ev([f"f{n}.py"])] for n in (41, 42, 43)}
+        snap = [([pr(41), pr(42)], evs, {}, {})]
+        with _patch(agy_handoff, "queue_inputs", lambda: snap[0]):
+            agy_handoff.notify_queue(now=100.0)
+            snap[0] = ([pr(41), pr(42), pr(43)], evs, {}, {})
+            agy_handoff.notify_queue(now=101.0)
+            snap[0] = ([pr(41), pr(43)], evs, {}, {})
+            agy_handoff.notify_queue(now=102.0)
+            items = _agy_items()
+            check("one merge-order item after two changes", len(items) == 1)
+            _t, body, _c = notify.compose(items)
+            check("only the newest merge order is in the message",
+                  "2 PRs ready to merge, in this order: #41, #43" in body
+                  and "#42" not in body and "3 PRs" not in body)
+            snap[0] = ([], {}, {}, {})
+            agy_handoff.notify_queue(now=103.0)
+            check("nothing left to say removes the merge-order item", _agy_items() == [])
+
+            # a ready command whose task was picked up before the message is not in it
+            a = _task("task-test-a", issue=10)
+            b = _task("task-test-b", issue=11)
+            evs2 = {"task-test-a": [_plan_ev(["a.py"])], "task-test-b": [_plan_ev(["b.py"])]}
+            snap[0] = ([a, b], evs2, {}, {})
+            agy_handoff.notify_queue(now=200.0)
+            _t, body, copy = notify.compose(_agy_items())
+            check("both ready commands queued", "task-test-a" in body and "task-test-b" in body)
+            picked = {**a, "state": "running"}
+            snap[0] = ([picked, b], evs2, {}, {})
+            agy_handoff.notify_queue(now=201.0)
+            items = _agy_items()
+            _t, body, copy = notify.compose(items)
+            check("picked-up task's command is not in the message",
+                  "task-test-a" not in body and "task-test-b" in body)
+            check("copy text is the newest, still-ready command",
+                  copy is not None and "task-test-a" not in copy)
+            snap[0] = ([picked, {**b, "state": "running"}], evs2, {}, {})
+            agy_handoff.notify_queue(now=202.0)
+            check("all picked up: the ready item is removed", _agy_items() == [])
+
+
 if __name__ == "__main__":
     for test_fn in (
         test_unchanged_state_sends_once,
@@ -601,6 +662,7 @@ if __name__ == "__main__":
         test_regression_old_pings_removed_claude_preserved,
         test_corrupt_state_file_does_not_raise,
         test_send_exception_does_not_mark_announced,
+        test_newest_merge_order_replaces_older_and_ready_drops_picked_up,
     ):
         test_fn()
     print("FAILED" if fails else "all passed")

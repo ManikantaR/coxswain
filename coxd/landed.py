@@ -33,20 +33,19 @@ import worktree
 
 
 def _notify_async(title: str, message: str, priority: str = "default", *,
-                  task_id: str | None = None, reason: str | None = None) -> None:
+                  task_id: str | None = None, reason: str | None = None,
+                  kind: str | None = None) -> None:
     fn = notify.notify_async
+    wanted = {"task_id": task_id, "reason": reason, "kind": kind}
     try:
         params = inspect.signature(fn).parameters
-        accepts_meta = (
-            "task_id" in params
-            or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
-        )
+        if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            kw = wanted
+        else:  # an older/fake sender: pass only what it accepts
+            kw = {k: v for k, v in wanted.items() if k in params}
     except (TypeError, ValueError):
-        accepts_meta = True
-    if accepts_meta:
-        fn(title, message, priority, task_id=task_id, reason=reason)
-    else:
-        fn(title, message, priority)
+        kw = wanted
+    fn(title, message, priority, **kw)
 
 
 _ISSUE_URL_RE = re.compile(r"github\.com/([\w.-]+/[\w.-]+)/issues/(\d+)")
@@ -313,8 +312,7 @@ def _record_streak(t: dict, slug: str) -> None:
                 f"{t['repo']}: returned to manual after non-clean merge ({why}).",
                 "high",
                 task_id=t["id"],
-                reason="auto-merge-demoted",
-            )
+                reason="auto-merge-demoted", kind="auto-merge-demoted")
         _maybe_propose_auto(t["repo"])
     except Exception:  # noqa: BLE001 - bookkeeping must never block cleanup
         pass
@@ -329,7 +327,7 @@ def _maybe_propose_auto(repo: str) -> None:
         notify.notify_async(
             "coxd: auto-merge proposed",
             f"{repo}: {registry.AUTO_MERGE_STREAK} clean merges in a row — "
-            "open the board and tap 'Approve auto-merge' to enable.", "default")
+            "open the board and tap 'Approve auto-merge' to enable.", "default", kind="auto-merge")
 
 
 def _close_issue_if_open(brief: str, repo_slug: str, pr_url: str) -> None:
@@ -543,7 +541,7 @@ def _health_gate(t: dict, slug: str, dep: dict, sha: str) -> dict | None:
         _notify_async("coxd: deploy UNHEALTHY, rollback HELD",
                       f"{slug}: {sha[:7]} never became healthy; not rolling back "
                       f"automatically ({why}) — production may be down, fix by hand",
-                      "high", task_id=t["id"], reason="deploy-rollback-held")
+                      "high", task_id=t["id"], reason="deploy-rollback-held", kind="deploy-failed")
         return {"error": f"deploy unhealthy; automatic rollback held ({why})"}
     try:
         rrc, rout = _stream_rollback(t["id"], t["repo"], DEFAULT_ROLLBACK_TIMEOUT_S)
@@ -558,7 +556,7 @@ def _health_gate(t: dict, slug: str, dep: dict, sha: str) -> dict | None:
         _notify_async("coxd: deploy FAILED, rollback FAILED",
                       f"{slug}: {sha[:7]} never became healthy and the rollback failed "
                       "(rc=%s) — production may be down" % rrc, "high",
-                      task_id=t["id"], reason="deploy-rollback-failed")
+                      task_id=t["id"], reason="deploy-rollback-failed", kind="deploy-failed")
         return {"error": f"deploy unhealthy and rollback failed (rc={rrc})", "detail": err}
     recovered = _poll_health(url, to_s, every_s)
     store.append_event(t["id"], "deploy-rolled-back",
@@ -568,7 +566,7 @@ def _health_gate(t: dict, slug: str, dep: dict, sha: str) -> dict | None:
                   f"{slug}: {sha[:7]} never became healthy — the previous image was "
                   "restarted and " + ("is healthy again" if recovered else
                                       "is STILL UNHEALTHY — production may be down"),
-                  "high", task_id=t["id"], reason="deploy-rolled-back")
+                  "high", task_id=t["id"], reason="deploy-rolled-back", kind="deploy-failed")
     return {"error": "deploy-rolled-back", "recovered": recovered}
 
 
@@ -607,7 +605,7 @@ def run_deploy(t: dict, slug: str, *, manual: bool = False, sha: str | None = No
     if bad:
         store.append_event(t["id"], "deploy-skipped", {"reason": bad})
         _notify_async("coxd: deploy skipped", f"{slug}: {bad}", "high",
-                      task_id=t["id"], reason="deploy-skipped")
+                      task_id=t["id"], reason="deploy-skipped", kind="deploy-failed")
         return {"error": bad}
     branch = dep.get("branch", "main")
     sha = (sha or _branch_head(slug, branch) or "").lower()
@@ -616,7 +614,7 @@ def run_deploy(t: dict, slug: str, *, manual: bool = False, sha: str | None = No
                            {"reason": f"could not resolve the commit to deploy ({branch})"})
         _notify_async("coxd: deploy skipped",
                       f"{slug}: could not resolve the commit to deploy", "high",
-                      task_id=t["id"], reason="deploy-skipped")
+                      task_id=t["id"], reason="deploy-skipped", kind="deploy-failed")
         return {"error": "could not resolve the commit to deploy"}
     if not manual and _recently_deployed(t["repo"], sha):
         store.append_event(t["id"], "deploy-coalesced",
@@ -626,7 +624,7 @@ def run_deploy(t: dict, slug: str, *, manual: bool = False, sha: str | None = No
         store.append_event(t["id"], "deploy-skipped", {"reason": f"{branch} CI is red"})
         _notify_async("coxd: deploy skipped",
                       f"{slug}: {branch} CI is red — not deploying", "high",
-                      task_id=t["id"], reason="deploy-skipped")
+                      task_id=t["id"], reason="deploy-skipped", kind="deploy-failed")
         return {"error": f"{branch} CI is red — not deploying"}
     store.append_event(t["id"], "deploy-start",
                        {"command": dep["command"], "manual": manual, "sha": sha})
@@ -647,7 +645,7 @@ def run_deploy(t: dict, slug: str, *, manual: bool = False, sha: str | None = No
         _notify_async("coxd: deploy NOT started",
                       f"{slug}: a deploy is already running on the deployer — "
                       "check it (a hung job blocks later deploys)", "high",
-                      task_id=t["id"], reason="deploy-already-running")
+                      task_id=t["id"], reason="deploy-already-running", kind="deploy-failed")
         return {"error": "a deploy for this repo is already running on the deployer"}
     if rc == 0:
         checked = dep.get("health_url") is not None
@@ -663,13 +661,13 @@ def run_deploy(t: dict, slug: str, *, manual: bool = False, sha: str | None = No
         _notify_async("coxd: deployed",
                       f"{slug}: deployed {sha[:7]} (source verified"
                       f"{', healthy' if checked else ''})", "default",
-                      task_id=t["id"], reason="deployed")
+                      task_id=t["id"], reason="deployed", kind="deployed")
         return {"ok": True}
     err = out[-400:]
     store.append_event(t["id"], "deploy-failed", {"rc": rc, "err": err})
     _notify_async("coxd: deploy FAILED",
                   f"{slug}: deploy rc={rc} — check the board", "high",
-                  task_id=t["id"], reason="deploy-failed")
+                  task_id=t["id"], reason="deploy-failed", kind="deploy-failed")
     return {"error": f"deploy failed (rc={rc})", "detail": err}
 
 
@@ -677,7 +675,7 @@ def _hold(t: dict, slug: str, reason: str, prio: str = "default") -> None:
     store.append_event(t["id"], "deploy-held", {"reason": reason})
     _notify_async("coxd: deploy held",
                   f"{slug}: merged, auto-deploy held ({reason}) — deploy by hand",
-                  prio, task_id=t["id"], reason="deploy-held")
+                  prio, task_id=t["id"], reason="deploy-held", kind="deploy-failed")
 
 
 def _maybe_deploy(t: dict, slug: str) -> None:
@@ -750,7 +748,7 @@ def _deploy_bg(t: dict, slug: str, *, manual: bool, sha: str | None = None) -> b
                                      {"rc": -1, "err": f"coxd error: {e!r}"[-400:]})
                 _notify_async("coxd: deploy FAILED",
                               f"{slug}: coxd error — {e!r}"[:200], "high",
-                              task_id=tid, reason="deploy-failed")
+                              task_id=tid, reason="deploy-failed", kind="deploy-failed")
             except Exception:
                 pass
         finally:
@@ -815,7 +813,7 @@ def check_reverts() -> None:
             _notify_async(
                 "coxd: revert detected — auto-merge off",
                 f"{t['repo']}: PR #{pr_number} was reverted; merge level reset to manual.",
-                "high", task_id=t["id"], reason="revert-detected")
+                "high", task_id=t["id"], reason="revert-detected", kind="revert-detected")
         except Exception as e:  # noqa: BLE001 - one bad task must not block the rest
             print(f"revert check failed for {t.get('id')}: {e}")
 

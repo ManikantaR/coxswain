@@ -21,7 +21,7 @@ import watchdog  # noqa: E402
 
 fails = 0
 sent: list[tuple] = []
-notify.notify_async = lambda title, msg, priority="default": sent.append((title, msg))
+notify.notify_async = lambda title, msg, priority="default", **kw: sent.append((title, msg))
 
 
 def check(name: str, cond: bool) -> None:
@@ -71,14 +71,23 @@ check("beta needs-you under beta",
 check("deploy + tier shown", "Deploys since last digest: 1" in g and "g1 → GREEN" in g)
 check("old events excluded", "Deploys since" not in watchdog.summary_text(since=time.time() + 60))
 
-# morning summary: not before 07:20, once per day
+# the 08:00 collected message replaces the morning summary: nothing new -> nothing sent,
+# a queued item goes out once at the slot and the summary body rides along
+import notify  # noqa: E402
+
+notify._send = lambda title, message, priority, silent, copy_text, out=None: (
+    sent.append((title, message)) or ["ntfy"])
+store.create_task("m1", "alpha-app", "brief", "/tmp/wt")
+store.set_state("m1", "pr_ready")
+notify.enqueue("ready-to-merge", "t", "alpha PR #1", key="m1", task_id="m1")
 sent.clear()
-send = watchdog.maybe_send_morning_summary
-check("07:10 → not yet", not send(datetime(2026, 11, 2, 7, 10, tzinfo=ET)))
-check("07:21 → sent", send(datetime(2026, 11, 2, 7, 21, tzinfo=ET)))
-check("12:00 same day → not again", not send(datetime(2026, 11, 2, 12, 0, tzinfo=ET)))
-check("next day → sent", send(datetime(2026, 11, 3, 7, 25, tzinfo=ET)))
-check("two summaries total", len([s for s in sent if "morning" in s[0]]) == 2)
+flush = watchdog.flush_digest
+check("18:00 slot sends it", flush(datetime(2026, 11, 1, 18, 0, tzinfo=ET)) == ["ntfy"])
+check("07:10 → nothing new", not flush(datetime(2026, 11, 2, 7, 10, tzinfo=ET)))
+check("08:01 → sent", flush(datetime(2026, 11, 2, 8, 1, tzinfo=ET)) == ["ntfy"])
+check("summary body carried", "Overnight" in sent[-1][1] and "alpha PR #1" in sent[-1][1])
+check("13:00 nothing new → nothing", not flush(datetime(2026, 11, 2, 13, 0, tzinfo=ET)))
+check("next 08:00 repeats the open item", flush(datetime(2026, 11, 3, 8, 0, tzinfo=ET)) == ["ntfy"])
 
 print("OK" if not fails else f"{fails} FAILED")
 raise SystemExit(1 if fails else 0)

@@ -192,20 +192,19 @@ def grade_task(t: dict, landed_ts: float) -> tuple[str, str]:
 
 
 def _notify_async(title: str, message: str, priority: str = "default", *,
-                  task_id: str | None = None, reason: str | None = None) -> None:
+                  task_id: str | None = None, reason: str | None = None,
+                  kind: str | None = None) -> None:
     fn = notify.notify_async
+    wanted = {"task_id": task_id, "reason": reason, "kind": kind}
     try:
         params = inspect.signature(fn).parameters
-        accepts_meta = (
-            "task_id" in params
-            or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
-        )
+        if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            kw = wanted
+        else:  # an older/fake sender: pass only what it accepts
+            kw = {k: v for k, v in wanted.items() if k in params}
     except (TypeError, ValueError):
-        accepts_meta = True
-    if accepts_meta:
-        fn(title, message, priority, task_id=task_id, reason=reason)
-    else:
-        fn(title, message, priority)
+        kw = wanted
+    fn(title, message, priority, **kw)
 
 
 def sweep(now: float | None = None) -> int:
@@ -235,7 +234,7 @@ def sweep(now: float | None = None) -> int:
                         f"coxd: landed PR graded {grade}",
                         f"{t['repo']}: PR #{_pr_number(t['pr_url'])} - {reason}; "
                         "clean streak reset.", "default",
-                        task_id=t["id"], reason=f"post-grade-{grade}")
+                        task_id=t["id"], reason=f"post-grade-{grade}", kind="post-grade")
         except GhError as e:
             print(f"post-landing grade skipped for {t.get('id')}: {e}")
         except Exception as e:  # noqa: BLE001 - one bad task must not block the rest

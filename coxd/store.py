@@ -216,7 +216,8 @@ def _setup(c: sqlite3.Connection, p: Path) -> sqlite3.Connection:
             task_id TEXT, ts REAL, delta REAL);
         CREATE TABLE IF NOT EXISTS notify_log(
             ts REAL, task_id TEXT, title TEXT, priority TEXT,
-            reason TEXT, channels TEXT, silent INTEGER);
+            reason TEXT, channels TEXT, silent INTEGER,
+            kind TEXT, level TEXT);
         CREATE TABLE IF NOT EXISTS health_events(
             ts REAL, kind TEXT, detail TEXT);
         CREATE INDEX IF NOT EXISTS health_ts ON health_events(ts);
@@ -239,13 +240,33 @@ def _setup(c: sqlite3.Connection, p: Path) -> sqlite3.Connection:
                      ("post_grade", "TEXT"), ("post_grade_reason", "TEXT"),
                      ("post_graded_at", "REAL"), ("run_only", "INTEGER DEFAULT 0")):
         if col not in have:
-            c.execute(f"ALTER TABLE tasks ADD COLUMN {col} {ddl}")
+            try:
+                c.execute(f"ALTER TABLE tasks ADD COLUMN {col} {ddl}")
+            except sqlite3.OperationalError as e:  # another process added it first
+                if "duplicate column" not in str(e):
+                    raise
+    have_nl = {r[1] for r in c.execute("PRAGMA table_info(notify_log)")}
+    for col in ("kind", "level"):  # idempotent: only adds what an older db lacks
+        if col not in have_nl:
+            try:
+                c.execute(f"ALTER TABLE notify_log ADD COLUMN {col} TEXT")
+            except sqlite3.OperationalError as e:  # another process added it first
+                if "duplicate column" not in str(e):
+                    raise
     have_sugg = {r[1] for r in c.execute("PRAGMA table_info(rule_suggestions)")}
     if "session_id" not in have_sugg:
-        c.execute("ALTER TABLE rule_suggestions ADD COLUMN session_id TEXT")
+        try:
+            c.execute("ALTER TABLE rule_suggestions ADD COLUMN session_id TEXT")
+        except sqlite3.OperationalError as e:  # another process added it first
+            if "duplicate column" not in str(e):
+                raise
     have_streaks = {r[1] for r in c.execute("PRAGMA table_info(repo_streaks)")}
     if "best_streak" not in have_streaks:
-        c.execute("ALTER TABLE repo_streaks ADD COLUMN best_streak INTEGER NOT NULL DEFAULT 0")
+        try:
+            c.execute("ALTER TABLE repo_streaks ADD COLUMN best_streak INTEGER NOT NULL DEFAULT 0")
+        except sqlite3.OperationalError as e:  # another process added it first
+            if "duplicate column" not in str(e):
+                raise
     backfill_ledger(c)
     backfill_best_streaks(c)
     try:
@@ -965,8 +986,10 @@ def append_event(task_id: str, kind: str, data: dict | None = None) -> None:
 
 
 def log_notify(title: str, priority: str, reason: str | None, channels: list[str],
-               silent: bool, task_id: str | None = None) -> None:
-    """Record a notification send attempt (metadata only — never message body or copy_text).
+               silent: bool, task_id: str | None = None,
+               kind: str | None = None, level: str | None = None) -> None:
+    """Record every notification event with its level (also `board` and queued
+    `together` ones, which have no channels) — metadata only — never message body or copy_text).
     When task_id is set, also appends a `notify-sent` event on that task."""
     ch = list(channels)
     is_silent = bool(silent)
@@ -974,12 +997,12 @@ def log_notify(title: str, priority: str, reason: str | None, channels: list[str
     def _insert() -> None:
         with _conn() as c:
             c.execute(
-                "INSERT INTO notify_log(ts,task_id,title,priority,reason,channels,silent) "
-                "VALUES(?,?,?,?,?,?,?)",
+                "INSERT INTO notify_log(ts,task_id,title,priority,reason,channels,silent,"
+                "kind,level) VALUES(?,?,?,?,?,?,?,?,?)",
                 (time.time(), task_id, title, priority, reason, json.dumps(ch),
-                 1 if is_silent else 0),
+                 1 if is_silent else 0, kind, level),
             )
-            if task_id:  # same transaction: a replay can never double the notify_log row
+            if task_id and ch:  # a real send only (not a queued/board record); same txn
                 _insert_event(c, task_id, "notify-sent", {
                     "title": title, "priority": priority, "reason": reason,
                     "channels": ch, "silent": is_silent})
@@ -989,15 +1012,28 @@ def log_notify(title: str, priority: str, reason: str | None, channels: list[str
 
 @_retry_reads
 def notify_counts(days: float = 7, now: float | None = None) -> list[dict]:
-    """Counts of logged notifications by title over the last `days` days."""
+    """Counts of notifications really sent (at least one channel fired), by title,
+    over the last `days` days. Queued and `board` events are logged but not counted."""
     cutoff = (time.time() if now is None else now) - days * 86400
     with _conn() as c:
         rows = c.execute(
-            "SELECT title, COUNT(*) n FROM notify_log WHERE ts >= ? "
+            "SELECT title, COUNT(*) n FROM notify_log WHERE ts >= ? AND channels != '[]' "
             "GROUP BY title ORDER BY n DESC, title",
             (cutoff,),
         ).fetchall()
     return [{"title": r["title"], "n": int(r["n"])} for r in rows]
+
+
+@_retry_reads
+def notify_level_counts(days: float = 7, now: float | None = None) -> dict[str, int]:
+    """Every logged notification event by level (now/together/board), sent or not —
+    for measuring alert volume."""
+    cutoff = (time.time() if now is None else now) - days * 86400
+    with _conn() as c:
+        rows = c.execute(
+            "SELECT COALESCE(level,'now') lv, COUNT(*) n FROM notify_log WHERE ts >= ? "
+            "GROUP BY lv", (cutoff,)).fetchall()
+    return {r["lv"]: int(r["n"]) for r in rows}
 
 
 @_retry_reads

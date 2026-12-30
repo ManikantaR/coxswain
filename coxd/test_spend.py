@@ -19,7 +19,7 @@ import store  # noqa: E402
 
 fails = 0
 sent: list[tuple] = []
-notify.notify_async = lambda title, msg, priority="default": sent.append((title, msg))
+notify.notify_async = lambda title, msg, priority="default", **kw: sent.append((title, msg))
 
 
 def check(name: str, cond: bool) -> None:
