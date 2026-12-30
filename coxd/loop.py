@@ -1124,9 +1124,9 @@ def _record_failure_text(task_id: str, text: str | None) -> None:
     the alert layer can recognise an expired login (see triage.is_login_failure)."""
     text = (text or "").strip()
     if text:
-        try:
-            store.append_event(task_id, "error", {"error": text[:500]})
-        except Exception:  # best effort: never mask the real failure
+        try:  # never mask the real failure; a locked db defers it (replayed each tick)
+            store.write_or_defer(store.append_event, task_id, "error", {"error": text[:500]})
+        except Exception:  # noqa: BLE001
             pass
 
 
