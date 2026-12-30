@@ -240,7 +240,11 @@ def _setup(c: sqlite3.Connection, p: Path) -> sqlite3.Connection:
                      ("post_grade", "TEXT"), ("post_grade_reason", "TEXT"),
                      ("post_graded_at", "REAL"), ("run_only", "INTEGER DEFAULT 0")):
         if col not in have:
-            c.execute(f"ALTER TABLE tasks ADD COLUMN {col} {ddl}")
+            try:
+                c.execute(f"ALTER TABLE tasks ADD COLUMN {col} {ddl}")
+            except sqlite3.OperationalError as e:  # another process added it first
+                if "duplicate column" not in str(e):
+                    raise
     have_nl = {r[1] for r in c.execute("PRAGMA table_info(notify_log)")}
     for col in ("kind", "level"):  # idempotent: only adds what an older db lacks
         if col not in have_nl:
@@ -251,10 +255,18 @@ def _setup(c: sqlite3.Connection, p: Path) -> sqlite3.Connection:
                     raise
     have_sugg = {r[1] for r in c.execute("PRAGMA table_info(rule_suggestions)")}
     if "session_id" not in have_sugg:
-        c.execute("ALTER TABLE rule_suggestions ADD COLUMN session_id TEXT")
+        try:
+            c.execute("ALTER TABLE rule_suggestions ADD COLUMN session_id TEXT")
+        except sqlite3.OperationalError as e:  # another process added it first
+            if "duplicate column" not in str(e):
+                raise
     have_streaks = {r[1] for r in c.execute("PRAGMA table_info(repo_streaks)")}
     if "best_streak" not in have_streaks:
-        c.execute("ALTER TABLE repo_streaks ADD COLUMN best_streak INTEGER NOT NULL DEFAULT 0")
+        try:
+            c.execute("ALTER TABLE repo_streaks ADD COLUMN best_streak INTEGER NOT NULL DEFAULT 0")
+        except sqlite3.OperationalError as e:  # another process added it first
+            if "duplicate column" not in str(e):
+                raise
     backfill_ledger(c)
     backfill_best_streaks(c)
     try:
