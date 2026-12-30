@@ -689,6 +689,53 @@ def test_review_cap_card_text() -> None:
             _restore_home(prev)
 
 
+def _prim_html(task: dict, pr_num: str | None = None) -> str | None:
+    node = shutil.which("node")
+    if not node:
+        return None
+    m = re.search(r"^function primHtml\(.*$", board._HTML, re.M)
+    assert m is not None, "primHtml"
+    js = (
+        "const esc=s=>String(s);"
+        "const num=x=>typeof x==='number';"
+        "const amFmt=()=>'';\n"
+        + m.group(0)
+        + "\nconsole.log(JSON.stringify(primHtml("
+        + json.dumps(task)
+        + ", "
+        + json.dumps(pr_num)
+        + ")));"
+    )
+    res = subprocess.run([node, "-e", js], capture_output=True, text=True, timeout=30)
+    assert res.returncode == 0, res.stderr
+    return json.loads(res.stdout)
+
+
+def test_pbtn_hidden_rule_in_css() -> None:
+    html = board._HTML
+    rule = ".pbtn[hidden]{display:none}"
+    base = ".pbtn{display:inline-flex"
+    assert rule in html
+    assert base in html
+    assert html.index(rule) > html.index(base)
+
+
+def test_primhtml_needs_human_note_hidden_and_send_note() -> None:
+    out = _prim_html({"id": "task-test-nh", "state": "needs_human", "archived": False}, None)
+    if out is None:
+        return
+    assert "<input class=rsnote hidden" in out
+    assert 'class="rsgo pbtn" hidden>Send note</button>' in out
+    assert ">Go<" not in out
+
+
+def test_no_bare_go_button_text() -> None:
+    html = board._HTML
+    texts = [t.strip() for t in re.findall(r"<button[^>]*>([^<]*)</button>", html)]
+    assert "Go" not in texts
+    assert "rsgo hidden>Send note</button>" in html
+
+
 if __name__ == "__main__":
     for _name, _fn in sorted(globals().items()):
         if _name.startswith("test_") and callable(_fn):
