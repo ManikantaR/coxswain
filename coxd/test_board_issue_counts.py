@@ -97,7 +97,15 @@ def test_list_group_order_links_and_waiting():
     assert "waits for #2" in out
     assert "size small" in out and "no size label" in out
     assert 'target=_blank rel="noopener noreferrer"' in out
-    assert "48h00m old" in out
+    assert "2d old" in out
+
+
+def test_dur_switches_to_days_at_48h():
+    out = _run(
+        "console.log(JSON.stringify([dur(45),dur(3540),dur(9*3600+7*60),"
+        "dur(48*3600-1),dur(48*3600),dur(384*3600+49*60),dur('x')]));"
+    )
+    assert out == ["45s", "59m", "9h07m", "47h59m", "2d", "16d", ""]
 
 
 def test_non_github_url_not_linked():
