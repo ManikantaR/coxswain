@@ -14,7 +14,7 @@ def _stub(tmp_path, body):
     """Replace the stub agy with one that records each call, then runs body."""
     marker = tmp_path / "agy_calls.log"
     agy = tmp_path / "bin" / "agy"
-    agy.write_text(f'#!/bin/sh\necho call >> "{marker}"\n{body}')
+    agy.write_text(f'#!/bin/sh\n[ "$1" = usage ] && exit 2\necho call >> "{marker}"\n{body}')
     agy.chmod(0o755)
     return marker
 
