@@ -150,6 +150,23 @@ Once per confirmed publish, `agy-next` scans the saved stream (`$tmp/agy.out`) f
   `$COXD_HOME/agy-prices.json`; if the file is missing or malformed, `coxd` falls back to the
   built-in defaults.
 
+### Board limits reporting
+
+After a run has ended (published, declined, or no changes, including a rate-limited stop),
+`agy-next` runs `agy usage` exactly once with a 20 second limit (no run started means no call).
+It takes only the two `Gemini Models` rows (`Weekly` and `Five Hour Limit Remaining`) and sends
+them with the same address and headers as the usage post to `POST /api/agy-limits`:
+
+```json
+{"five_hour": {"left_pct": 92, "resets_at": 1893000000.0},
+ "weekly": {"left_pct": 95, "resets_at": null}}
+```
+
+`resets_at` is the date column read as this computer's local time (epoch seconds), or `null`
+while a limit is untouched and the date is missing. An old `agy` without `usage`, a time-out,
+changed text, a missing row or an unreachable board gives at most one short warning line on
+stderr and never changes the exit code.
+
 ## Sandbox and safety
 
 agy runs with `--sandbox` (terminal restrictions) by default; `--no-sandbox` turns it off

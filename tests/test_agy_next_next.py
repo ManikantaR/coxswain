@@ -26,7 +26,7 @@ def _setup_next(tmp_path, agy_body, queue_fn, plans=None, queue_status=200):
     # Wrap agy so every invocation appends a line to agy_calls.log
     orig_agy = (bin_ / "agy").read_text()
     (bin_ / "agy").write_text(
-        f'#!/bin/sh\nprintf "call\\n" >> "{agy_marker}"\n'
+        f'#!/bin/sh\n[ "$1" = usage ] && exit 2\nprintf "call\\n" >> "{agy_marker}"\n'
         + orig_agy.replace("#!/bin/sh\n", "", 1)
     )
     (bin_ / "agy").chmod(0o755)

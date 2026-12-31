@@ -33,7 +33,9 @@ def setup(tmp_path, agy_body):
         "base_sha": base, "round": 2, "plan_md": "do it"}))
     bin_ = tmp_path / "bin"
     bin_.mkdir()
-    (bin_ / "agy").write_text("#!/bin/sh\n" + agy_body)
+    # `agy usage` (limits post) is not part of the run: a fake that does not handle it fails it.
+    guard = "" if "= usage" in agy_body else '[ "$1" = usage ] && exit 2\n'
+    (bin_ / "agy").write_text("#!/bin/sh\n" + guard + agy_body)
     (bin_ / "agy").chmod(0o755)
     env.update(PATH=f"{bin_}:{os.environ['PATH']}", COXD_URL=f"file://{tmp_path}/web",
                AGY_REPO_ROOT=str(root), AGY_NEXT_LOG=str(tmp_path / "log/agy.log"),

@@ -941,6 +941,52 @@ print(json.dumps({
     || echo "agy-next: warning: could not post usage to board" >&2
 }
 
+limits_done=0
+post_limits() { # once per run, after agy ended: send the Gemini quota rows to the board; never changes the exit code
+  [ "$limits_done" -eq 0 ] || return 0
+  limits_done=1
+  local lim_to=() payload
+  command -v timeout >/dev/null 2>&1 && lim_to=(timeout -k 2 "${AGY_USAGE_TIMEOUT:-20}")
+  if ! ${lim_to[@]+"${lim_to[@]}"} agy usage </dev/null >"$tmp/limits.txt" 2>/dev/null; then
+    echo "agy-next: warning: could not read agy limits" >&2
+    return 0
+  fi
+  if ! payload=$(python3 -I -c '
+import json, re, sys, time
+text = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", open(sys.argv[1], errors="replace").read())
+pat = re.compile(r"^\s*Gemini Models\s+(Weekly|Five Hour) Limit Remaining\s+(\d+(?:\.\d+)?)%"
+                 r"(?:\s+(\d{4}-\d\d-\d\d \d\d:\d\d)(?:\s+\S+)?)?\s*$")
+found = {}
+for line in text.splitlines():
+    m = pat.match(line)
+    if not m:
+        continue
+    key = "weekly" if m.group(1) == "Weekly" else "five_hour"
+    if key in found:
+        sys.exit(1)
+    pct = float(m.group(2))
+    if pct > 100:
+        sys.exit(1)
+    ra = None
+    if m.group(3):
+        ra = float(time.mktime(time.strptime(m.group(3), "%Y-%m-%d %H:%M")))
+        if ra <= 0:
+            sys.exit(1)
+    found[key] = {"left_pct": pct, "resets_at": ra}
+if set(found) != {"weekly", "five_hour"}:
+    sys.exit(1)
+print(json.dumps({"five_hour": found["five_hour"], "weekly": found["weekly"]}))' "$tmp/limits.txt" 2>/dev/null) \
+     || [ -z "$payload" ]; then
+    echo "agy-next: warning: could not read agy limits" >&2
+    return 0
+  fi
+  printf '%s' "$payload" \
+    | curl -m 5 --connect-timeout 3 -s -f -X POST -H 'Content-Type: application/json' \
+        --data-binary @- -o /dev/null "${COXD_URL%/}/api/agy-limits" >/dev/null 2>&1 \
+    || echo "agy-next: warning: could not post agy limits" >&2
+  return 0
+}
+
 run_t0=$SECONDS
 started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 set +e
@@ -1028,6 +1074,7 @@ check_rate_limit
 
 if git diff --quiet "$pre"..HEAD && [ -z "$(git status --porcelain)" ]; then
   final_status "no changes"
+  post_limits
   echo "agy made no changes: agy finished but changed no files; the task stays waiting_agy. Re-run, or resume it in coxd with a note."
   exit 1
 fi
@@ -1055,6 +1102,7 @@ case $ans in
   y|Y|yes|YES)
     git push origin "$branch"
     post_usage
+    post_limits
     ;;
-  *) echo "not published"; exit 1 ;;
+  *) echo "not published"; post_limits; exit 1 ;;
 esac
