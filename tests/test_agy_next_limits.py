@@ -3,7 +3,6 @@ import calendar
 import time
 
 import pytest
-
 from test_agy_next import run, setup, sh
 from test_agy_next_status import STEP, fake_board
 
