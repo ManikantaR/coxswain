@@ -7,6 +7,7 @@ set -euo pipefail
 usage() {
   echo "usage: agy-next <task_id> [--model <agy-model-id>] [--no-sandbox] [--force]   (model: --model, else \$AGY_MODEL, else the queue's suggestion (Hydrogen/Neon up to high), else gemini-4-neon-high; list: agy models)" >&2
   echo "       agy-next --next [--no-sandbox]" >&2
+  echo "       agy-next --batch <id> [<id> [<id>]]   (1 to 3 named tasks, one question; no other options)" >&2
   echo "       agy-next --prune [--dry-run]" >&2
   exit 2
 }
@@ -14,6 +15,8 @@ usage() {
 prune=0
 dry=0
 next=0
+batch=0
+batch_ids=()
 force=0  # --force: run even if the task is no longer waiting_agy
 sandbox=1  # agy --sandbox (terminal restrictions) unless --no-sandbox
 tid=""
@@ -26,6 +29,30 @@ if [ "$1" = "--prune" ]; then
       *) usage ;;
     esac
   done
+elif [ "$1" = "--batch" ]; then
+  batch=1
+  shift
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --force) echo "agy-next: --force is refused with --batch" >&2; exit 2 ;;
+      --no-sandbox) echo "agy-next: --no-sandbox is refused with --batch" >&2; exit 2 ;;
+      -*) usage ;;
+    esac
+    case $1 in
+      ''|*[!A-Za-z0-9._-]*|.*) echo "agy-next: invalid task id" >&2; exit 2 ;;
+    esac
+    for _b in ${batch_ids[@]+"${batch_ids[@]}"}; do
+      [ "$_b" != "$1" ] || { echo "agy-next: task id '$1' is given twice" >&2; exit 2; }
+    done
+    batch_ids+=("$1")
+    shift
+  done
+  [ "${#batch_ids[@]}" -ge 1 ] || usage
+  if [ "${#batch_ids[@]}" -gt 3 ]; then
+    # Fixed limit: AGY_NEXT_MAX does not apply to --batch.
+    echo "agy-next: --batch takes at most 3 task ids (got ${#batch_ids[@]}); nothing was run" >&2
+    exit 2
+  fi
 elif [ "$1" = "--next" ]; then
   next=1
   shift
@@ -521,6 +548,9 @@ PY
       echo "agy-next: agy reported a rate limit / quota; stopping the session. Wait before trying again." >&2
       exit 3
     fi
+    if [ "$rc" -eq 4 ]; then
+      exit 4 # access refused: the child already said so; never offer to go on
+    fi
     if [ "$rc" -ne 0 ]; then
       echo "agy-next: stopped (task $chosen_id exited with status $rc)" >&2
       exit "$rc"
@@ -542,9 +572,226 @@ PY
   done
 }
 
+# --batch: up to three named tasks, one question, each run as a plain single-task child.
+# Nothing here picks tasks; only the ids given on the command line are run, in that order.
+batch_sent="" batch_stopped="" batch_why="" batch_rest="" batch_cur=""
+batch_summary() {
+  local line="agy-next batch: sent: ${batch_sent:-none}"
+  if [ -n "$batch_stopped" ]; then
+    line="$line; stopped: $batch_stopped ($batch_why); not started: ${batch_rest:-none}"
+  fi
+  echo "$line"
+}
+batch_state() { # <id>: print the board state of the task; fails if the board cannot be read
+  curl -fsS -m 15 --connect-timeout 5 "${COXD_URL%/}/api/tasks" -o "$tmp/board.json" </dev/null 2>/dev/null || return 1
+  python3 -I - "$tmp/board.json" "$1" <<'PY' 2>/dev/null
+import json, re, sys
+data = json.load(open(sys.argv[1]))
+tasks = data.get("tasks") if isinstance(data, dict) else data
+state = ""
+for t in tasks if isinstance(tasks, list) else []:
+    if isinstance(t, dict) and t.get("id") == sys.argv[2]:
+        v = t.get("state")
+        state = v if isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,40}", v) else "unknown"
+        break
+print(state or "missing")
+PY
+}
+batch_round() { # <id>: print the round of the task's plan; fails if it cannot be read
+  curl -fsS -m 15 --connect-timeout 5 "${COXD_URL%/}/api/task/$1/plan" -o "$tmp/plan-now.json" </dev/null 2>/dev/null || return 1
+  python3 -I - "$tmp/plan-now.json" <<'PY' 2>/dev/null
+import json, sys
+r = json.load(open(sys.argv[1])).get("round")
+if isinstance(r, str) and r.isdigit():
+    r = int(r)
+if not isinstance(r, int) or isinstance(r, bool):
+    r = 1
+print(r)
+PY
+}
+run_batch() {
+  trap 'exit 130' INT TERM
+  # AGY_NEXT_COUNTDOWN_SECS is for tests only: it can only shorten the 90 second wait.
+  local secs_cfg=${AGY_NEXT_COUNTDOWN_SECS:-90}
+  case $secs_cfg in
+    ''|*[!0-9]*) echo "agy-next: AGY_NEXT_COUNTDOWN_SECS must be a non-negative integer" >&2; exit 2 ;;
+  esac
+  [ "$secs_cfg" -le 90 ] || secs_cfg=90
+
+  local rl_file="$tmp/rate-limit" n=${#batch_ids[@]} id i=0 ans rc secs st k rnd_now
+  local ids=() models=() displays=() line m
+
+  check_global_lock
+  if ! curl -fsS -m 15 --connect-timeout 5 "${COXD_URL%/}/api/tasks" -o "$tmp/board.json" </dev/null 2>/dev/null \
+    || ! curl -fsS -m 15 --connect-timeout 5 "${COXD_URL%/}/api/agy/queue" -o "$tmp/queue.json" </dev/null 2>/dev/null; then
+    echo "agy-next: board unreachable (${COXD_URL%/}); nothing was run" >&2
+    exit 1
+  fi
+  for id in "${batch_ids[@]}"; do
+    if ! curl -fsS -m 15 --connect-timeout 5 "${COXD_URL%/}/api/task/$id/plan" -o "$tmp/plan-$i.json" </dev/null 2>/dev/null; then
+      echo "agy-next: could not fetch the plan for $id from the board; nothing was run" >&2
+      exit 1
+    fi
+    i=$((i + 1))
+  done
+  if ! python3 -I - "$tmp" "${AGY_MODEL:-}" "gemini-4-neon-high" "${batch_ids[@]}" > "$tmp/batch.txt" <<'PY'
+import json, re, sys
+
+tmp, env_model, default_model, ids = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
+# Same rule as a single run: $AGY_MODEL wins; else the queue's model only if it is
+# Hydrogen/Neon low..high; else the default.
+queue_ok = re.compile(r"gemini-4-(hydrogen|neon)-(low|medium|high)")
+
+def clean(s):
+    return " ".join("".join(c if c.isprintable() else " " for c in str(s or "")).split())
+
+def fail(msg):
+    print("agy-next: " + msg + "; nothing was run", file=sys.stderr)
+    sys.exit(1)
+
+try:
+    data = json.load(open(tmp + "/board.json"))
+    tasks = data.get("tasks") if isinstance(data, dict) else data
+    if not isinstance(tasks, list):
+        raise ValueError
+except Exception:
+    fail("invalid task list from board")
+try:
+    q = json.load(open(tmp + "/queue.json"))
+    rows = q.get("queue") if isinstance(q, dict) else q
+    if not isinstance(rows, list):
+        raise ValueError
+except Exception:
+    fail("invalid queue response from board")
+
+for i, tid in enumerate(ids):
+    row = next((t for t in tasks if isinstance(t, dict) and t.get("id") == tid), None)
+    if row is None:
+        fail("task %s is not on the board" % tid)
+    st = row.get("state")
+    if st != "waiting_agy":
+        fail("task %s is not waiting_agy (state: %s)" % (tid, clean(st)[:40] or "unknown"))
+    try:
+        rnd = json.load(open("%s/plan-%d.json" % (tmp, i))).get("round")
+    except Exception:
+        fail("invalid plan for %s" % tid)
+    if isinstance(rnd, str) and rnd.isdigit():
+        rnd = int(rnd)
+    if not isinstance(rnd, int) or isinstance(rnd, bool):
+        rnd = 1
+    if rnd > 1:
+        fail("task %s is on round %d: fix rounds are not sent to agy" % (tid, rnd))
+    qr = next((r for r in rows if isinstance(r, dict) and str(r.get("id") or "") == tid), None) or {}
+    iss = qr.get("issue")
+    label = "#%s" % clean(iss) if iss is not None else tid
+    files = qr.get("files")
+    nfiles = str(len(files)) if isinstance(files, list) else "?"
+    m = env_model
+    if not m:
+        qm = str(qr.get("model") or "")
+        m = qm if queue_ok.fullmatch(qm) else default_model
+    print("%s|%s|%s %s · %s files · %s" % (tid, m, label, clean(qr.get("title")), nfiles, m))
+PY
+  then
+    exit 1
+  fi
+  while IFS='|' read -r id m line; do
+    ids+=("$id"); models+=("$m"); displays+=("$line")
+  done < "$tmp/batch.txt"
+  [ "${#ids[@]}" -eq "$n" ] || { echo "agy-next: internal error: preflight returned ${#ids[@]} of $n tasks" >&2; exit 1; }
+
+  for line in "${displays[@]}"; do echo "$line"; done
+  if [ ! -t 0 ]; then
+    echo "agy-next: --batch asks for its answer on a terminal; stdin is not one, nothing was run" >&2
+    exit 2
+  fi
+  printf 'Run these %s and send each to coxd for review? [y/N] ' "$n"
+  read -r ans || ans=n
+  case $ans in
+    y|Y|yes|YES) ;;
+    *) echo "stopped"; exit 0 ;;
+  esac
+
+  trap 'batch_stopped="${batch_cur:-?}"; batch_why="interrupted; worktree and changes kept"; batch_summary; exit 130' INT TERM
+  for ((k = 0; k < n; k++)); do
+    id=${ids[$k]}
+    batch_cur=$id
+    # batch_rest: the ids after the current one
+    batch_rest=""
+    for ((i = k + 1; i < n; i++)); do batch_rest="${batch_rest:+$batch_rest, }${ids[$i]}"; done
+
+    if [ "$k" -gt 0 ]; then
+      secs=$secs_cfg
+      while [ "$secs" -gt 0 ]; do
+        printf '\rWaiting %2ds before next task (Ctrl-C to stop)... ' "$secs"
+        sleep 1 </dev/null
+        secs=$((secs - 1))
+      done
+      printf '\r%*s\r' 60 ""
+    fi
+
+    st=$(batch_state "$id") || st="unreachable"
+    if [ "$st" != "waiting_agy" ]; then
+      batch_stopped=$id
+      if [ "$st" = "unreachable" ]; then batch_why="board unreachable"; else batch_why="no longer waiting_agy (state: $st)"; fi
+      batch_summary
+      exit 1
+    fi
+
+    rnd_now=$(batch_round "$id") || rnd_now="unreachable"
+    if [ "$rnd_now" = "unreachable" ]; then
+      batch_stopped=$id batch_why="board unreachable"
+      batch_summary
+      exit 1
+    elif [ "$rnd_now" -gt 1 ]; then
+      batch_stopped=$id batch_why="now on round $rnd_now: fix rounds are not sent to agy"
+      batch_summary
+      exit 1
+    fi
+
+    rm -f "$rl_file"
+    set +e
+    AGY_NEXT_PARENT_PID=$$ AGY_NEXT_BATCH=1 AGY_NEXT_RL_FILE="$rl_file" "$0" "$id" --model "${models[$k]}"
+    rc=$?
+    set -e
+
+    if [ -e "$rl_file" ]; then
+      batch_stopped=$id batch_why="usage limit reported"
+      echo "agy-next: agy reported a rate limit / quota; stopping the batch. Wait before trying again." >&2
+      batch_summary
+      exit 3
+    fi
+    if [ "$rc" -eq 4 ]; then
+      batch_stopped=$id batch_why="agy refused access"
+      batch_summary
+      exit 4
+    fi
+    if [ "$rc" -ne 0 ]; then
+      batch_stopped=$id batch_why="failed, status $rc; worktree and changes kept"
+      batch_summary
+      exit 1
+    fi
+    batch_sent="${batch_sent:+$batch_sent, }$id"
+  done
+  batch_cur=""
+  echo "agy-next batch: sent: all $n ($batch_sent)"
+  exit 0
+}
+
 if [ "$next" = 1 ]; then
   run_next
   exit 0
+fi
+if [ "$batch" = 1 ]; then
+  run_batch
+  exit $?
+fi
+
+# Started by --batch (and only then: the variable must name our real parent): the parent has
+# already checked waiting_agy and asked once, and this run publishes without asking again.
+batch_child=0
+if [ "${AGY_NEXT_BATCH:-}" = 1 ] && [ -n "${AGY_NEXT_PARENT_PID:-}" ] && [ "${AGY_NEXT_PARENT_PID}" = "$PPID" ]; then
+  batch_child=1
 fi
 
 trap 'exit 130' INT TERM
@@ -635,7 +882,9 @@ git -C "$main" fetch --quiet origin
 # 1. The board is authoritative. 2. If it is unreachable (or does not know the task), look for
 # this round's commit on the remote handoff branch that is newer than waiting_since.
 # --force skips both checks.
-if [ "$force" = 1 ]; then
+if [ "$batch_child" = 1 ]; then
+  :  # the --batch parent checked just before starting this task
+elif [ "$force" = 1 ]; then
   echo "agy-next: --force, skipping waiting_agy check" >&2
 else
   board_state="" board_ws="" board_sha="" board_ts=""
@@ -1074,6 +1323,96 @@ if matched:
 PY
 }
 
+# Refused access: only stderr and error events are read, never the model's own text or the
+# changed files. A usage limit (429/quota) wins over this. Exit 0 = refused.
+check_refused() {
+  python3 -I - "$tmp/agy.out" "$tmp/agy.err" <<'PY'
+import json, re, sys
+
+out_path, err_path = sys.argv[1:3]
+pat = re.compile(r"\b401\b|\b403\b|permission denied|terms of service", re.IGNORECASE)
+# "suspended" / "disabled" count only on a line that also speaks of an account, access,
+# user, project or permission; alone they are usually a harmless warning.
+weak = re.compile(r"suspended|disabled", re.IGNORECASE)
+ctx = re.compile(r"account|access|user|project|permission", re.IGNORECASE)
+rl = re.compile(r"\b429\b|quota|rate[ _-]limit", re.IGNORECASE)
+
+def is_error_event(ev):
+    if not isinstance(ev, dict):
+        return False
+    if "error" in ev and ev["error"]:
+        return True
+    if ev.get("type") == "error" or ev.get("event") == "error":
+        return True
+    if (ev.get("type") == "result" or ev.get("event") == "result") and ev.get("is_error"):
+        return True
+    return False
+
+texts = []
+try:
+    with open(err_path, errors="replace") as f:
+        texts += f.read().splitlines()
+except OSError:
+    pass
+try:
+    with open(out_path, errors="replace") as f:
+        for line in f:
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            if is_error_event(ev):
+                texts.append(line)
+except OSError:
+    pass
+if any(rl.search(t) for t in texts):
+    sys.exit(1)
+sys.exit(0 if any(pat.search(t) or (weak.search(t) and ctx.search(t)) for t in texts) else 1)
+PY
+}
+
+# Batch child only: the stream must end in a successful result with no error event.
+# Prints the reason and exits 0 when the run is NOT good.
+stream_problem() {
+  python3 -I - "$tmp/agy.out" <<'PY'
+import json, sys
+
+def is_error_event(ev):
+    if "error" in ev and ev["error"]:
+        return True
+    if ev.get("type") == "error" or ev.get("event") == "error":
+        return True
+    if (ev.get("type") == "result" or ev.get("event") == "result") and ev.get("is_error"):
+        return True
+    return False
+
+last = None
+try:
+    with open(sys.argv[1], errors="replace") as f:
+        for line in f:
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            if is_error_event(ev):
+                print("the stream has an error event")
+                sys.exit(0)
+            if ev.get("type") == "result" or ev.get("event") == "result":
+                last = ev
+except OSError:
+    pass
+if last is None:
+    print("the stream has no final successful result")
+    sys.exit(0)
+if last.get("subtype") not in (None, "success"):
+    print("the final result is not a success")
+    sys.exit(0)
+sys.exit(1)
+PY
+}
+
 sbx=(--settings "$tmp/session.json"); [ "$sandbox" = 1 ] && sbx+=(--sandbox)
 echo "agy-next: sandbox $([ "$sandbox" = 1 ] && echo on || echo OFF)"
 : > "$tmp/agy.err"
@@ -1089,6 +1428,32 @@ ended=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 [ "$agy_rc" -eq 0 ] || echo "agy-next: agy exited with status $agy_rc" >&2
 check_rate_limit
 
+# Refused access (401/403/suspended/...): never offer to publish, keep the worktree as it is.
+if { [ -z "${AGY_NEXT_RL_FILE:-}" ] || [ ! -e "$AGY_NEXT_RL_FILE" ]; } && check_refused; then
+  final_status "access refused"
+  echo "agy refused access. Do not run it again until you have checked your account." >&2
+  exit 4
+fi
+
+if [ "$batch_child" = 1 ]; then
+  # Strict gates: stop before committing or publishing anything.
+  if [ -n "${AGY_NEXT_RL_FILE:-}" ] && [ -e "$AGY_NEXT_RL_FILE" ]; then
+    final_status "usage limit"
+    echo "agy-next: usage limit reported; nothing published for $tid (worktree and changes kept in $wt)" >&2
+    exit 3
+  fi
+  if [ "$agy_rc" -ne 0 ]; then
+    final_status "agy failed"
+    echo "agy-next: agy exited with status $agy_rc; nothing published for $tid (worktree and changes kept in $wt)" >&2
+    exit 1
+  fi
+  if why=$(stream_problem); then
+    final_status "agy failed"
+    echo "agy-next: $why; nothing published for $tid (worktree and changes kept in $wt)" >&2
+    exit 1
+  fi
+fi
+
 if git diff --quiet "$pre"..HEAD && [ -z "$(git status --porcelain)" ]; then
   final_status "no changes"
   post_limits
@@ -1100,7 +1465,7 @@ if [ -n "$(git status --porcelain)" ]; then
   git add -A
   git commit -q -m "agy: $tid round $round"
 fi
-git diff --stat "$base"..HEAD
+git --no-pager diff --stat "$base"..HEAD
 final_status "finished, publishing"
 
 tokens=$(cat "$tmp/usage.json" 2>/dev/null || true)
@@ -1112,6 +1477,17 @@ import json, sys
 t, r, m, tok, s, e = sys.argv[1:7]
 print(json.dumps({"task_id": t, "round": int(r), "model": m, "tokens": json.loads(tok), "started": s, "ended": e}))' \
   "$tid" "$round" "$model" "$tokens" "$started" "$ended" >> "$LOG"
+
+if [ "$batch_child" = 1 ]; then
+  # The batch's one question was already answered; only this task's branch goes out.
+  if ! git push origin "$branch"; then
+    echo "agy-next: push failed for $branch; worktree and changes kept in $wt" >&2
+    exit 1
+  fi
+  post_usage
+  post_limits
+  exit 0
+fi
 
 printf 'Publish %s to origin? [y/N] ' "$branch"
 read -r ans || ans=n

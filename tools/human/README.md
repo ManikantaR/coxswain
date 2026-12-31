@@ -42,7 +42,8 @@ branch `coxd-agy/<task_id>` is pushed to origin. Token usage is printed and appe
 for PR merge detection when pruning).
 
 Env overrides: `AGY_REPO_ROOT` (default `~/repo`), `AGY_NEXT_LOG`, `AGY_NEXT_PRUNE=0` (disables
-auto-prune on normal runs), `AGY_NEXT_MAX` (session task cap for `--next`, default `3`, hard cap `5`).
+auto-prune on normal runs), `AGY_NEXT_MAX` (session task cap for `--next`, default `3`, hard cap `5`; it does not apply to
+`--batch`, whose limit of 3 is fixed).
 
 ### Session queue driver (`--next`)
 
@@ -65,6 +66,59 @@ agy, it refuses to run (exit 2) inside Claude Code or any AI tool (see "Human-on
 5. Tracks the number of published tasks against `AGY_NEXT_MAX` (default `3`, hard-capped at `5`;
    values `< 1` or non-numeric exit `2`). When the limit is reached, it stops; otherwise it runs
    a 90-second countdown (`Ctrl-C` to stop) before re-fetching the queue.
+
+### Batch (`--batch`)
+
+`agy-next --batch <task-id> [<task-id> [<task-id>]]` runs up to three tasks you name, one after
+another, after **one** `y`. Start it yourself in a plain terminal; like every mode that runs agy
+it refuses (exit `2`) inside an AI coding tool. No option picks tasks for you: only the ids
+given are run, in that order.
+
+1. **Refused before anything runs (exit `2`):** no id, more than three ids (`AGY_NEXT_MAX` does
+   not raise this), a repeated id, an invalid id, `--force`, `--no-sandbox`, or any other option.
+2. **Preflight:** every id must be `waiting_agy` on the board and on round 1 (fix rounds are not
+   sent to agy). If one is not, or the board cannot be reached, it says which and runs nothing
+   (exit `1`).
+3. **One question:** one line per task (issue, title, number of files, model), then
+   `Run these N and send each to coxd for review? [y/N]`. The answer must come from a terminal:
+   with no terminal on stdin it refuses (exit `2`), so nothing can pipe in a `y`.
+4. **Run:** each task runs as `--next` runs it (foreground, sandbox on, session-only permissions,
+   global lock), with a 90 second countdown between tasks (`Ctrl-C` stops). Just before each
+   task it checks again that the task is still `waiting_agy` and still on round 1; if not, it stops.
+5. **Publish:** after a good run the task is published without asking again, and only to its own
+   `coxd-agy/<task-id>` branch.
+
+The batch stops at once, publishes nothing for that task and does not start the next one when:
+
+- agy ends with any non-zero exit status or hits its time limit, **even if files were changed**;
+- the stream has no final successful result, or has an error event;
+- nothing was changed;
+- a usage limit is reported (exit `3`);
+- access is refused (exit `4`, see below);
+- the push fails.
+
+A stopped task keeps its worktree and its changes. The last line says which tasks were sent,
+which one stopped and why, and which were not started, for example
+`agy-next batch: sent: a; stopped: b (failed, status 1; worktree and changes kept); not started: c`.
+
+| Exit | Meaning |
+|------|---------|
+| `0`   | all tasks sent, or you answered no (nothing ran) |
+| `1`   | refused by the board check (not `waiting_agy`, round 2+, board unreachable), or a task stopped: failure, no change, push failed, left `waiting_agy` |
+| `2`   | refused before running: bad arguments, `--force`, `--no-sandbox`, no terminal, AI tool |
+| `3`   | usage limit reported |
+| `4`   | access refused |
+| `130` | `Ctrl-C` |
+
+**Access refused (also for `--next` and single runs).** If agy's stderr or an error event in its
+stream contains `401`, `403`, `permission denied` or `terms of service` (or `suspended` /
+`disabled` on a line that also mentions an account, access, user, project or permission), agy-next prints `agy refused access. Do not run it again until you have
+checked your account.`, exits `4`, and does not offer to publish (the worktree is left as it is).
+Like the usage-limit check it reads only stderr and error events, never the model's own text or
+your files. A usage limit (exit `3`) wins if both appear.
+
+`AGY_NEXT_COUNTDOWN_SECS` shortens the countdown between tasks. **It is for tests only**: never
+set it in your shell profile. Values above 90 are ignored (90 is used).
 
 ### Human-only: never started by an AI tool, scheduler or loop
 
@@ -193,8 +247,11 @@ arrays rather than replacing them).
 
 ## Google consumer-plan rules
 
-Antigravity on a consumer plan is for interactive use by you. Run it yourself, in the
-foreground, from your own login. Do not automate it, schedule it, or wire it to coxd.
+The terms now permit running the unmodified Antigravity CLI in headless mode from scripts.
+But accounts have still been suspended without a stated cause, so be careful: keep batches
+small (`--batch` takes at most 3 tasks) and keep every run person-started, in the foreground,
+from your own login. coxd, timers, cron and schedulers must still never start agy-next.
+If agy-next exits `4` (access refused), do not run it again until you have checked your account.
 
 In the Antigravity app, turn **Enable Telemetry** off (Settings) before using it on
 private repos.
