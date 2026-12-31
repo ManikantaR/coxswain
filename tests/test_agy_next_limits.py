@@ -1,4 +1,4 @@
-"""agy-next posts the Gemini quota rows of `agy usage` once per run, never changing the exit code."""
+"""agy-next posts the Gemini quota rows of `agy usage` once per run; exit code unchanged."""
 import calendar
 import time
 
