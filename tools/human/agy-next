@@ -622,11 +622,13 @@ run_batch() {
     fi
     i=$((i + 1))
   done
-  if ! python3 -I - "$tmp" "${AGY_MODEL:-gemini-4-neon-high}" "${batch_ids[@]}" > "$tmp/batch.txt" <<'PY'
+  if ! python3 -I - "$tmp" "${AGY_MODEL:-}" "gemini-4-neon-high" "${batch_ids[@]}" > "$tmp/batch.txt" <<'PY'
 import json, re, sys
 
-tmp, default_model, ids = sys.argv[1], sys.argv[2], sys.argv[3:]
-valid_id = re.compile(r"^[A-Za-z0-9._-]+$")
+tmp, env_model, default_model, ids = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
+# Same rule as a single run: $AGY_MODEL wins; else the queue's model only if it is
+# Hydrogen/Neon low..high; else the default.
+queue_ok = re.compile(r"gemini-4-(hydrogen|neon)-(low|medium|high)")
 
 def clean(s):
     return " ".join("".join(c if c.isprintable() else " " for c in str(s or "")).split())
@@ -672,9 +674,10 @@ for i, tid in enumerate(ids):
     label = "#%s" % clean(iss) if iss is not None else tid
     files = qr.get("files")
     nfiles = str(len(files)) if isinstance(files, list) else "?"
-    m = str(qr.get("model") or "")
-    if not m or not valid_id.match(m):
-        m = default_model
+    m = env_model
+    if not m:
+        qm = str(qr.get("model") or "")
+        m = qm if queue_ok.fullmatch(qm) else default_model
     print("%s|%s|%s %s · %s files · %s" % (tid, m, label, clean(qr.get("title")), nfiles, m))
 PY
   then
