@@ -41,7 +41,7 @@ def _run(script: str):
         "const esc=s=>String(s==null?'':s).replace(/[&<>\"]/g,c=>({'&':'&amp;','<':'&lt;',"
         "'>':'&gt;','\"':'&quot;'}[c]));\n"
         "const num=v=>typeof v==='number'&&isFinite(v)&&v>=0;\n"
-        "const ciOpenSet=new Set();\n"
+        "const ciOpenSet=new Set();const ciCancelState={};let ciLast=null;\n"
         "const _cibody={innerHTML:''};\n"
         "const document={getElementById:id=>id==='cibody'?_cibody:null};\n"
     )
@@ -59,6 +59,11 @@ def _run(script: str):
         "ciOnlyDetails",
         "ciAge",
         "heavyTestsHtml",
+        "ciCancelOk",
+        "ciCancelKey",
+        "ciCancelBtn",
+        "ciCancelConfirm",
+        "ciCancelPrune",
     )
     prog = prelude + "\n".join(_fn(n) for n in single_fns) + "\n" + _render_ci_fn() + "\n" + script
     with tempfile.TemporaryDirectory() as d:

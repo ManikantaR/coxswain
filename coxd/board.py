@@ -1575,6 +1575,19 @@ async def api_ci(_: Request) -> JSONResponse:
     return JSONResponse({**payload, "heavy_tests": heavy} if heavy else payload)
 
 
+async def api_ci_cancel_run(req: Request) -> JSONResponse:
+    """Cancel one waiting GitHub run. Owner/Origin/Host guarded by _GuardMiddleware (POST)."""
+    import ci_view
+    try:
+        body = await req.json()
+    except Exception:  # noqa: BLE001
+        body = None
+    if not isinstance(body, dict):
+        return JSONResponse({"error": "Invalid request."}, status_code=400)
+    code, out = await asyncio.to_thread(ci_view.cancel_run, body.get("slug"), body.get("run_id"))
+    return JSONResponse(out, status_code=code)
+
+
 async def api_issue_counts(_: Request) -> JSONResponse:
     """Cached open-issue counts per repo (read-only; the browser never calls GitHub)."""
     return JSONResponse(await asyncio.to_thread(issue_counts.payload))
@@ -1943,6 +1956,7 @@ app = Starlette(middleware=[Middleware(_TimingMiddleware), Middleware(_GuardMidd
     Route("/api/task/{tid}/events", api_events),
     Route("/api/repos", api_repos),
     Route("/api/ci", api_ci),
+    Route("/api/ci/cancel-run", api_ci_cancel_run, methods=["POST"]),
     Route("/api/health", api_health),
     Route("/api/issues", api_issues),
     Route("/api/issue-counts", api_issue_counts),
@@ -2044,7 +2058,7 @@ textarea{resize:vertical}.drow{display:flex;gap:8px}.drow input{flex:1}#dgo.go{b
 #foff{background:#b3261e;color:#fff;font-weight:600;text-align:center;padding:6px;letter-spacing:.05em}#foff[hidden]{display:none}
 #fspend{background:#b8860b;color:#fff;font-weight:600;text-align:center;padding:6px}#fspend[hidden]{display:none}
 #nextup{max-width:820px;margin:12px auto 0;padding:0 16px}#nextup[hidden]{display:none}.nup{background:var(--panel);border:2px solid #138d90;border-radius:12px;padding:12px 14px;display:grid;gap:8px}.nuprow{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.nuprow code{font-family:ui-monospace,monospace;font-size:13px;padding:4px 8px;background:#0006;border-radius:6px;user-select:all}.nuprow button{margin-top:0}
-#board[hidden],#ciwrap[hidden]{display:none}.cisum{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}.cilist{margin-top:6px;display:grid;gap:4px;font-size:12.5px}.cihdr{font-size:11px;text-transform:uppercase;color:var(--dim);margin-top:10px}.cidot{display:inline-block;width:8px;height:8px;border-radius:50%;flex:0 0 auto}.cidot.idle{background:var(--ok)}.cidot.busy{background:var(--acc)}.cidot.off{background:var(--bad)}.cilnk{color:#6cb6ff;text-decoration:none}.cilnk:hover{text-decoration:underline}.civerd{font-weight:600}.cv-stuck{background:#2b1213;border-color:#7a2628;color:var(--bad)}.cv-busy{background:#10233b;border-color:#264c7a;color:#6cb6ff}.cv-ok{background:#0f2417;border-color:#1f4d2b;color:var(--ok)}.ciwait-amber{color:var(--warn);font-weight:600;font-size:12px}.ciwait-red{color:var(--bad);font-weight:600;font-size:12px}.cidet{margin-top:8px}.cidet>summary{cursor:pointer;font-size:12px;color:var(--dim);user-select:none}.cihosted{display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:12.5px}.cihosted>div{min-width:0}.cinote{font-size:12px;color:var(--warn);margin-top:6px}.cidim{font-size:12px;color:var(--dim,inherit);margin-top:6px;min-width:0;max-width:100%}.cidim>summary{cursor:pointer;user-select:none;overflow-wrap:anywhere}.cidim>div{margin-top:4px;overflow-wrap:anywhere}
+#board[hidden],#ciwrap[hidden]{display:none}.cisum{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}.cilist{margin-top:6px;display:grid;gap:4px;font-size:12.5px}.cihdr{font-size:11px;text-transform:uppercase;color:var(--dim);margin-top:10px}.cidot{display:inline-block;width:8px;height:8px;border-radius:50%;flex:0 0 auto}.cidot.idle{background:var(--ok)}.cidot.busy{background:var(--acc)}.cidot.off{background:var(--bad)}.cilnk{color:#6cb6ff;text-decoration:none}.cilnk:hover{text-decoration:underline}.civerd{font-weight:600}.cv-stuck{background:#2b1213;border-color:#7a2628;color:var(--bad)}.cv-busy{background:#10233b;border-color:#264c7a;color:#6cb6ff}.cv-ok{background:#0f2417;border-color:#1f4d2b;color:var(--ok)}.ciwait-amber{color:var(--warn);font-weight:600;font-size:12px}.ciwait-red{color:var(--bad);font-weight:600;font-size:12px}.cidet{margin-top:8px}.cidet>summary{cursor:pointer;font-size:12px;color:var(--dim);user-select:none}.cihosted{display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:12.5px}.cihosted>div{min-width:0}.cinote{font-size:12px;color:var(--warn);margin-top:6px}.cidim{font-size:12px;color:var(--dim,inherit);margin-top:6px;min-width:0;max-width:100%}.cidim>summary{cursor:pointer;user-select:none;overflow-wrap:anywhere}.cidim>div{margin-top:4px;overflow-wrap:anywhere}.cilist>.row{flex-wrap:wrap;min-width:0;overflow-wrap:anywhere}.cicancel,.ciconf button{min-height:44px;min-width:44px;padding:6px 12px;font-size:13px}.cicancel:focus-visible,.ciconf button:focus-visible{outline:2px solid var(--acc);outline-offset:2px}.cicmsg{font-size:12px;color:var(--dim);min-width:0;overflow-wrap:anywhere}.ciconf{display:flex;flex-wrap:wrap;gap:6px 10px;align-items:center;min-width:0;max-width:100%;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px}.ciconf>span{flex:1 1 100%;min-width:0;overflow-wrap:anywhere}.cicbtns{display:flex;flex-wrap:wrap;gap:8px}.ciconf button.go{background:#b3261e;border-color:#b3261e;color:#fff}.ciconf button:disabled,.cicancel:disabled{opacity:.6}
 .offline{text-align:center;padding:40px 16px}.offline h2{margin:0 0 8px}
 header>#hostchip{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
 .conn{display:inline-flex;align-items:center;gap:6px}.cdot{width:8px;height:8px;border-radius:50%;background:var(--dim);flex:0 0 auto}.conn.ok .cdot{background:var(--ok)}.conn.warn .cdot{background:var(--warn)}.conn.bad .cdot{background:var(--bad)}.conn.warn{color:var(--warn)}.conn.bad{color:var(--bad)}
@@ -2473,9 +2487,14 @@ function ciOnlyLabel(n){return 'Tests that only run on GitHub'+(n!=null?' ('+n+'
 function ciOnlyDetails(key,summaryLabel,bodyHtml){return '<details class="cidim" data-k="'+esc(key)+'"'+(typeof ciOpenSet!=='undefined'&&ciOpenSet.has(key)?' open':'')+'><summary>'+esc(summaryLabel)+'</summary><div>'+bodyHtml+'</div></details>'}
 function ciAge(ts,now){if(typeof ts!=='number'||!isFinite(ts))return '';const n=typeof now==='number'&&isFinite(now)?now:Date.now()/1000;const age=n-ts;if(age<0)return '';const d=dur(age);return d?' · checked '+d+' ago':''}
 function heavyTestsHtml(m,now){if(!m||typeof m!=='object')return'';const where=m.where==='Split'?'GitHub and NAS':m.where;const left=Number(m.left).toLocaleString('en-US'),lim=Number(m.limit).toLocaleString('en-US');return '<div class=card id=heavytests><div class=row style="flex-wrap:wrap"><b>Heavy tests run on '+esc(where)+'</b><span class=spacer></span><span class=meta>'+esc(left)+' of '+esc(lim)+' free GitHub minutes left this month'+(!m.old?esc(ciAge(m.checked_ts,now)):'')+'</span></div>'+(m.old?'<div class=cinote>Not updated since '+esc(fmtTime(m.checked_ts))+'</div>':'')+'</div>'}
+function ciCancelOk(slug,q){return !!q&&typeof slug==='string'&&Number(q.waited_s)>2700&&Number.isInteger(q.id)&&q.id>0}
+function ciCancelKey(slug,q){return slug+'#'+q.id}
+function ciCancelBtn(slug,q){if(!ciCancelOk(slug,q))return '';const k=ciCancelKey(slug,q),st=ciCancelState[k]||{},nm=q.name||q.short_name||'',busy=st.s==='busy',open=st.s==='confirm'||busy;return '<button type=button class=cicancel data-cact=open data-slug="'+esc(slug)+'" data-rid="'+esc(q.id)+'" data-fk="'+esc(k)+':open" aria-expanded="'+(open?'true':'false')+'" aria-label="'+esc('Cancel this run: '+nm)+'"'+(busy?' disabled':'')+'>Cancel this run</button><span class=cicmsg role=status>'+(st.s==='msg'?esc(st.t||''):(busy?'Cancelling…':''))+'</span>'}
+function ciCancelConfirm(slug,q){if(!ciCancelOk(slug,q))return '';const k=ciCancelKey(slug,q),st=ciCancelState[k]||{};if(st.s!=='confirm'&&st.s!=='busy')return '';const dis=st.s==='busy'?' disabled':'',nm=q.name||q.short_name||'',at=' data-slug="'+esc(slug)+'" data-rid="'+esc(q.id)+'"';return '<div class=ciconf role=group aria-label="'+esc('Confirm cancelling: '+nm)+'"><span>Cancel this waiting run? It only stops this one attempt.</span><span><b>'+esc(nm)+'</b> · waited '+esc(dur(q.waited_s))+'</span>'+(q.dependabot?'<span>Dependabot stays on and will try again.</span>':'')+'<span class=cicbtns><button type=button class="go danger" data-cact=go'+at+' data-fk="'+esc(k)+':go"'+dis+'>Cancel run</button><button type=button data-cact=keep'+at+' data-fk="'+esc(k)+':keep"'+dis+'>Keep it</button></span></div>'}
+function ciCancelPrune(rs){const live=new Set();for(const r of rs){if(!r||!Array.isArray(r.queue))continue;for(const q of r.queue){if(q&&Number.isInteger(q.id))live.add(r.slug+'#'+q.id)}}for(const k of Object.keys(ciCancelState)){if(!live.has(k))delete ciCancelState[k]}}
 function renderCi(d){const el=document.getElementById('cibody');if(!d||typeof d!=='object'){el.innerHTML='<div class=empty>Could not load CI status.</div>';return}
 if(d.loading&&!(d.repos&&d.repos.length)){el.innerHTML='<div class=empty>Loading CI status…</div>';return}
-const rs=Array.isArray(d.repos)?d.repos:[];
+const rs=Array.isArray(d.repos)?d.repos:[];ciLast=d;ciCancelPrune(rs);
 const upd=d.generated_at?'updated '+fmtTime(d.generated_at):'';
 let h='<div class=row><b>CI status</b><span class=spacer></span><span class=meta>'+esc(upd)+'</span></div>';
 h+=heavyTestsHtml(d.heavy_tests);
@@ -2508,20 +2527,24 @@ h+='</div>'}
 const queue=Array.isArray(repo.queue)?repo.queue:[];
 h+='<div class=cihdr>Queue</div>';
 if(!queue.length){h+='<div class=meta>no waiting runs</div>'}
-else{h+='<div class=cilist>';for(const q of queue){const qLbl=q.short_name||q.name||'';const qTitle=q.name||qLbl;h+='<div class=row><span title="'+esc(qTitle)+'">'+esc(qLbl)+'</span>'+(q.branch?'<span class=meta>'+esc(q.branch)+'</span>':'')+((q.prs||[]).map(p=>ciPrLink(repo.slug,p)).join(' '))+(q.task_id?ciTaskLink(q.task_id):'')+ciWaitHtml(q)+(ciGhUrl(q.url)?ciLink(q.url,'logs'):'')+'</div>'}h+='</div>'}
+else{h+='<div class=cilist>';for(const q of queue){const qLbl=q.short_name||q.name||'';const qTitle=q.name||qLbl;h+='<div class=row><span title="'+esc(qTitle)+'">'+esc(qLbl)+'</span>'+(q.branch?'<span class=meta>'+esc(q.branch)+'</span>':'')+((q.prs||[]).map(p=>ciPrLink(repo.slug,p)).join(' '))+(q.task_id?ciTaskLink(q.task_id):'')+ciWaitHtml(q)+(ciGhUrl(q.url)?ciLink(q.url,'logs'):'')+ciCancelBtn(repo.slug,q)+'</div>'+ciCancelConfirm(repo.slug,q)}h+='</div>'}
 h+='</div>'}
 if(hostedQuiet.length){let hRun=0,hWait=0;const slugs=hostedQuiet.map(r=>{const s=r.summary||{};const rn=Number(s.jobs_running)||0,wt=Number(s.jobs_waiting)||0;hRun+=rn;hWait+=wt;const ok=typeof r.slug==='string'&&/^[\\w.-]+\\/[\\w.-]+$/.test(r.slug);const lbl=ok?ciLink('https://github.com/'+r.slug+'/actions',r.slug):esc(r.slug);return lbl+(rn?' <span class=meta>('+rn+' running)</span>':'')});
 const noteRepos=hostedQuiet.filter(r=>r.ci_note),notes=noteRepos.map(r=>esc(r.slug)+': '+esc(r.ci_note));let total=0;for(const r of noteRepos){const c=ciStepCount(r.ci_note);if(c==null){total=null;break}total+=c}
 h+='<div class="card cihosted"><span class=pill>GitHub-hosted</span><span>'+slugs.join(', ')+'</span><span class=meta>'+hRun+' running · '+hWait+' waiting</span>'+(notes.length?'<div style="flex:1 1 100%">'+ciOnlyDetails('hosted',ciOnlyLabel(total),notes.join('<br>'))+'</div>':'')+'</div>'}
 el.innerHTML=h}
 const ciOpenSet=new Set();
+const ciCancelState={};let ciLast=null;
+function ciRerender(fk){if(ciLast)renderCi(ciLast);if(fk){const el=document.querySelector('[data-fk="'+CSS.escape(fk)+'"]');if(el&&!el.disabled)el.focus()}}
+async function ciCancelGo(slug,rid){const k=slug+'#'+rid;ciCancelState[k]={s:'busy'};ciRerender();let msg='Could not cancel this run.';try{const r=await fetch('/api/ci/cancel-run',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({slug:slug,run_id:Number(rid)})});const j=await r.json().catch(()=>({}));msg=r.ok&&j.ok===true?(j.message||'Run cancelled.'):(typeof j.error==='string'&&j.error?j.error:msg)}catch(e){msg='Could not reach the board. Try again.'}ciCancelState[k]={s:'msg',t:msg};ciRerender(k+':open');loadCi()}
+document.getElementById('cibody').addEventListener('click',e=>{const b=e.target&&e.target.closest?e.target.closest('button[data-cact]'):null;if(!b||b.disabled)return;const slug=b.dataset.slug,rid=b.dataset.rid,k=slug+'#'+rid,a=b.dataset.cact;if(a==='open'){if((ciCancelState[k]||{}).s==='confirm'){delete ciCancelState[k];ciRerender(k+':open')}else{ciCancelState[k]={s:'confirm'};ciRerender(k+':keep')}}else if(a==='keep'){delete ciCancelState[k];ciRerender(k+':open')}else if(a==='go')ciCancelGo(slug,rid)});
 let ciOpen=false,ciTimer=null,curView=null;
 const VIEWS=['inbox','ci','spend','archived'];
 function viewFromHash(){const h=String(location.hash||'');if(h.startsWith('#task-'))return 'inbox';const v=h.replace(/^#\\/?/,'').toLowerCase();return VIEWS.includes(v)?v:'inbox'}
 function setTabBadge(v,n){const el=document.getElementById('tb-'+v);if(!el)return;n=Number(n)||0;el.hidden=n<=0;el.textContent=n>99?'99+':String(n)}
 // Badge = repos with a stuck/failed verdict (verdicts land in a later issue; absent field -> 0). Accepts verdict as a string or {state}.
 function ciBadgeCount(d){const rs=d&&Array.isArray(d.repos)?d.repos:[];let n=0;for(const r of rs){if(!r||typeof r!=='object')continue;const v=r.verdict,st=v&&typeof v==='object'?v.state:v;if(st==='stuck'||st==='failed')n++}return n}
-async function loadCi(){try{const r=await fetch('/api/ci');if(!r.ok)throw 0;const d=await r.json();setTabBadge('ci',ciBadgeCount(d));if(ciOpen)renderCi(d)}catch(e){if(ciOpen)document.getElementById('cibody').innerHTML='<div class=empty>Could not load CI status.</div>'}}
+async function loadCi(){try{const r=await fetch('/api/ci');if(!r.ok)throw 0;const d=await r.json();setTabBadge('ci',ciBadgeCount(d));if(ciOpen){const ae=document.activeElement,fk=ae&&ae.dataset?ae.dataset.fk:null;renderCi(d);if(fk){const el=document.querySelector('[data-fk="'+CSS.escape(fk)+'"]');if(el&&!el.disabled)el.focus()}}}catch(e){if(ciOpen)document.getElementById('cibody').innerHTML='<div class=empty>Could not load CI status.</div>'}}
 function setView(v){if(!VIEWS.includes(v))v='inbox';const changed=v!==curView;curView=v;for(const n of VIEWS)document.getElementById('v-'+n).hidden=n!==v;for(const a of document.querySelectorAll('#tabs a')){const on=a.dataset.view===v;a.classList.toggle('on',on);if(on)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')}
 syncTopBars();
 ciOpen=v==='ci';if(ciTimer){clearInterval(ciTimer);ciTimer=null}if(ciOpen){loadCi();ciTimer=setInterval(loadCi,15000)}

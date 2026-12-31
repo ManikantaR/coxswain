@@ -193,6 +193,7 @@ def test_wait_time_and_clock_skew() -> None:
         "branch": "pr-901",
         "prs": [901],
         "url": "https://github.com/owner-test/repo-test/actions/runs/701",
+        "id": 701,
         "waited_s": 150,
         "wait_level": "",
         "task_id": None,
@@ -553,11 +554,13 @@ def test_api_ci_and_html() -> None:
     assert "rerun" not in html.lower()
 
     ci_block = html.split("// --- read-only CI status tab")[1].split("startWatch();")[0]
-    assert "cancel" not in ci_block.lower()
+    # The only write on this screen is the plain one-run cancel (issue #343); see
+    # test_ci_cancel*.py. Nothing else mutates from here.
+    assert "force-cancel" not in ci_block.lower()
     assert "re-run" not in ci_block.lower()
     assert "rerun" not in ci_block.lower()
-    assert "<button" not in ci_block.lower()
-    assert "POST" not in ci_block
+    assert ci_block.count("method:'POST'") == 1
+    assert "/api/ci/cancel-run" in ci_block
     assert "Runners (" in ci_block
     assert "<details" in ci_block
     assert "⛔" in ci_block and "⚠" in ci_block and "✓" in ci_block

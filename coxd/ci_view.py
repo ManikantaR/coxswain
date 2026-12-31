@@ -1,12 +1,14 @@
 """Read-only GitHub Actions CI status view (runners, running jobs, queue) for the board.
 
 Fetches per-repo runner and workflow-run status via `gh api` (reusing coxd's existing
-GitHub auth) behind a 30-second single-flight cache. No write or mutation routes.
+GitHub auth) behind a 30-second single-flight cache. The one write is `cancel_run`: the normal
+GitHub cancel of a single run that is still waiting (never force-cancel, rerun or delete).
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import re
 import subprocess
 import threading
@@ -39,6 +41,14 @@ _TTL_S = 30.0
 _LOCK = threading.Lock()
 _FETCH_LOCK = threading.Lock()
 _CACHE: dict[str, object] = {}
+_LOG = logging.getLogger("coxd.ci")
+_RUN_ID_RE = re.compile(r"^[1-9][0-9]{0,18}$")
+_CANCELLABLE = frozenset({"queued", "waiting", "pending"})
+_MSG_NOT_WAITING = "This run is no longer waiting."
+_MSG_DENIED = "GitHub did not allow this."
+_MSG_NOT_FOUND = "GitHub could not find this run."
+_MSG_UNREACHABLE = "Could not reach GitHub. Try again."
+_MSG_FAILED = "GitHub could not cancel this run."
 
 
 def _gh_api(path: str, params: dict[str, object] | None = None) -> tuple[int, object]:
@@ -67,6 +77,89 @@ def _gh_api(path: str, params: dict[str, object] | None = None) -> tuple[int, ob
         except ValueError:
             parsed = None
     return status, parsed
+
+
+def _gh_post(path: str) -> int:
+    """POST via `gh api` (no shell, no body); returns only the HTTP status, 0 if unreachable.
+
+    Never returns gh's output: it can carry request detail that must not reach the page.
+    """
+    try:
+        proc = subprocess.run(
+            ["gh", "api", path, "-X", "POST"], capture_output=True, text=True, timeout=20
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return 0
+    if proc.returncode == 0:
+        return 200
+    match = _HTTP_STATUS_RE.search(proc.stderr or "") or _HTTP_STATUS_RE.search(proc.stdout or "")
+    return int(match.group(1)) if match else 0
+
+
+def registered_slugs() -> set[str]:
+    """GitHub slugs of the repos coxd has registered (the only ones the board may act on)."""
+    try:
+        entries = repos.list_repos()
+    except Exception:  # noqa: BLE001
+        return set()
+    out: set[str] = set()
+    for entry in entries:
+        path = entry.get("path") if isinstance(entry, dict) else None
+        if not path:
+            continue
+        try:
+            slug = ci_triage.repo_slug(path)
+        except Exception:  # noqa: BLE001
+            continue
+        if slug:
+            out.add(slug)
+    return out
+
+
+def _valid_run_id(run_id: object) -> int | None:
+    if isinstance(run_id, bool):
+        return None
+    if isinstance(run_id, int):
+        text = str(run_id)
+    elif isinstance(run_id, str):
+        text = run_id
+    else:
+        return None
+    return int(text) if _RUN_ID_RE.fullmatch(text) else None
+
+
+def _gh_failure(status: int) -> tuple[int, dict]:
+    if status in (401, 403):
+        return 502, {"error": _MSG_DENIED}
+    if status == 404:
+        return 404, {"error": _MSG_NOT_FOUND}
+    if status == 0:
+        return 504, {"error": _MSG_UNREACHABLE}
+    return 502, {"error": _MSG_FAILED}
+
+
+def cancel_run(slug: object, run_id: object) -> tuple[int, dict]:
+    """Cancel ONE queued GitHub run (normal cancel). Returns (http_code, body)."""
+    rid = _valid_run_id(run_id)
+    if rid is None:
+        return 400, {"error": "Invalid run id."}
+    if not isinstance(slug, str) or slug not in registered_slugs():
+        return 400, {"error": "Unknown repo."}
+    status, data = _gh_api(f"repos/{slug}/actions/runs/{rid}")
+    if status != 200:
+        return _gh_failure(status)
+    state = data.get("status") if isinstance(data, dict) else None
+    if state not in _CANCELLABLE:
+        return 409, {"error": _MSG_NOT_WAITING}
+    cstatus = _gh_post(f"repos/{slug}/actions/runs/{rid}/cancel")
+    if cstatus == 409:
+        return 409, {"error": _MSG_NOT_WAITING}
+    if not 200 <= cstatus < 300:
+        return _gh_failure(cstatus)
+    stamp = datetime.now(UTC).isoformat(timespec="seconds")
+    _LOG.info("ci-cancel-run repo=%s run=%d ts=%s", slug, rid, stamp)
+    reset_cache()
+    return 200, {"ok": True, "message": "Run cancelled."}
 
 
 def _run_prs(run: dict) -> list[int]:
@@ -431,6 +524,7 @@ def shape_repo(
             "branch": str(run.get("head_branch") or ""),
             "prs": _run_prs(run),
             "url": str(run.get("html_url") or ""),
+            "id": run.get("id") if isinstance(run.get("id"), int) else None,
             "waited_s": waited_s,
             "wait_level": _wait_level(waited_s),
             "task_id": None,
