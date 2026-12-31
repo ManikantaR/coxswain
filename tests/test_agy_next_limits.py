@@ -196,3 +196,58 @@ def test_exit_code_same_with_working_or_failing_usage(tmp_path, stdin, stream):
     ra, *_ = go(a, usage_text(ISSUE_TEXT), stdin=stdin, stream=stream)
     rb, *_ = go(b, "exit 3", stdin=stdin, stream=stream)
     assert ra.returncode == rb.returncode
+
+
+def iso_epoch(s):  # UTC "%Y-%m-%dT%H:%M:%S"
+    return float(calendar.timegm(time.strptime(s, "%Y-%m-%dT%H:%M:%S")))
+
+
+REAL_TABS = ("Gemini Models\tWeekly Limit Remaining\t64%\t2027-03-05T12:03:52Z\n"
+             "Gemini Models\tFive Hour Limit Remaining\t31%\t2027-03-01T07:27:12Z\n")
+
+
+@pytest.mark.parametrize("tz", ["UTC", "America/New_York", "Asia/Kolkata"])
+def test_real_tab_shape_iso_utc(tmp_path, tz):
+    assert "\t" in REAL_TABS
+    r, lim, n, bare = go(tmp_path, usage_text(REAL_TABS), TZ=tz)
+    assert r.returncode == 0, r.stderr
+    assert n == 1 and len(lim) == 1
+    assert lim[0][2] == {
+        "weekly": {"left_pct": 64, "resets_at": iso_epoch("2027-03-05T12:03:52")},
+        "five_hour": {"left_pct": 31, "resets_at": iso_epoch("2027-03-01T07:27:12")},
+    }
+    assert not warn_lines(r)
+    assert "coxd-agy/T1" in sh("git", "branch", cwd=bare)
+
+
+@pytest.mark.parametrize("tz", ["UTC", "Asia/Kolkata"])
+def test_iso_offset(tmp_path, tz):
+    text = ("Gemini Models\tWeekly Limit Remaining\t64%\t2027-03-05T07:03:52-05:00\n"
+            "Gemini Models\tFive Hour Limit Remaining\t31%\t2027-03-01T12:57+05:30\n")
+    r, lim, n, _ = go(tmp_path, usage_text(text), TZ=tz)
+    assert r.returncode == 0, r.stderr
+    assert len(lim) == 1
+    assert lim[0][2]["weekly"]["resets_at"] == iso_epoch("2027-03-05T12:03:52")
+    assert lim[0][2]["five_hour"]["resets_at"] == iso_epoch("2027-03-01T07:27:00")
+    assert not warn_lines(r)
+
+
+def test_old_form_is_local_time(tmp_path):
+    text = ("Gemini Models\tWeekly Limit Remaining\t64%\t2027-03-05 07:03 EST\n"
+            "Gemini Models\tFive Hour Limit Remaining\t31%\n")
+    r, lim, n, _ = go(tmp_path, usage_text(text), TZ="America/New_York")
+    assert r.returncode == 0, r.stderr
+    assert lim[0][2]["weekly"]["resets_at"] == iso_epoch("2027-03-05T12:03:00")
+    assert lim[0][2]["five_hour"] == {"left_pct": 31, "resets_at": None}
+
+
+@pytest.mark.parametrize("bad", ["2027-02-30T10:00:00Z", "2027-03-05T25:00:00Z",
+                                 "2027-03-05T10:00:00+25:00"])
+def test_impossible_iso_date(tmp_path, bad):
+    text = (f"Gemini Models\tWeekly Limit Remaining\t64%\t{bad}\n"
+            "Gemini Models\tFive Hour Limit Remaining\t31%\t2027-03-01T07:27:12Z\n")
+    r, lim, n, bare = go(tmp_path, usage_text(text))
+    assert r.returncode == 0, r.stderr
+    assert n == 1 and lim == []
+    assert len(warn_lines(r)) == 1
+    assert "coxd-agy/T1" in sh("git", "branch", cwd=bare)

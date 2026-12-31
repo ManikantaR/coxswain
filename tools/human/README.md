@@ -162,7 +162,9 @@ them with the same address and headers as the usage post to `POST /api/agy-limit
  "weekly": {"left_pct": 95, "resets_at": null}}
 ```
 
-`resets_at` is the date column read as this computer's local time (epoch seconds), or `null`
+`resets_at` is the date column in epoch seconds. An ISO 8601 time such as
+`2027-03-05T12:03:52Z` (seconds optional, ending in `Z` or an offset like `-05:00`) is read in the
+zone it names. The older `YYYY-MM-DD HH:MM` form is read as this computer's local time. It is `null`
 while a limit is untouched and the date is missing. An old `agy` without `usage`, a time-out,
 changed text, a missing row or an unreachable board gives at most one short warning line on
 stderr and never changes the exit code.
