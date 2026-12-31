@@ -18,6 +18,7 @@ os.environ.pop("COXD_PROXY_SECRET", None)
 
 import agyusage  # noqa: E402
 import board  # noqa: E402
+import quota  # noqa: E402
 import registry  # noqa: E402
 import stepspend  # noqa: E402
 import store  # noqa: E402
@@ -305,6 +306,143 @@ check(
     "outcomes unknown tooltip explains missing cost data",
     "These tasks have no cost data: agy-lane runs (subscription, not billed per task) "
     "and tasks from before usage was recorded" in html,
+)
+
+
+# --- 4. POST /api/agy-limits & usage_limits payload --------------------------
+limits_path = registry.home() / "usage-limits.json"
+t_future = time.time() + 7200
+LIMITS_OK = {
+    "five_hour": {"left_pct": 82, "resets_at": t_future},
+    "weekly": {"left_pct": 30.5, "resets_at": t_future + 86400},
+}
+
+
+def post_limits(body=None, **kw):
+    return c.post("/api/agy-limits", json=LIMITS_OK if body is None else body, **kw)
+
+
+r_lim = post_limits()
+check("agy-limits good data -> 200", r_lim.status_code == 200 and r_lim.json() == {"ok": True})
+ul_now = quota.usage_limits()
+check(
+    "usage_limits stores used = 100 - left_pct",
+    ul_now is not None
+    and abs(ul_now["agy"]["five_hour"]["used_pct"] - 18.0) < 1e-9
+    and abs(ul_now["agy"]["weekly"]["used_pct"] - 69.5) < 1e-9,
+)
+
+# /api/tasks payload contains usage_limits
+p_lim = payload()
+check(
+    "/api/tasks payload includes usage_limits with agy and agy_runs",
+    isinstance(p_lim.get("usage_limits"), dict)
+    and abs(p_lim["usage_limits"]["agy"]["five_hour"]["used_pct"] - 18.0) < 1e-9
+    and "claude" in p_lim["usage_limits"]
+    and isinstance(p_lim["usage_limits"].get("agy_runs"), dict),
+)
+
+# Null resets_at -> 200 and keeps used_pct
+r_null = post_limits({
+    "five_hour": {"left_pct": 60, "resets_at": None},
+    "weekly": {"left_pct": 45, "resets_at": None},
+})
+check("agy-limits null resets_at -> 200", r_null.status_code == 200)
+ul_null = quota.usage_limits()
+check(
+    "null resets_at keeps used_pct",
+    ul_null is not None
+    and ul_null["agy"]["five_hour"]["resets_at"] is None
+    and abs(ul_null["agy"]["five_hour"]["used_pct"] - 40.0) < 1e-9,
+)
+
+# Wrong content-type -> 415, oversized -> 413, foreign Origin -> 403
+check(
+    "agy-limits wrong content-type -> 415",
+    c.post(
+        "/api/agy-limits",
+        content=json.dumps(LIMITS_OK),
+        headers={"content-type": "text/plain"},
+    ).status_code == 415,
+)
+check(
+    "agy-limits oversized body -> 413",
+    c.post(
+        "/api/agy-limits",
+        content=json.dumps({**LIMITS_OK, "pad": "x" * 5000}),
+        headers={"content-type": "application/json"},
+    ).status_code == 413,
+)
+check(
+    "agy-limits foreign origin -> 403",
+    post_limits(headers={"origin": "https://evil.example"}).status_code == 403,
+)
+
+# 400 validation errors must leave usage-limits.json unchanged
+before_lim_bytes = limits_path.read_bytes()
+for lname, lbad in {
+    "left_pct 101": {**LIMITS_OK, "five_hour": {"left_pct": 101, "resets_at": t_future}},
+    "left_pct -1": {**LIMITS_OK, "five_hour": {"left_pct": -1, "resets_at": t_future}},
+    "text left_pct": {**LIMITS_OK, "five_hour": {"left_pct": "50", "resets_at": t_future}},
+    "text resets_at": {**LIMITS_OK, "five_hour": {"left_pct": 50, "resets_at": "soon"}},
+    "bool left_pct": {**LIMITS_OK, "five_hour": {"left_pct": True, "resets_at": t_future}},
+    "bool resets_at": {**LIMITS_OK, "weekly": {"left_pct": 50, "resets_at": False}},
+    "zero resets_at": {**LIMITS_OK, "weekly": {"left_pct": 50, "resets_at": 0}},
+    "extra top-level key": {**LIMITS_OK, "extra": 1},
+    "extra window key": {
+        **LIMITS_OK,
+        "five_hour": {"left_pct": 50, "resets_at": t_future, "extra": 1},
+    },
+    "missing weekly": {"five_hour": {"left_pct": 50, "resets_at": t_future}},
+}.items():
+    r_bad = post_limits(lbad)
+    check(f"agy-limits rejects {lname} with 400", r_bad.status_code == 400)
+    check(f"agy-limits {lname} leaves file unchanged", limits_path.read_bytes() == before_lim_bytes)
+
+for raw_name, raw_body in (
+    ("invalid JSON", "{bad"),
+    ("NaN left_pct", '{"five_hour":{"left_pct":NaN,"resets_at":null},'
+                     '"weekly":{"left_pct":50,"resets_at":null}}'),
+    ("Infinity resets_at", '{"five_hour":{"left_pct":50,"resets_at":Infinity},'
+                           '"weekly":{"left_pct":50,"resets_at":null}}'),
+):
+    r_raw = c.post(
+        "/api/agy-limits",
+        content=raw_body,
+        headers={"content-type": "application/json"},
+    )
+    check(f"agy-limits rejects {raw_name} with 400", r_raw.status_code == 400)
+    check(
+        f"agy-limits {raw_name} leaves file unchanged",
+        limits_path.read_bytes() == before_lim_bytes,
+    )
+
+# Broken usage-limits.json never breaks /api/tasks
+limits_path.write_text("{broken", encoding="utf-8")
+board._PAYLOAD_MEMO.clear()
+p_broken = payload()
+check(
+    "broken usage-limits.json does not break /api/tasks",
+    isinstance(p_broken.get("usage_limits"), dict)
+    and p_broken["usage_limits"]["claude"] == {}
+    and p_broken["usage_limits"]["agy"] == {},
+)
+
+
+# --- 5. agyusage.recent_runs boundary edges ----------------------------------
+t_ref = 1_800_000_000.0
+edge_evs = [[
+    {"kind": "agy-usage", "ts": t_ref - 5 * 3600},          # exactly 5 h: in both
+    {"kind": "agy-usage", "ts": t_ref - 5 * 3600 - 1},      # 5 h + 1 s: weekly only
+    {"kind": "agy-usage", "ts": t_ref - 7 * 86400},         # exactly 7 d: weekly only
+    {"kind": "agy-usage", "ts": t_ref - 7 * 86400 - 1},     # 7 d + 1 s: excluded
+    {"kind": "agy-usage", "ts": t_ref + 1},                 # future: excluded
+    {"kind": "other", "ts": t_ref - 60},                    # wrong kind: excluded
+]]
+rc_edges = agyusage.recent_runs(edge_evs, now=t_ref)
+check(
+    "recent_runs pins exact 5h/7d inclusive and excludes 5h+1s, 7d+1s, and future",
+    rc_edges == {"five_hour": 1, "weekly": 3},
 )
 
 print("FAILED" if fails else "all passed")

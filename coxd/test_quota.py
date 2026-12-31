@@ -6,10 +6,12 @@ Standalone (coxd has no pytest harness). Throwaway home:
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import sys
 import tempfile
 import time
+from pathlib import Path
 from types import SimpleNamespace as NS
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -177,6 +179,118 @@ r = cl.post("/api/task/rel1/release-quota", json={"all": True})
 check("endpoint: all=true releases every parked task",
       r.status_code == 200 and sorted(r.json()["released"]) == ["rel1", "rel4"])
 check("endpoint: block lifted", quota.blocked_until() is None)
+
+# --- Usage limits snapshot (note_windows / note_agy_limits / usage_limits) --------
+_prev_home = os.environ["COXD_HOME"]
+with tempfile.TemporaryDirectory(prefix="coxd-limits-") as _ld:
+    os.environ["COXD_HOME"] = _ld
+    _lpath = Path(_ld) / "usage-limits.json"
+    _t0 = 1_800_000_000.0
+
+    # No file -> None
+    check("usage_limits missing file -> None", quota.usage_limits(_t0) is None)
+
+    # Broken file -> None
+    _lpath.write_text("not json", encoding="utf-8")
+    check("usage_limits broken json -> None", quota.usage_limits(_t0) is None)
+    _lpath.unlink()
+
+    # Bad inputs before any valid write: change nothing, do not raise, leave no file
+    for _label, _bad_info in (
+        ("no raw attr", NS()),
+        ("raw not dict", NS(raw="nope")),
+        ("missing unifiedWindows", NS(raw={"other": 1})),
+        ("unifiedWindows not dict", NS(raw={"unifiedWindows": []})),
+        ("partial window missing resetsAt",
+         NS(raw={"unifiedWindows": {"five_hour": {"utilization": 0.2}}})),
+        ("string utilization",
+         NS(raw={"unifiedWindows": {"five_hour": {"utilization": "0.2", "resetsAt": _t0 + 600}}})),
+        ("bool utilization",
+         NS(raw={"unifiedWindows": {"five_hour": {"utilization": True, "resetsAt": _t0 + 600}}})),
+        ("bool resetsAt",
+         NS(raw={"unifiedWindows": {"five_hour": {"utilization": 0.2, "resetsAt": True}}})),
+        ("NaN utilization",
+         NS(raw={"unifiedWindows": {"five_hour": {
+             "utilization": math.nan, "resetsAt": _t0 + 600}}})),
+        ("negative utilization",
+         NS(raw={"unifiedWindows": {"five_hour": {"utilization": -0.1, "resetsAt": _t0 + 600}}})),
+        ("negative resetsAt",
+         NS(raw={"unifiedWindows": {"five_hour": {"utilization": 0.2, "resetsAt": -5}}})),
+    ):
+        quota.note_windows(_bad_info, now=_t0)
+        check(f"note_windows ignores {_label}", not _lpath.exists())
+
+    # Good data for both windows is kept with seen time, and leaves no temp file behind
+    _good_info = NS(raw={"unifiedWindows": {
+        "five_hour": {"utilization": 0.18, "resetsAt": _t0 + 3600},
+        "seven_day": {"utilization": 0.42, "resetsAt": _t0 + 86400},
+    }})
+    quota.note_windows(_good_info, now=_t0)
+    check("write leaves no temp file behind", list(Path(_ld).iterdir()) == [_lpath])
+    _ul = quota.usage_limits(_t0 + 10)
+    check("good data both windows kept with seen",
+          _ul is not None
+          and _ul["claude"]["five_hour"] == {
+              "used_pct": 18.0, "resets_at": _t0 + 3600, "seen": _t0}
+          and _ul["claude"]["seven_day"] == {
+              "used_pct": 42.0, "resets_at": _t0 + 86400, "seen": _t0})
+
+    # Bad inputs after valid write do not alter stored file
+    _before_bytes = _lpath.read_bytes()
+    quota.note_windows(NS(raw={"unifiedWindows": {
+        "five_hour": {"utilization": "bad", "resetsAt": _t0 + 9000},
+        "seven_day": {"utilization": math.nan, "resetsAt": _t0 + 9000},
+    }}), now=_t0 + 50)
+    check("bad note_windows leaves existing file unchanged", _lpath.read_bytes() == _before_bytes)
+
+    # One valid window + one bad window: only the valid one updates
+    quota.note_windows(NS(raw={"unifiedWindows": {
+        "five_hour": {"utilization": 0.55, "resetsAt": _t0 + 7200},
+        "seven_day": {"utilization": -0.5, "resetsAt": _t0 + 90000},
+    }}), now=_t0 + 60)
+    _ul2 = quota.usage_limits(_t0 + 60)
+    check("partial valid updates only five_hour and keeps seven_day",
+          _ul2 is not None
+          and _ul2["claude"]["five_hour"] == {
+              "used_pct": 55.0, "resets_at": _t0 + 7200, "seen": _t0 + 60}
+          and _ul2["claude"]["seven_day"] == {
+              "used_pct": 42.0, "resets_at": _t0 + 86400, "seen": _t0})
+
+    # Passed resets_at gives used_pct=None
+    _ul_past = quota.usage_limits(_t0 + 7200)
+    check("passed resets_at gives used_pct=None",
+          _ul_past is not None
+          and _ul_past["claude"]["five_hour"]["used_pct"] is None
+          and _ul_past["claude"]["seven_day"]["used_pct"] == 42.0)
+
+    # Later note_windows replaces earlier values (and slack > 1 clamps to 100)
+    quota.note_windows(NS(raw={"unifiedWindows": {
+        "five_hour": {"utilization": 1.02, "resetsAt": _t0 + 18000},
+        "seven_day": {"utilization": 0.71, "resetsAt": _t0 + 172800},
+    }}), now=_t0 + 120)
+    _ul3 = quota.usage_limits(_t0 + 120)
+    check("later note_windows replaces earlier values and clamps slack",
+          _ul3 is not None
+          and _ul3["claude"]["five_hour"] == {
+              "used_pct": 100.0, "resets_at": _t0 + 18000, "seen": _t0 + 120}
+          and _ul3["claude"]["seven_day"] == {
+              "used_pct": 71.0, "resets_at": _t0 + 172800, "seen": _t0 + 120})
+
+    # agy writer keeps claude intact and allows null resets_at
+    quota.note_agy_limits({
+        "five_hour": {"left_pct": 80.0, "resets_at": None},
+        "weekly": {"left_pct": 35.0, "resets_at": _t0 + 100000},
+    }, now=_t0 + 150)
+    _ul4 = quota.usage_limits(_t0 + 150)
+    check("note_agy_limits keeps claude and stores agy with null resets_at",
+          _ul4 is not None
+          and _ul4["claude"]["five_hour"]["used_pct"] == 100.0
+          and _ul4["agy"]["five_hour"] == {
+              "used_pct": 20.0, "resets_at": None, "seen": _t0 + 150}
+          and _ul4["agy"]["weekly"] == {
+              "used_pct": 65.0, "resets_at": _t0 + 100000, "seen": _t0 + 150})
+    check("no temp files left after agy write", list(Path(_ld).iterdir()) == [_lpath])
+os.environ["COXD_HOME"] = _prev_home
 
 print("OK" if not fails else f"{fails} FAILED")
 raise SystemExit(1 if fails else 0)

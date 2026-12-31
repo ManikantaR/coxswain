@@ -35,7 +35,7 @@ def _run(script: str):
         "'>':'&gt;','\"':'&quot;'}[c]));"
         "const num=v=>typeof v==='number'&&isFinite(v)&&v>=0;\n")
     names = ("dur", "issueStale", "issueChipHtml", "issueSummaryText",
-             "issueFoldHtml", "issueRowHtml", "issueListHtml")
+             "issueFoldHtml", "issueRowHtml", "issueListHtml", "usageLineHtml")
     prog = prelude + "\n".join(_fn(n) for n in names) + "\n" + script
     with tempfile.TemporaryDirectory() as d:
         f = os.path.join(d, "t.js")
@@ -204,3 +204,156 @@ def test_api_route_serves_cache_and_is_get_only(tmp_path, monkeypatch):
     assert rows[0]["name"] == "app-one" and rows[0]["total"] == 1
     assert c.post("/api/issue-counts").status_code == 405
     issue_counts.reset()
+
+
+# --- Usage limits bar (usageLineHtml) ----------------------------------------
+# Fixed timestamp: 2026-06-15 13:00:00 UTC = 9:00 AM America/New_York (Mon)
+_U_NOW = 1781528400
+_U_TZ = "America/New_York"
+_U_SAME_DAY = _U_NOW + 50 * 60          # 9:50 AM same day (Mon)
+_U_OTHER_DAY = _U_NOW + 2 * 86400 + 50 * 60  # Wed 9:50 AM
+
+
+def _ul_run(ul, tz=_U_TZ, now=_U_NOW, extra=""):
+    return _run(
+        extra + "const ul=" + json.dumps(ul) + ";"
+        f"console.log(JSON.stringify(usageLineHtml(ul,{json.dumps(tz)},{now})));"
+    )
+
+
+def test_usage_line_normal_green_and_aria():
+    ul = {
+        "claude": {
+            "five_hour": {"used_pct": 18, "resets_at": _U_SAME_DAY, "seen": _U_NOW - 60},
+            "seven_day": {"used_pct": 42, "resets_at": _U_OTHER_DAY, "seen": _U_NOW - 60},
+        },
+        "agy": {
+            "five_hour": {"used_pct": 12, "resets_at": _U_SAME_DAY, "seen": _U_NOW - 60},
+            "weekly": {"used_pct": 25, "resets_at": None, "seen": _U_NOW - 60},
+        },
+        "agy_runs": {"five_hour": 1, "weekly": 4},
+    }
+    html = _ul_run(ul)
+    assert 'class="ubar u-ok"' in html
+    assert 'role=img aria-label="Claude 5 h: 18% used, resets 9:50 AM"' in html
+    txt = TAGS.sub("", html)
+    assert "Claude 5 h" in txt and "18%" in txt and "resets 9:50 AM" in txt
+    assert "Claude week" in txt and "42%" in txt
+    assert "agy 5 h" in txt and "12%" in txt
+    assert "agy week" in txt and "25%" in txt
+    assert "as of" not in txt
+
+
+def test_usage_line_thresholds_green_amber_red():
+    ul = {
+        "claude": {
+            "five_hour": {"used_pct": 69.9, "resets_at": _U_SAME_DAY, "seen": _U_NOW},
+            "seven_day": {"used_pct": 70, "resets_at": _U_SAME_DAY, "seen": _U_NOW},
+        },
+        "agy": {
+            "five_hour": {"used_pct": 90, "resets_at": _U_SAME_DAY, "seen": _U_NOW},
+            "weekly": {"used_pct": 18, "resets_at": _U_SAME_DAY, "seen": _U_NOW},
+        },
+    }
+    html = _ul_run(ul)
+    assert 'class="ubar u-ok" role=img aria-label="Claude 5 h: 69.9% used' in html
+    assert 'class="ubar u-warn" role=img aria-label="Claude week: 70% used' in html
+    assert 'class="ubar u-bad" role=img aria-label="agy 5 h: 90% used' in html
+    txt = TAGS.sub("", html)
+    for num_str in ("69.9%", "70%", "90%", "18%"):
+        assert num_str in txt
+
+
+def test_usage_line_unknown_and_past_reset():
+    ul = {
+        "claude": {
+            "five_hour": {"used_pct": None, "resets_at": _U_NOW - 60, "seen": _U_NOW - 600},
+            "seven_day": {"used_pct": 35, "resets_at": _U_NOW - 1, "seen": _U_NOW - 600},
+        },
+        "agy": {},
+        "agy_runs": {"five_hour": 0, "weekly": 0},
+    }
+    html = _ul_run(ul)
+    assert "role=img" not in html
+    txt = TAGS.sub("", html)
+    assert txt.count("\u2013") >= 2
+    assert txt.count("not known yet") == 2
+
+    html_empty = _ul_run(None)
+    assert "role=img" not in html_empty
+    assert "not known yet" in html_empty and "\u2013" in html_empty
+
+
+def test_usage_line_stale_seen_over_2h_only():
+    stale_age = 3 * 3600 + 12 * 60
+    fresh_age = 2 * 3600 - 60
+    ul = {
+        "claude": {
+            "five_hour": {"used_pct": 18, "resets_at": _U_SAME_DAY, "seen": _U_NOW - stale_age},
+            "seven_day": {"used_pct": 42, "resets_at": _U_SAME_DAY, "seen": _U_NOW - fresh_age},
+        },
+        "agy": {},
+        "agy_runs": {"five_hour": 0, "weekly": 0},
+    }
+    html = _ul_run(ul)
+    txt = TAGS.sub("", html)
+    assert "as of 3h12m ago" in txt
+    assert txt.count("as of") == 1
+
+
+def test_usage_line_same_day_vs_other_day_weekday():
+    ul = {
+        "claude": {
+            "five_hour": {"used_pct": 18, "resets_at": _U_SAME_DAY, "seen": _U_NOW},
+            "seven_day": {"used_pct": 42, "resets_at": _U_OTHER_DAY, "seen": _U_NOW},
+        },
+        "agy": {},
+        "agy_runs": {"five_hour": 0, "weekly": 0},
+    }
+    html = _ul_run(ul)
+    assert 'aria-label="Claude 5 h: 18% used, resets 9:50 AM"' in html
+    assert "Mon" not in html
+    assert 'aria-label="Claude week: 42% used, resets Wed' in html
+    assert "9:50 AM" in html
+
+
+def test_usage_line_agy_runs_fallback():
+    ul = {
+        "claude": {
+            "five_hour": {"used_pct": 18, "resets_at": _U_SAME_DAY, "seen": _U_NOW},
+        },
+        "agy": {},
+        "agy_runs": {"five_hour": 2, "weekly": 7},
+    }
+    html = _ul_run(ul)
+    txt = TAGS.sub("", html)
+    assert "agy 2 runs, 7 this week" in txt
+    assert "agy 5 h" not in txt and "agy week" not in txt
+
+
+def test_usage_line_escaping():
+    ul = {
+        "claude": {
+            "five_hour": {"used_pct": 18, "resets_at": _U_SAME_DAY, "seen": _U_NOW},
+        },
+        "agy": {},
+        "agy_runs": {"five_hour": XSS, "weekly": XSS},
+    }
+    # Force Intl.DateTimeFormat to emit markup to prove formatted strings are escaped
+    stub = (
+        "const _OrigDTF=Intl.DateTimeFormat;"
+        "Intl.DateTimeFormat=function(loc,opts){"
+        "if(opts&&opts.hour)return{format:()=>" + json.dumps(XSS) + "};"
+        "return new _OrigDTF(loc,opts);};"
+    )
+    html = _ul_run(ul, extra=stub)
+    assert "<img" not in html
+    assert "&lt;img src=x onerror=alert(1)&gt;" in html
+
+
+def test_usage_line_html_and_css_wiring():
+    h = board._HTML
+    assert "<div id=uline " in h
+    assert "@media (max-width:699px){#uline{display:grid" in h
+    assert "min-width:0" in h and "text-overflow:ellipsis" in h
+    assert "syncTopBars();" in h

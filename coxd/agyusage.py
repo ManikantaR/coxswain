@@ -181,3 +181,82 @@ def month(
             tokens += total_tokens(d)
             est_usd += estimate(d)
     return {"runs": runs, "tokens": tokens, "est_usd": est_usd}
+
+
+LIMIT_WINDOWS = ("five_hour", "weekly")
+LIMIT_WINDOW_KEYS = ("left_pct", "resets_at")
+_FIVE_HOURS_S = 5 * 3600
+_SEVEN_DAYS_S = 7 * 86400
+
+
+def clean_limits(body: object) -> tuple[dict | None, str]:
+    """Validate an agy-limits POST payload. Returns (cleaned_dict, error_message)."""
+    if not isinstance(body, dict):
+        return None, "body must be a JSON object"
+    extra = set(body.keys()) - set(LIMIT_WINDOWS)
+    if extra:
+        return None, f"unknown keys: {', '.join(sorted(str(k) for k in extra))}"
+    out: dict[str, dict] = {}
+    for wname in LIMIT_WINDOWS:
+        if wname not in body:
+            return None, f"missing {wname}"
+        w = body.get(wname)
+        if not isinstance(w, dict):
+            return None, f"{wname} must be a JSON object"
+        wextra = set(w.keys()) - set(LIMIT_WINDOW_KEYS)
+        if wextra:
+            return None, f"{wname} unknown keys: {', '.join(sorted(str(k) for k in wextra))}"
+        for k in LIMIT_WINDOW_KEYS:
+            if k not in w:
+                return None, f"{wname} missing {k}"
+        lp = w.get("left_pct")
+        if (
+            isinstance(lp, bool)
+            or not isinstance(lp, (int, float))
+            or not math.isfinite(lp)
+            or not (0 <= lp <= 100)
+        ):
+            return None, f"{wname}.left_pct must be a finite number in 0..100"
+        ra = w.get("resets_at")
+        if ra is not None and (
+            isinstance(ra, bool)
+            or not isinstance(ra, (int, float))
+            or not math.isfinite(ra)
+            or ra <= 0
+        ):
+            return None, f"{wname}.resets_at must be null or a finite number > 0"
+        out[wname] = {
+            "left_pct": float(lp),
+            "resets_at": float(ra) if ra is not None else None,
+        }
+    return out, ""
+
+
+def recent_runs(
+    all_evs: list[list[dict]],
+    now: float | None = None,
+) -> dict[str, int]:
+    """Count `agy-usage` events in the last 5 h and 7 d.
+
+    Window boundaries are inclusive at exactly 5 h (`now - 5*3600 <= ts <= now`)
+    and 7 d (`now - 7*86400 <= ts <= now`); future timestamps (`ts > now`) are excluded.
+    """
+    now_ts = time.time() if now is None else float(now)
+    cut_5h = now_ts - _FIVE_HOURS_S
+    cut_7d = now_ts - _SEVEN_DAYS_S
+    five_hour = 0
+    weekly = 0
+    for evs in all_evs:
+        for e in evs:
+            if e.get("kind") != "agy-usage":
+                continue
+            ts = e.get("ts")
+            if isinstance(ts, bool) or not isinstance(ts, (int, float)) or not math.isfinite(ts):
+                continue
+            if ts > now_ts:
+                continue
+            if ts >= cut_7d:
+                weekly += 1
+                if ts >= cut_5h:
+                    five_hour += 1
+    return {"five_hour": five_hour, "weekly": weekly}
