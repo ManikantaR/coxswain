@@ -35,6 +35,7 @@ import grade as grade_mod
 import intake
 import issue_counts
 import pii_health
+import quota
 import registry
 import review_actions
 import scorecard
@@ -948,10 +949,28 @@ def _tasks_payload(show_archived: bool = False) -> dict:
             "cost_trend": scorecard.weekly_cost_per_landed(all_tasks, evs_by_id, now, tz, weeks=8),
             "factory": {**factory.status(), "run_only_count": store.run_only_count(),
                         "alerts_7d": store.notify_counts(7),
-                        "health": health_payload()}, "intake": intake.status(), "pii": pii_health.pill(), "spend": spend_now}
+                        "health": health_payload()}, "intake": intake.status(), "pii": pii_health.pill(), "spend": spend_now,
+            "usage_limits": _usage_limits_view(all_evs, now)}
     timing_mod.record("step", "payload.aggregates", (time.perf_counter() - t_agg) * 1000.0,
                       quiet=True)
     return out
+
+
+def _usage_limits_view(all_evs: list[list[dict]], now: float) -> dict:
+    try:
+        ul = quota.usage_limits(now)
+    except Exception:
+        ul = None
+    try:
+        runs = agyusage.recent_runs(all_evs, now)
+    except Exception:
+        runs = {"five_hour": 0, "weekly": 0}
+    base = ul if isinstance(ul, dict) else {}
+    return {
+        "claude": base.get("claude") or {},
+        "agy": base.get("agy") or {},
+        "agy_runs": runs,
+    }
 
 
 async def index(_: Request) -> HTMLResponse:
@@ -1112,6 +1131,26 @@ async def api_task_agy_usage(req: Request) -> JSONResponse:
     if cleaned is None:
         return JSONResponse({"error": err}, status_code=400)
     store.append_event(tid, "agy-usage", cleaned)
+    return JSONResponse({"ok": True})
+
+
+async def api_agy_limits(req: Request) -> JSONResponse:
+    """The human's agy-next script posts current agy 5 h and weekly remaining limits."""
+    global _AGY_STATUS_GEN
+    if req.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
+        return JSONResponse({"error": "content-type must be application/json"}, status_code=415)
+    raw = await req.body()
+    if len(raw) > _AGY_STATUS_MAX_BODY:
+        return JSONResponse({"error": "body too large"}, status_code=413)
+    try:
+        body = json.loads(raw)
+    except ValueError:
+        return JSONResponse({"error": "invalid JSON"}, status_code=400)
+    cleaned, err = agyusage.clean_limits(body)
+    if cleaned is None:
+        return JSONResponse({"error": err}, status_code=400)
+    quota.note_agy_limits(cleaned, time.time())
+    _AGY_STATUS_GEN += 1
     return JSONResponse({"ok": True})
 
 
@@ -1914,6 +1953,7 @@ app = Starlette(middleware=[Middleware(_TimingMiddleware), Middleware(_GuardMidd
     Route("/api/task/{tid}/agy-choice", api_task_choice, methods=["POST"]),
     Route("/api/task/{tid}/agy-status", api_task_agy_status, methods=["POST"]),
     Route("/api/task/{tid}/agy-usage", api_task_agy_usage, methods=["POST"]),
+    Route("/api/agy-limits", api_agy_limits, methods=["POST"]),
     Route("/api/task/{tid}/stop", api_task_stop, methods=["POST"]),
     Route("/api/task/{tid}/hold", api_task_hold, methods=["POST"]),
     Route("/api/task/{tid}/run-only", api_task_run_only, methods=["POST"]),
@@ -2010,6 +2050,9 @@ header>#hostchip{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsi
 .conn{display:inline-flex;align-items:center;gap:6px}.cdot{width:8px;height:8px;border-radius:50%;background:var(--dim);flex:0 0 auto}.conn.ok .cdot{background:var(--ok)}.conn.warn .cdot{background:var(--warn)}.conn.bad .cdot{background:var(--bad)}.conn.warn{color:var(--warn)}.conn.bad{color:var(--bad)}
 #sysb{width:44px;height:44px;min-height:44px;padding:0;font-size:20px;line-height:1;border-radius:10px}
 #spline{display:block;width:100%;margin:0;border:0;border-bottom:1px solid var(--line);border-radius:0;background:var(--panel);color:var(--dim);text-align:left;padding:0 16px;min-height:36px;font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}#spline[hidden]{display:none}#spline.over{color:var(--bad);font-weight:600}
+#uline{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;width:100%;margin:0;border-bottom:1px solid var(--line);background:var(--panel);color:var(--dim);padding:6px 16px;font-size:12.5px}#uline[hidden]{display:none}.useg{display:inline-flex;align-items:center;gap:6px;flex:1 1 240px;min-width:0}.ulbl{color:var(--fg);font-weight:600;white-space:nowrap;flex:0 0 auto}.ubar{flex:0 0 56px;height:7px;border-radius:999px;background:var(--bg);border:1px solid var(--line);overflow:hidden;display:inline-block}.ubar>i{display:block;height:100%;border-radius:999px}.ubar.u-ok>i{background:var(--ok)}.ubar.u-warn>i{background:var(--warn)}.ubar.u-bad>i{background:var(--bad)}.udash{flex:0 0 auto;color:var(--dim)}.utxt{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.utxt b{color:var(--fg)}.utxt.u-ok b{color:var(--ok)}.utxt.u-warn b{color:var(--warn)}.utxt.u-bad b{color:var(--bad)}
+@media(max-width:1200px) and (min-width:700px){.useg{flex:1 1 calc(50% - 14px)}}
+@media (max-width:699px){#uline{display:grid;grid-template-columns:auto 56px minmax(0,1fr);align-items:center;gap:6px 8px;padding:8px 12px}.useg{display:contents}.ubar{width:56px}.udash{text-align:center}.useg.u-runs .utxt{grid-column:2 / -1}}
 #frow{display:flex;gap:8px;align-items:center;flex-wrap:wrap;max-width:820px;margin:0 auto;padding:8px 16px 0}#frow>*{margin-top:0}#frow button.pill{padding:3px 12px}#frow [hidden]{display:none}#sstrip{display:flex;flex-wrap:wrap;gap:6px;align-items:center;flex:1 1 100%;min-width:0}.sc{margin-top:0;white-space:nowrap;background:var(--panel);border:1px solid var(--line);border-radius:999px;color:var(--dim);padding:3px 10px;font-size:12.5px;cursor:pointer}.sc b{color:var(--fg)}.sc-warn{color:var(--warn);border-color:#5a4310}.sc-warn b{color:var(--warn)}.sc-ok{color:var(--ok);border-color:#1f4d2b}.sc-ok b{color:var(--ok)}.sc-work{color:#6cb6ff;border-color:#264c7a}.sc-work b{color:#6cb6ff}.sc[aria-pressed=true],#pst[aria-pressed=true]{background:#1f3a5a;color:#cfe6ff;border-color:#2c5a86}.sc[aria-pressed=true] b,#pst[aria-pressed=true] b{color:#fff}#lseg{display:inline-flex;border:1px solid var(--line);border-radius:999px;overflow:hidden}#lseg button{background:transparent;border:0;border-radius:0;color:var(--dim);padding:3px 12px;font-size:12.5px;cursor:pointer}#lseg button+button{border-left:1px solid var(--line)}#lseg button[aria-pressed=true],.rc[aria-pressed=true]{background:#1f3a5a;color:#cfe6ff}#rwrap{flex:1 1 100%;min-width:0}#rchips{display:flex;flex-wrap:nowrap;gap:6px;overflow-x:auto;scrollbar-width:none;padding-right:28px;-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 28px),transparent);mask-image:linear-gradient(to right,#000 calc(100% - 28px),transparent)}#rchips::-webkit-scrollbar{display:none}#rchips:empty{display:none}.rc{flex:0 0 auto;white-space:nowrap;background:transparent;border:1px solid var(--line);border-radius:999px;color:var(--dim);padding:3px 12px;font-size:12.5px;cursor:pointer}#orow{display:flex;flex-wrap:wrap;gap:6px;align-items:center;max-width:820px;margin:0 auto;padding:8px 16px 0}#orow[hidden],#odet[hidden]{display:none}#orchips{display:flex;flex-wrap:wrap;gap:6px;align-items:center}#ofold,.oc{flex:0 1 auto;white-space:normal;text-align:left;background:transparent;border:1px solid var(--line);border-radius:999px;color:var(--dim);padding:3px 12px;font-size:12.5px;cursor:pointer}#ofold:focus-visible{outline:2px solid var(--acc);outline-offset:2px}.oc b{color:var(--fg)}#ofold[aria-expanded=true],.oc[aria-expanded=true]{background:#1f3a5a;color:#cfe6ff;border-color:#2c5a86}.oc[aria-expanded=true] b{color:#fff}.oc-stale{color:var(--warn);border-color:#5a4310}#odet{max-width:820px;margin:6px auto 0;padding:8px 16px;background:var(--panel);border:1px solid var(--line);border-radius:10px;font-size:13px}#odet h4{margin:10px 0 4px;font-size:13px}#odet h4 span,#odet .dim,#odet .om{color:var(--dim)}#odet ul{list-style:none;margin:0;padding:0}#odet li{display:flex;flex-wrap:wrap;gap:4px 8px;padding:4px 0;border-top:1px solid var(--line)}#odet li a{color:#6cb6ff;overflow-wrap:anywhere;flex:1 1 200px}#odet .on{font-variant-numeric:tabular-nums}#oclose{float:right}#fsum{max-width:820px;margin:0 auto;padding:6px 16px 0;color:var(--dim);font-size:12.5px}#fsum[hidden]{display:none}#fsum button,#clr{background:none;border:0;color:#6cb6ff;cursor:pointer;padding:0 2px;font-size:inherit;text-decoration:underline}
 #spdet{border-bottom:1px solid var(--line);background:var(--panel)}#spdet[hidden]{display:none}#spdet>summary{cursor:pointer;user-select:none;max-width:820px;margin:0 auto;padding:10px 16px;color:var(--dim);font-size:12.5px}#mspend{border-bottom:0}
 #spendbody,#scbody,#agycmpbody,.pipe,pre{overflow-x:auto;max-width:100%}
@@ -2049,6 +2092,7 @@ header>#hostchip{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsi
 <div class=smsg id=rmsg></div>
 </div></div>
 <div id=app>
+<div id=uline role=region aria-label="Usage limits" hidden></div>
 <button id=spline hidden></button>
 <div id=v-inbox class=view>
 <div id=frow><div id=sstrip role=group aria-label="Filter by status"></div><div id=lseg role=group aria-label="Filter by lane"></div><div id=rwrap><div id=rchips role=group aria-label="Filter by repo"></div></div></div>
@@ -2217,7 +2261,10 @@ function renderAgyCompare(ac){var sec=document.getElementById('agycmp'),body=doc
 function renderHealth(h){const m=document.getElementById('shealth'),row=document.getElementById('hlthrow');if(!m||!h||typeof h!=='object')return;const n=v=>num(v)?String(v):'0';row.classList.toggle('warn',!!h.warn);m.innerHTML='<div>Restarts: '+esc(n(h.restarts_24h))+' (24 h) · '+esc(n(h.restarts_7d))+' (7 d)</div><div>Last restart: '+(num(h.last_restart_ts)?esc(ago(h.last_restart_ts))+' — '+esc(h.last_restart_reason||'unknown'):'none recorded')+'</div><div>DB lock waits (24 h): '+esc(n(h.lock_waits_24h))+' · gave up: <b>'+esc(n(h.lock_giveups_24h))+'</b></div>'+(h.last_crash_reason?'<div>Last crash: '+esc(h.last_crash_reason)+'</div>':'')}
 function renderFactory(f){if(!f)return;FACTORY_PAUSED=!!f.paused;document.getElementById('foff').hidden=!f.paused;{const n=Number(f.run_only_count)||0;document.getElementById('foffro').textContent=f.paused&&n>0?' · '+n+' running while the factory is off':''}document.getElementById('pcap').textContent=f.concurrency?' of '+f.concurrency:'';if(f.host)setHost(f.host);document.getElementById('fsw').setAttribute('aria-checked',f.paused?'false':'true');document.getElementById('ftxt').textContent=(f.paused?'OFF — nothing new starts; running tasks finish':'ON — picks up queued work')+(num(f.quota_blocked_until)?' · usage-limit wait until '+clock(f.quota_blocked_until):'');renderHealth(f.health);const al=document.getElementById('salerts');if(al&&Array.isArray(f.alerts_7d)){al.innerHTML=f.alerts_7d.length?f.alerts_7d.map(a=>'<div>'+esc(a.title)+' ×'+esc(String(a.n))+'</div>').join(''):'none'}}
 function agyChoiceHtml(c){const chips=c.findings.map(f=>'<li><span class="chip sev-'+esc(f.severity)+'">'+esc(f.severity)+'</span> '+esc(f.summary)+(f.file?' <code>'+esc(f.file)+(f.line?':'+esc(String(f.line)):'')+'</code>':'')+'</li>').join('');const dis=c.capped?' disabled title="'+esc(c.cap_reason||'')+'"':'';const cost=c.claude_cost!=null?'uses Claude quota, about $'+c.claude_cost.toFixed(2)+' last time':'uses Claude quota';return '<div class=agychoice><b>Review findings</b> (round '+c.round+')<ul>'+(chips||'<li>none listed</li>')+'</ul><div class=retryrow>'+(c.send_enabled?'<button class=agyc data-choice=send'+dis+'>Send to agy<br><small>you run agy-next again</small></button>':'')+'<button class=agyc data-choice=claude'+dis+'>Let Claude fix<br><small>'+esc(cost)+'</small></button></div>'+(c.capped?'<div class=meta>'+esc(c.cap_reason)+'</div>':'')+(c.send_enabled?'':'<div class=meta>agy gets only the reviewed plan; fixes are done by Claude</div>')+'</div>'}
-function render(s){LAST=s;const all=s.tasks;if(all.length&&showArchived){const have=new Set(all.map(t=>t.repo));let dropped=false;for(const r of Array.from(REPOS))if(!have.has(r)){REPOS.delete(r);dropped=true}if(dropped)syncUrl()}const F=curF(),C=filterCounts(all,F);s=Object.assign({},s,{tasks:applyFilters(all,F),needs_you:C.needs_you,needs_owner:C.needs_owner,retrying_soon:C.retrying_soon,active:C.active,stalled:C.stalled});GOT=true;clearTimeout(offT);{const sp=s.spend,sl=document.getElementById('spline');if(sp){sl.hidden=false;sl.classList.toggle('over',!!sp.banner);sl.textContent='$'+sp.mtd.toFixed(2)+' this month'+(sp.banner&&sp.limit!=null?' · over $'+String(+Number(sp.limit).toFixed(2))+' alert':'')+' ›'}else{sl.hidden=true}}STAGES=s.stages||STAGES;renderFactory(s.factory);renderSpend(s.model_spend,s.phase_bars,s.cost_trend,s.agy_spend);document.getElementById('spdet').hidden=document.getElementById('mspend').hidden;renderScorecard(s.scorecard);renderOutcomes(s.outcomes);renderAgyCompare(s.agy_compare);renderNextUp(nextUpRest(s.agy_queue,s.tasks));{const pd=document.getElementById('spii'),q=s.pii;if(q){pd.textContent=q.text;pd.style.color=q.level==='ok'?'':(q.level==='due'?'#e0b040':'#e07070')}else{pd.textContent='—';pd.style.color=''}}{if(s.tz)TZ=s.tz;const n=s.intake,el=document.getElementById('sintake');if(n&&n.at){const k=Number(n.taken)||0;el.textContent='Last checked '+fmt({hour:'numeric',minute:'2-digit',hourCycle:'h12'},n.at)+' · took '+k+' issue'+(k===1?'':'s')+(n.blocked?' · blocked ('+n.blocked+')':'')}else{el.textContent='not checked yet'}}renderStrip(C,F);setTabBadge('inbox',C.needs_owner);setTabBadge('archived',s.archived);document.querySelector('#pa b').textContent=s.active;
+function usageLineHtml(ul,tz,now){const z=tz||(typeof TZ!=='undefined'?TZ:'America/New_York'),n=num(now)?now:Date.now()/1000;const df=(o,ts)=>{try{return new Intl.DateTimeFormat('en-US',Object.assign({timeZone:z},o)).format(new Date(ts*1000)).replace(/[\\u202f\\u00a0]/g,' ')}catch(e){return new Intl.DateTimeFormat('en-US',o).format(new Date(ts*1000)).replace(/[\\u202f\\u00a0]/g,' ')}};const dk=ts=>df({year:'numeric',month:'numeric',day:'numeric'},ts),tod=dk(n);const fr=ts=>{if(!num(ts)||ts<=0)return '';return df(dk(ts)===tod?{hour:'numeric',minute:'2-digit'}:{weekday:'short',hour:'numeric',minute:'2-digit'},ts)};const seg=(lbl,w)=>{const ok=w&&typeof w==='object';const p=ok&&num(w.used_pct)?w.used_pct:null;const ra=ok&&num(w.resets_at)&&w.resets_at>0?w.resets_at:null;if(p===null||(ra!==null&&ra<=n))return '<span class="useg u-unk"><span class=ulbl>'+esc(lbl)+'</span> <span class=udash aria-hidden=true>\u2013</span> <span class=utxt>not known yet</span></span>';const pct=Math.max(0,Math.min(100,p)),cls=p>=90?'bad':p>=70?'warn':'ok',ps=String(Math.round(pct*10)/10)+'%';const rs=ra!==null?'resets '+fr(ra):'',age=ok&&num(w.seen)?n-w.seen:0,asOf=age>7200?'as of '+dur(age)+' ago':'';const aria=lbl+': '+ps+' used'+(rs?', '+rs:'')+(asOf?', '+asOf:'');const tail=[rs,asOf].filter(Boolean).join(' \u00b7 ');return '<span class=useg><span class=ulbl>'+esc(lbl)+'</span> <span class="ubar u-'+cls+'" role=img aria-label="'+esc(aria)+'"><i style="width:'+pct+'%"></i></span> <span class="utxt u-'+cls+'"><b>'+esc(ps)+'</b>'+(tail?' \u00b7 '+esc(tail):'')+'</span></span>'};const cl=ul&&typeof ul.claude==='object'?ul.claude:null,ag=ul&&typeof ul.agy==='object'?ul.agy:null,hasAgy=!!(ag&&(ag.five_hour||ag.weekly));const out=[seg('Claude 5 h',cl&&cl.five_hour),seg('Claude week',cl&&cl.seven_day)];if(hasAgy){out.push(seg('agy 5 h',ag.five_hour),seg('agy week',ag.weekly))}else{const r=ul&&typeof ul.agy_runs==='object'&&ul.agy_runs?ul.agy_runs:{};const r5=num(r.five_hour)?Math.floor(r.five_hour):0,rw=num(r.weekly)?Math.floor(r.weekly):0;out.push('<span class="useg u-runs"><span class=ulbl>agy</span> <span class=utxt>'+esc(String(r5))+' runs, '+esc(String(rw))+' this week</span></span>')}return out.join('')}
+let ulSig=null;
+function syncTopBars(){const ul=document.getElementById('uline'),sl=document.getElementById('spline');if(ul){const showUl=curView==='inbox'&&!!LAST;ul.hidden=!showUl;if(showUl){const h=usageLineHtml(LAST.usage_limits,TZ,Date.now()/1000);if(h!==ulSig){ul.innerHTML=h;ulSig=h}}}if(sl){const sp=LAST&&LAST.spend;if(sp){sl.classList.toggle('over',!!sp.banner);sl.textContent='$'+sp.mtd.toFixed(2)+' this month'+(sp.banner&&sp.limit!=null?' · over $'+String(+Number(sp.limit).toFixed(2))+' alert':'')+' ›'}sl.hidden=curView!=='spend'||!sp}}
+function render(s){LAST=s;if(s.tz)TZ=s.tz;const all=s.tasks;if(all.length&&showArchived){const have=new Set(all.map(t=>t.repo));let dropped=false;for(const r of Array.from(REPOS))if(!have.has(r)){REPOS.delete(r);dropped=true}if(dropped)syncUrl()}const F=curF(),C=filterCounts(all,F);s=Object.assign({},s,{tasks:applyFilters(all,F),needs_you:C.needs_you,needs_owner:C.needs_owner,retrying_soon:C.retrying_soon,active:C.active,stalled:C.stalled});GOT=true;clearTimeout(offT);syncTopBars();STAGES=s.stages||STAGES;renderFactory(s.factory);renderSpend(s.model_spend,s.phase_bars,s.cost_trend,s.agy_spend);document.getElementById('spdet').hidden=document.getElementById('mspend').hidden;renderScorecard(s.scorecard);renderOutcomes(s.outcomes);renderAgyCompare(s.agy_compare);renderNextUp(nextUpRest(s.agy_queue,s.tasks));{const pd=document.getElementById('spii'),q=s.pii;if(q){pd.textContent=q.text;pd.style.color=q.level==='ok'?'':(q.level==='due'?'#e0b040':'#e07070')}else{pd.textContent='—';pd.style.color=''}}{if(s.tz)TZ=s.tz;const n=s.intake,el=document.getElementById('sintake');if(n&&n.at){const k=Number(n.taken)||0;el.textContent='Last checked '+fmt({hour:'numeric',minute:'2-digit',hourCycle:'h12'},n.at)+' · took '+k+' issue'+(k===1?'':'s')+(n.blocked?' · blocked ('+n.blocked+')':'')}else{el.textContent='not checked yet'}}renderStrip(C,F);setTabBadge('inbox',C.needs_owner);setTabBadge('archived',s.archived);document.querySelector('#pa b').textContent=s.active;
 renderFilters(C,F,s);
 if(s.tz)TZ=s.tz;if(s.auto_archive_hours!=null)AA_HOURS=s.auto_archive_hours;const rk=LANE+'|'+(STATUS||'')+'|'+Array.from(REPOS).sort().join(',');const k=JSON.stringify(s.tasks.map(t=>[rk,t.id,t.title,t.status_text,t.ci_hold,t.issue_num,expanded.has(t.id),t.archived,t.plan_cost,t.timing&&[t.timing.started_at,t.timing.queued_at,t.timing.finished_at,t.timing.in_progress,t.timing.review_rounds,Math.floor((t.timing.paused_quota_s||0)/60)],t.lane,t.agy_pickup,t.claude_split,t.claude_total,t.waiting_since&&Math.floor(Date.now()/60000),t.agy_status&&[t.agy_status.ts,Math.floor(Date.now()/10000)],t.state,t.reason,t.run_only,FACTORY_PAUSED,t.held_from,t.cost,t.over_budget,t.outcome,t.plan_md&&t.plan_md.length,t.models,t.last,t.issue_url,t.resume_at,t.agy_round,t.quota_wait_at,t.agy_cmd,t.agy_wait,t.agy_usage,t.automerge_at,inboxGroup(t),s.agy_queue,t.pr_url,t.deployable,t.merged_at,t.deployed_at,t.last_deploy_at,t.auto_archive_at,(t.state==='landed'&&!t.archived?Math.floor(Date.now()/60000):0),s.auto_archive_hours,t.archived_at,t.archive_kind,t.stalled,t.idle_minutes,t.needs_kind,t.retry_in_s!=null?(t.retry_in_s>=60?Math.round(t.retry_in_s/60):t.retry_in_s):null,recentAll]));if(k===sig){for(const id of open){const el=document.querySelector('.card[data-id="'+CSS.escape(id)+'"] .feed');if(el)loadFeed(id,el)}return}sig=k;
 const changed=new Set();for(const t of s.tasks){if(prevState.has(t.id)&&prevState.get(t.id)!==t.state)changed.add(t.id);prevState.set(t.id,t.state)}
@@ -2469,6 +2516,7 @@ function setTabBadge(v,n){const el=document.getElementById('tb-'+v);if(!el)retur
 function ciBadgeCount(d){const rs=d&&Array.isArray(d.repos)?d.repos:[];let n=0;for(const r of rs){if(!r||typeof r!=='object')continue;const v=r.verdict,st=v&&typeof v==='object'?v.state:v;if(st==='stuck'||st==='failed')n++}return n}
 async function loadCi(){try{const r=await fetch('/api/ci');if(!r.ok)throw 0;const d=await r.json();setTabBadge('ci',ciBadgeCount(d));if(ciOpen)renderCi(d)}catch(e){if(ciOpen)document.getElementById('cibody').innerHTML='<div class=empty>Could not load CI status.</div>'}}
 function setView(v){if(!VIEWS.includes(v))v='inbox';const changed=v!==curView;curView=v;for(const n of VIEWS)document.getElementById('v-'+n).hidden=n!==v;for(const a of document.querySelectorAll('#tabs a')){const on=a.dataset.view===v;a.classList.toggle('on',on);if(on)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')}
+syncTopBars();
 ciOpen=v==='ci';if(ciTimer){clearInterval(ciTimer);ciTimer=null}if(ciOpen){loadCi();ciTimer=setInterval(loadCi,15000)}
 if(v==='spend')document.getElementById('spdet').open=true;
 if(v==='archived')loadArchived();

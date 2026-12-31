@@ -314,6 +314,7 @@ async def run_worker(worktree: Path, prompt: str, model: str, emit: Emit,
         async for msg in client.receive_response():
             if isinstance(msg, RateLimitEvent):
                 emit("rate_limit", {"info": str(msg.rate_limit_info)})
+                quota.note_windows(msg.rate_limit_info)
                 quota_reset_at = quota.rejected_reset_at(msg.rate_limit_info) or quota_reset_at
             elif isinstance(msg, AssistantMessage):
                 for b in msg.content:
@@ -439,6 +440,7 @@ async def review(diff: str, model: str, emit: Emit, effort: str = "medium",
         async for msg in query(prompt=f"# Diff\n```\n{diff}\n```\n\n{_CRITERIA}", options=options):
             if isinstance(msg, RateLimitEvent):
                 emit("rate_limit", {"info": str(msg.rate_limit_info)})
+                quota.note_windows(msg.rate_limit_info)
                 quota_reset_at = quota.rejected_reset_at(msg.rate_limit_info) or quota_reset_at
             elif isinstance(msg, AssistantMessage):
                 for b in msg.content:
@@ -626,6 +628,7 @@ async def plan(brief: str, model: str, emit: Emit, effort: str = "medium",
         async for msg in query(prompt=_PLAN_PROMPT + brief, options=options):
             if isinstance(msg, RateLimitEvent):
                 emit("rate_limit", {"info": str(msg.rate_limit_info)})
+                quota.note_windows(msg.rate_limit_info)
                 quota_reset_at = quota.rejected_reset_at(msg.rate_limit_info) or quota_reset_at
             elif isinstance(msg, ResultMessage):
                 result = msg
