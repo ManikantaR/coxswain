@@ -44,6 +44,12 @@ def repo(slug, queued, oldest_min=0, err=None, name=None):
             "summary": {"jobs_waiting": queued}}
 
 
+def repo_q(slug, entries, err=None, name=None):
+    q = [dict(e) for e in entries]
+    return {"slug": slug, "name": name, "queue": q, "runs_error": err,
+            "summary": {"jobs_waiting": len(q)}}
+
+
 class Sink:
     def __init__(self):
         self.calls = []
@@ -219,3 +225,42 @@ def test_second_long_hold_is_reported_again():
         run([repo(A, 0, 0)], sink, t=start + cb.LONG_HOLD_S + 120)  # released
     long = [c for c in sink.calls if c[3].get("kind") == "ci-hold-long"]
     assert len(long) == 2 and all(c[3].get("renew") is True for c in long)
+
+
+def test_dependabot_only_job_does_not_hold():
+    sink = Sink()
+    changed = run([repo_q(A, [{"waited_s": 4 * 3600, "dependabot": True}])], sink)
+    assert changed == []
+    assert not cb.is_held(A)
+    assert sink.calls == []
+
+
+def test_dependabot_plus_real_run_holds_and_counts_only_real():
+    sink = Sink()
+    r = repo_q(A, [
+        {"waited_s": 4 * 3600, "dependabot": True},
+        {"waited_s": 50 * 60, "dependabot": False},
+    ])
+    assert r["summary"]["jobs_waiting"] == 2
+    run([r], sink)
+    assert cb.is_held(A)
+    assert cb.hold_info(A)["text"] == "held: CI queue deep (1 queued, oldest 50 min)"
+
+
+def test_held_repo_with_only_dependabot_left_is_released():
+    sink = Sink()
+    run([repo(A, 8, 50)], sink)
+    assert cb.is_held(A) and len(sink.calls) == 1
+    run([repo_q(A, [{"waited_s": 4 * 3600, "dependabot": True}])], sink)
+    assert not cb.is_held(A)
+    assert len(sink.calls) == 2
+    assert sink.calls[1][3].get("kind") == "ci-hold-release"
+
+
+def test_dependabot_pr_test_run_and_missing_key_still_count():
+    sink = Sink()
+    run([repo_q(A, [{"waited_s": 50 * 60, "dependabot": False}])], sink)
+    assert cb.is_held(A)
+    sink_b = Sink()
+    run([repo_q(B, [{"waited_s": 50 * 60}])], sink_b)
+    assert cb.is_held(B)

@@ -31,6 +31,8 @@ _DEPENDABOT_RUN_RE = re.compile(
 )
 _STUCK_IDLE_S = 1800
 _STUCK_MAX_S = 7200
+_DEPENDABOT_NOTE_S = 2700
+_DEPENDABOT_PATH = "dynamic/dependabot/dependabot-updates"
 _WAIT_AMBER_S = 3600
 _WAIT_RED_S = 21600
 _TTL_S = 30.0
@@ -94,6 +96,9 @@ def _extract_runs(data: dict) -> list[dict]:
     for run in raw_runs:
         if not isinstance(run, dict):
             continue
+        path = str(run.get("path") or "")
+        event = run.get("event")
+        is_dependabot = path == _DEPENDABOT_PATH and event in (None, "", "dynamic")
         out.append({
             "id": run.get("id"),
             "name": str(run.get("name") or ""),
@@ -101,6 +106,8 @@ def _extract_runs(data: dict) -> list[dict]:
             "prs": _run_prs(run),
             "created_at": run.get("created_at"),
             "html_url": str(run.get("html_url") or ""),
+            "path": path,
+            "dependabot": is_dependabot,
         })
     return out
 
@@ -253,6 +260,29 @@ def _fmt_wait(seconds: int) -> str:
     return f"{s} s"
 
 
+def _fmt_wait_compact(seconds: int) -> str:
+    s = max(0, int(seconds))
+    hours = s // 3600
+    minutes = (s % 3600) // 60
+    if hours:
+        return f"{hours}h{minutes}m"
+    return f"{minutes}m"
+
+
+def _dependabot_note(queue_rows: list[dict]) -> str | None:
+    """Return a note when the oldest queued Dependabot update has waited over 45 min."""
+    dep_waits = [int(q.get("waited_s") or 0) for q in queue_rows if q.get("dependabot")]
+    if not dep_waits:
+        return None
+    oldest_s = max(dep_waits)
+    if oldest_s <= _DEPENDABOT_NOTE_S:
+        return None
+    return (
+        f"A Dependabot update has waited {_fmt_wait_compact(oldest_s)} and never started. "
+        'Check "Dependabot on self-hosted runners" in the repo\'s GitHub settings.'
+    )
+
+
 def _wait_level(waited_s: int) -> str:
     if waited_s > _WAIT_RED_S:
         return "red"
@@ -271,8 +301,10 @@ def compute_verdict(
     """Return {state: 'stuck'|'busy'|'ok', reason: str} for one repo's CI status."""
     idle = int(summary.get("idle") or 0)
     jobs_running = int(summary.get("jobs_running") or 0)
-    jobs_waiting = max(int(summary.get("jobs_waiting") or 0), len(queue))
-    oldest_s = max((int(q.get("waited_s") or 0) for q in queue), default=0)
+    real_queue = [q for q in queue if not q.get("dependabot")]
+    n_dependabot = len(queue) - len(real_queue)
+    jobs_waiting = max(int(summary.get("jobs_waiting") or 0) - n_dependabot, len(real_queue))
+    oldest_s = max((int(q.get("waited_s") or 0) for q in real_queue), default=0)
 
     has_idle = bool(runners_visible and not hosted and idle > 0)
     stuck_idle = has_idle and oldest_s > _STUCK_IDLE_S
@@ -385,6 +417,7 @@ def shape_repo(
             "url": str(run.get("html_url") or ""),
             "elapsed_s": elapsed_s,
             "task_id": None,
+            "dependabot": bool(run.get("dependabot")),
         })
 
     queue_rows: list[dict] = []
@@ -401,6 +434,7 @@ def shape_repo(
             "waited_s": waited_s,
             "wait_level": _wait_level(waited_s),
             "task_id": None,
+            "dependabot": bool(run.get("dependabot")),
         })
     queue_rows.sort(key=lambda r: r["waited_s"], reverse=True)
 
@@ -431,6 +465,7 @@ def shape_repo(
         "verdict": compute_verdict(summary, queue_rows, runners_visible, hosted, runs_error),
         "runs_error": runs_error,
         "ci_note": None,
+        "dependabot_note": _dependabot_note(queue_rows),
         "quarantine_expired": [],
     }
 
@@ -549,6 +584,7 @@ def _refresh(ts: float) -> dict:
                 "verdict": compute_verdict(summary, [], False, False, err),
                 "runs_error": err,
                 "ci_note": ci_note,
+                "dependabot_note": None,
                 "name": name,
                 "quarantine_expired": q_expired,
             }

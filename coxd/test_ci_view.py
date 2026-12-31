@@ -196,6 +196,7 @@ def test_wait_time_and_clock_skew() -> None:
         "waited_s": 150,
         "wait_level": "",
         "task_id": None,
+        "dependabot": False,
     }
     assert shaped["queue"][1]["waited_s"] == 0
 
@@ -806,6 +807,113 @@ def test_task_id_matching_and_ci_note_in_refresh() -> None:
     assert alpha["queue"][1]["task_id"] is None
     assert alpha["ci_note"] is not None and "mypy" in alpha["ci_note"]
     assert by_slug["owner-test/repo-beta"]["ci_note"] is None
+
+
+def test_extract_runs_dependabot_flag() -> None:
+    runs = ci_view._extract_runs({
+        "workflow_runs": [
+            {
+                "id": 1,
+                "name": "Dependabot Updates",
+                "head_branch": "main",
+                "path": "dynamic/dependabot/dependabot-updates",
+                "event": "dynamic",
+                "created_at": "2026-11-29T08:00:00Z",
+                "html_url": "https://github.com/acme-test/repo-a/actions/runs/1",
+            },
+            {
+                "id": 2,
+                "name": "pip in /app for ruff",
+                "head_branch": "dependabot/pip/ruff-1.0",
+                "path": ".github/workflows/ci.yml",
+                "event": "pull_request",
+                "created_at": "2026-11-29T08:00:00Z",
+                "html_url": "https://github.com/acme-test/repo-a/actions/runs/2",
+            },
+            {
+                "id": 3,
+                "name": "CI",
+                "head_branch": "main",
+                "created_at": "2026-11-29T08:00:00Z",
+                "html_url": "https://github.com/acme-test/repo-a/actions/runs/3",
+            },
+        ]
+    })
+    assert [r["dependabot"] for r in runs] == [True, False, False]
+    assert runs[0]["path"] == "dynamic/dependabot/dependabot-updates"
+    assert runs[1]["path"] == ".github/workflows/ci.yml"
+    assert runs[2]["path"] == ""
+
+
+def test_dependabot_queued_update_ignored_for_verdict_and_noted() -> None:
+    now = datetime(2026, 11, 29, 12, 0, 0, tzinfo=UTC).timestamp()
+
+    def iso_ago(sec: int) -> str:
+        return datetime.fromtimestamp(now - sec, tz=UTC).isoformat()
+
+    runners = [{"name": "runner-test-1", "status": "online", "busy": False}]
+
+    # Only a Dependabot update job waiting 4 hours -> ok, noted, verdict ok (no badge count).
+    dep_4h = {
+        "id": 10,
+        "name": "Dependabot Updates",
+        "head_branch": "main",
+        "prs": [],
+        "created_at": iso_ago(4 * 3600),
+        "html_url": "https://github.com/acme-test/repo-a/actions/runs/10",
+        "path": "dynamic/dependabot/dependabot-updates",
+        "dependabot": True,
+    }
+    shaped_4h = ci_view.shape_repo("acme-test/repo-a", runners, [], [dep_4h], {}, now)
+    assert shaped_4h["verdict"]["state"] == "ok"
+    assert shaped_4h["queue"][0]["dependabot"] is True
+    assert shaped_4h["dependabot_note"] is not None
+    assert "waited 4h0m and never started" in shaped_4h["dependabot_note"]
+    assert "Dependabot on self-hosted runners" in shaped_4h["dependabot_note"]
+
+    # Wait formatting matches 3h49m and <= 45 min suppresses the note.
+    dep_30m = {**dep_4h, "id": 11, "created_at": iso_ago(30 * 60)}
+    shaped_30m = ci_view.shape_repo("acme-test/repo-a", runners, [], [dep_30m], {}, now)
+    assert shaped_30m["verdict"]["state"] == "ok"
+    assert shaped_30m["dependabot_note"] is None
+
+    # Dependabot waiting 4 hours + real run waiting 10 minutes -> busy, 1 waiting, note shown.
+    real_10m = {
+        "id": 12,
+        "name": "CI",
+        "head_branch": "feat-test",
+        "prs": [101],
+        "created_at": iso_ago(10 * 60),
+        "html_url": "https://github.com/acme-test/repo-a/actions/runs/12",
+        "path": ".github/workflows/ci.yml",
+        "dependabot": False,
+    }
+    shaped_mix = ci_view.shape_repo(
+        "acme-test/repo-a", runners, [], [dep_4h, real_10m], {}, now
+    )
+    assert shaped_mix["verdict"]["state"] == "busy"
+    assert "1 waiting in queue" in shaped_mix["verdict"]["reason"]
+    assert shaped_mix["dependabot_note"] is not None
+    assert "4h0m" in shaped_mix["dependabot_note"]
+
+    # A test workflow run on a Dependabot PR is NOT marked and still reaches stuck > 2 h.
+    raw = ci_view._extract_runs({
+        "workflow_runs": [
+            {
+                "id": 13,
+                "name": "CI",
+                "head_branch": "dependabot/pip/pytest-8.0",
+                "pull_requests": [{"number": 102}],
+                "created_at": iso_ago(2 * 3600 + 60),
+                "html_url": "https://github.com/acme-test/repo-a/actions/runs/13",
+                "path": ".github/workflows/ci.yml",
+            }
+        ]
+    })
+    assert raw[0]["dependabot"] is False
+    shaped_pr = ci_view.shape_repo("acme-test/repo-a", [], [], raw, {}, now)
+    assert shaped_pr["verdict"]["state"] == "stuck"
+    assert shaped_pr["dependabot_note"] is None
 
 
 if __name__ == "__main__":
