@@ -7,6 +7,7 @@ it leaves only once the queue is at or below `release_queue` AND the oldest wait
 `release_wait_min` (hysteresis; in between the previous state is kept). Tasks already in
 CI keep going. One alert per enter and per leave; quiet hours are handled by `notify`
 (delivered silently). State is persisted so a restart neither forgets a hold nor re-alerts.
+Dependabot update jobs (waiting for GitHub's Dependabot runner setting) are ignored.
 
 Env defaults: COXD_CI_HOLD_QUEUE (6), COXD_CI_HOLD_WAIT_MIN (45), COXD_CI_RELEASE_QUEUE (3),
 COXD_CI_RELEASE_WAIT_MIN (15). Per-repo registry override: `ci_backpressure`
@@ -152,9 +153,11 @@ def _observe(repo: dict) -> tuple[int, int] | None:
         return None
     summary = repo.get("summary") if isinstance(repo.get("summary"), dict) else {}
     try:
-        queued = max(int(summary.get("jobs_waiting") or 0), len(queue))
-        oldest = max((int(q.get("waited_s") or 0) for q in queue if isinstance(q, dict)),
-                     default=0)
+        entries = [q for q in queue if isinstance(q, dict)]
+        real = [q for q in entries if not q.get("dependabot")]
+        n_dependabot = len(entries) - len(real)
+        queued = max(0, int(summary.get("jobs_waiting") or 0) - n_dependabot, len(real))
+        oldest = max((int(q.get("waited_s") or 0) for q in real), default=0)
     except (TypeError, ValueError):
         return None
     return queued, oldest

@@ -2483,6 +2483,7 @@ h+='<div class=card><div class=row style="flex-wrap:wrap">'+ciVerdictPill(repo.v
 if(repo.hold&&repo.hold.text){h+='<div class="cinote cihold">'+esc(repo.hold.text)+'</div>'}
 if(repo.verdict&&repo.verdict.reason){h+='<div class=meta style="margin-top:4px">'+esc(repo.verdict.reason)+'</div>'}
 if(repo.ci_note){h+='<div class=cinote>'+esc(repo.ci_note)+'</div>'}
+if(repo.dependabot_note){h+='<div class=cinote>'+esc(repo.dependabot_note)+'</div>'}
 if(Array.isArray(repo.quarantine_expired)){for(const q of repo.quarantine_expired){h+='<div class=cinote>Quarantine expired '+esc(String(q.expiry))+': '+esc(String(q.test_id))+' - fix the test or remove the entry via a reviewed PR</div>'}}
 h+='<div class=cisum>';
 if(repo.runners_visible&&!repo.hosted){h+='<span class=pill>idle <b>'+esc(String(Number(sum.idle)||0))+'</b></span><span class=pill>busy <b>'+esc(String(Number(sum.busy)||0))+'</b></span><span class=pill>offline <b>'+esc(String(Number(sum.offline)||0))+'</b></span>'}
