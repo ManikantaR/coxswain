@@ -597,6 +597,18 @@ for t in tasks if isinstance(tasks, list) else []:
 print(state or "missing")
 PY
 }
+batch_round() { # <id>: print the round of the task's plan; fails if it cannot be read
+  curl -fsS -m 15 --connect-timeout 5 "${COXD_URL%/}/api/task/$1/plan" -o "$tmp/plan-now.json" </dev/null 2>/dev/null || return 1
+  python3 -I - "$tmp/plan-now.json" <<'PY' 2>/dev/null
+import json, sys
+r = json.load(open(sys.argv[1])).get("round")
+if isinstance(r, str) and r.isdigit():
+    r = int(r)
+if not isinstance(r, int) or isinstance(r, bool):
+    r = 1
+print(r)
+PY
+}
 run_batch() {
   trap 'exit 130' INT TERM
   # AGY_NEXT_COUNTDOWN_SECS is for tests only: it can only shorten the 90 second wait.
@@ -606,7 +618,7 @@ run_batch() {
   esac
   [ "$secs_cfg" -le 90 ] || secs_cfg=90
 
-  local rl_file="$tmp/rate-limit" n=${#batch_ids[@]} id i=0 ans rc secs st k
+  local rl_file="$tmp/rate-limit" n=${#batch_ids[@]} id i=0 ans rc secs st k rnd_now
   local ids=() models=() displays=() line m
 
   check_global_lock
@@ -722,6 +734,17 @@ PY
     if [ "$st" != "waiting_agy" ]; then
       batch_stopped=$id
       if [ "$st" = "unreachable" ]; then batch_why="board unreachable"; else batch_why="no longer waiting_agy (state: $st)"; fi
+      batch_summary
+      exit 1
+    fi
+
+    rnd_now=$(batch_round "$id") || rnd_now="unreachable"
+    if [ "$rnd_now" = "unreachable" ]; then
+      batch_stopped=$id batch_why="board unreachable"
+      batch_summary
+      exit 1
+    elif [ "$rnd_now" -gt 1 ]; then
+      batch_stopped=$id batch_why="now on round $rnd_now: fix rounds are not sent to agy"
       batch_summary
       exit 1
     fi
@@ -1307,7 +1330,11 @@ check_refused() {
 import json, re, sys
 
 out_path, err_path = sys.argv[1:3]
-pat = re.compile(r"\b401\b|\b403\b|permission denied|suspended|disabled|terms of service", re.IGNORECASE)
+pat = re.compile(r"\b401\b|\b403\b|permission denied|terms of service", re.IGNORECASE)
+# "suspended" / "disabled" count only on a line that also speaks of an account, access,
+# user, project or permission; alone they are usually a harmless warning.
+weak = re.compile(r"suspended|disabled", re.IGNORECASE)
+ctx = re.compile(r"account|access|user|project|permission", re.IGNORECASE)
 rl = re.compile(r"\b429\b|quota|rate[ _-]limit", re.IGNORECASE)
 
 def is_error_event(ev):
@@ -1340,7 +1367,7 @@ except OSError:
     pass
 if any(rl.search(t) for t in texts):
     sys.exit(1)
-sys.exit(0 if any(pat.search(t) for t in texts) else 1)
+sys.exit(0 if any(pat.search(t) or (weak.search(t) and ctx.search(t)) for t in texts) else 1)
 PY
 }
 
@@ -1438,7 +1465,7 @@ if [ -n "$(git status --porcelain)" ]; then
   git add -A
   git commit -q -m "agy: $tid round $round"
 fi
-git diff --stat "$base"..HEAD
+git --no-pager diff --stat "$base"..HEAD
 final_status "finished, publishing"
 
 tokens=$(cat "$tmp/usage.json" 2>/dev/null || true)

@@ -1,9 +1,13 @@
 """Tests for `agy-next --batch`: one yes for up to three named tasks."""
+import fcntl
 import http.server
 import json
 import os
 import pty
+import select
+import struct
 import subprocess
+import termios
 import threading
 
 import pytest
@@ -15,6 +19,8 @@ OK_RESULT = '{"type":"result","subtype":"success","usage":{"input_tokens":3,"out
 # Per-task fake agy behaviours (shell snippets; cwd is the task's worktree).
 CH = 'echo "change $ID" > "$ID.txt"\n'
 GOOD = f'echo "change $ID" > "$ID.txt"\necho \'{OK_RESULT}\'\n'
+WARN_SUSP = 'echo "feature disabled; cache suspended" >&2\n'
+WARN_ACCT = 'echo "warning: account disabled for this user" >&2\n'
 BEHAVIOURS = {
     "good": GOOD,
     "nonzero_changed": GOOD + "exit 1\n",
@@ -23,6 +29,12 @@ BEHAVIOURS = {
     "error_event": GOOD + 'echo \'{"type":"error","message":"boom"}\'\n',
     "is_error": 'echo "change $ID" > "$ID.txt"\necho \'{"type":"result","is_error":true}\'\n',
     "no_changes": f"echo '{OK_RESULT}'\n",
+    "many_files": (
+        'for n in $(seq 1 80); do echo "$n" > "$ID-$n.txt"; done\n'
+        f"echo '{OK_RESULT}'\n"
+    ),
+    "warn_suspended": WARN_SUSP + GOOD,
+    "warn_account": WARN_ACCT + GOOD + "exit 1\n",
     "usage_limit": CH + 'echo "429 Too Many Requests: quota exceeded" >&2\nexit 1\n',
     "refused_403": CH + 'echo \'{"type":"error","message":"403 Forbidden"}\'\nexit 1\n',
     "refused_stderr": CH + 'echo "permission denied for this account" >&2\nexit 1\n',
@@ -39,13 +51,16 @@ class Env:
     pass
 
 
-def make(tmp_path, behaviours=None, rounds=None, states=None, flip=None, ids=(T1, T2, T3)):
+def make(tmp_path, behaviours=None, rounds=None, states=None, flip=None, ids=(T1, T2, T3),
+         qmodel=None, flip_round=None):
     behaviours = behaviours or {}
     env, bare = setup(tmp_path, "exit 0\n")
     base = sh("git", "rev-parse", "HEAD", cwd=tmp_path / "repo/proj").strip()
     bin_ = tmp_path / "bin"
     calls = tmp_path / "agy_calls.log"
     calls.write_text("")
+    models = tmp_path / "agy_models.log"
+    models.write_text("")
     beh = tmp_path / "behave"
     beh.mkdir()
     for i in ids:
@@ -55,6 +70,8 @@ def make(tmp_path, behaviours=None, rounds=None, states=None, flip=None, ids=(T1
         '[ "$1" = usage ] && exit 2\n'
         "ID=$(printf '%s' \"$2\" | sed -n 's/.*TASKID=\\([A-Za-z0-9._-]*\\).*/\\1/p' | head -1)\n"
         f'echo "$ID" >> "{calls}"\n'
+        'while [ $# -gt 0 ]; do [ "$1" = --model ] && M=$2; shift; done\n'
+        f'echo "$ID $M" >> "{models}"\n'
         f'. "{beh}/$ID"\n'
     )
     sleep_log = tmp_path / "sleep.log"
@@ -78,11 +95,13 @@ def make(tmp_path, behaviours=None, rounds=None, states=None, flip=None, ids=(T1
                 counter["tasks"] += 1
                 if flip and counter["tasks"] >= flip[0]:
                     state[flip[1]] = flip[2]
+                if flip_round and counter["tasks"] >= flip_round[0]:
+                    rnd[flip_round[1]] = flip_round[2]
                 return self._send({"tasks": [{"id": i, "state": state[i]} for i in ids]})
             if self.path == "/api/agy/queue":
                 rows = [{"id": i, "repo": "proj", "issue": 100 + n, "title": f"Title {n}",
                          "files": ["a.py", "b.py"], "status": "ready",
-                         "model": "gemini-4-hydrogen-high"} for n, i in enumerate(ids)]
+                         "model": qmodel or "gemini-4-hydrogen-high"} for n, i in enumerate(ids)]
                 return self._send({"queue": rows})
             if self.path.startswith("/api/task/") and self.path.endswith("/plan"):
                 tid = self.path.split("/")[3]
@@ -108,6 +127,7 @@ def make(tmp_path, behaviours=None, rounds=None, states=None, flip=None, ids=(T1
     env["AGY_NEXT_COUNTDOWN_SECS"] = "0"
     e = Env()
     e.env, e.bare, e.srv, e.calls, e.sleep_log, e.state = env, bare, srv, calls, sleep_log, state
+    e.models = models
     return e
 
 
@@ -124,6 +144,43 @@ def run_tty(e, args, answer="y\n", env_extra=None, timeout=60):
     finally:
         os.close(master)
     return p.returncode, out, err
+
+
+def run_full_tty(e, args, answers="y\n", env_extra=None, timeout=90):
+    """stdin AND stdout are a 24-line pseudo-terminal (so git would page); returns (rc, out)."""
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+    env = {**e.env, **(env_extra or {})}
+    p = subprocess.Popen([str(SCRIPT), *args], env=env, stdin=slave, stdout=slave,
+                         stderr=subprocess.PIPE, text=True)
+    os.close(slave)
+    os.write(master, answers.encode())
+    buf = b""
+    try:
+        while True:
+            if not select.select([master], [], [], timeout)[0]:
+                p.kill()
+                break
+            try:
+                d = os.read(master, 65536)
+            except OSError:
+                break
+            if not d:
+                break
+            buf += d
+        p.wait(timeout=timeout)
+    finally:
+        os.close(master)
+        p.stderr.close()
+    return p.returncode, buf.decode(errors="replace")
+
+
+def fake_pager(e, tmp_path):
+    log = tmp_path / "pager.log"
+    pg = tmp_path / "fakepager"
+    pg.write_text(f'#!/bin/sh\necho called >> "{log}"\ncat\n')
+    pg.chmod(0o755)
+    return log, {"GIT_PAGER": str(pg), "PAGER": str(pg)}
 
 
 def run_pipe(e, args, stdin="y\n", env_extra=None):
@@ -347,3 +404,77 @@ def test_refused_access_in_next_and_single_run(tmp_path, args):
     assert rc == 4
     assert err.count(MSG) == 1
     assert "Publish" not in out and branches(e) == []
+
+
+def test_single_run_never_pages_the_diff_stat(tmp_path):
+    e = make(tmp_path, behaviours={T1: "many_files"}, ids=(T1,))
+    log, genv = fake_pager(e, tmp_path)
+    rc, out = run_full_tty(e, [T1], answers="y\n", env_extra=genv)
+    assert not log.exists()
+    assert "80 files changed" in out
+    assert "Publish coxd-agy/task-test-1 to origin? [y/N]" in out
+    assert rc == 0 and [b for b in branches(e) if b != "*"] == [f"coxd-agy/{T1}"]
+
+
+def test_batch_never_pages_the_diff_stat(tmp_path):
+    e = make(tmp_path, behaviours={T1: "many_files", T2: "many_files"}, ids=(T1, T2))
+    log, genv = fake_pager(e, tmp_path)
+    rc, out = run_full_tty(e, ["--batch", T1, T2], answers="y\n", env_extra=genv)
+    assert not log.exists()
+    assert out.count("80 files changed") == 2
+    assert rc == 0 and agy_calls(e) == [T1, T2]
+    assert len([b for b in branches(e) if b != "*"]) == 2
+
+
+def test_next_never_pages_the_diff_stat(tmp_path):
+    e = make(tmp_path, behaviours={T1: "many_files"}, ids=(T1,))
+    log, genv = fake_pager(e, tmp_path)
+    rc, out = run_full_tty(e, ["--next"], answers="y\ny\n", env_extra=genv)
+    assert not log.exists()
+    assert "80 files changed" in out and "Publish coxd-agy/task-test-1" in out
+
+
+def test_harmless_suspended_or_disabled_warning_does_not_stop(tmp_path):
+    e = make(tmp_path, behaviours={T1: "warn_suspended", T2: "warn_suspended"}, ids=(T1, T2))
+    rc, out, err = run_tty(e, ["--batch", T1, T2])
+    assert rc == 0, err
+    assert MSG not in err
+    assert agy_calls(e) == [T1, T2]
+
+
+def test_suspended_with_account_context_stops_with_4(tmp_path):
+    e = make(tmp_path, behaviours={T2: "warn_account"})
+    rc, out, err = run_tty(e, ["--batch", T1, T2, T3])
+    assert rc == 4 and MSG in err
+    assert agy_calls(e) == [T1, T2]
+
+
+def test_task_that_went_to_round_two_before_its_turn_is_not_run(tmp_path):
+    # /api/tasks: 1 = preflight, 2 = before task 1, 3 = before task 2
+    e = make(tmp_path, flip_round=(3, T2, 2))
+    rc, out, err = run_tty(e, ["--batch", T1, T2, T3])
+    assert rc == 1
+    assert agy_calls(e) == [T1]
+    assert [b for b in branches(e) if b != "*"] == [f"coxd-agy/{T1}"]
+    line = last_line(out)
+    assert f"stopped: {T2} (now on round 2" in line and line.endswith(f"not started: {T3}")
+
+
+@pytest.mark.parametrize("qm", ["gemini-4-carbon-high", "gemini-4-neon-xhigh", "x.y_z"])
+def test_queue_model_outside_allowed_list_falls_back_to_default(tmp_path, qm):
+    e = make(tmp_path, qmodel=qm, ids=(T1,))
+    rc, out, err = run_tty(e, ["--batch", T1])
+    assert rc == 0, err
+    assert e.models.read_text().split() == [T1, "gemini-4-neon-high"]
+
+
+def test_allowed_queue_model_is_used_and_agy_model_wins(tmp_path):
+    e = make(tmp_path, qmodel="gemini-4-hydrogen-low", ids=(T1,))
+    rc, out, err = run_tty(e, ["--batch", T1])
+    assert rc == 0, err
+    assert e.models.read_text().split() == [T1, "gemini-4-hydrogen-low"]
+    (tmp_path / "b").mkdir()
+    e2 = make(tmp_path / "b", qmodel="gemini-4-hydrogen-low", ids=(T1,))
+    rc, out, err = run_tty(e2, ["--batch", T1], env_extra={"AGY_MODEL": "gemini-4-neon-medium"})
+    assert rc == 0, err
+    assert e2.models.read_text().split() == [T1, "gemini-4-neon-medium"]

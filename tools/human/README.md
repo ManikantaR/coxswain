@@ -84,7 +84,7 @@ given are run, in that order.
    with no terminal on stdin it refuses (exit `2`), so nothing can pipe in a `y`.
 4. **Run:** each task runs as `--next` runs it (foreground, sandbox on, session-only permissions,
    global lock), with a 90 second countdown between tasks (`Ctrl-C` stops). Just before each
-   task it checks again that the task is still `waiting_agy`; if not, it stops.
+   task it checks again that the task is still `waiting_agy` and still on round 1; if not, it stops.
 5. **Publish:** after a good run the task is published without asking again, and only to its own
    `coxd-agy/<task-id>` branch.
 
@@ -111,8 +111,8 @@ which one stopped and why, and which were not started, for example
 | `130` | `Ctrl-C` |
 
 **Access refused (also for `--next` and single runs).** If agy's stderr or an error event in its
-stream contains `401`, `403`, `permission denied`, `suspended`, `disabled` or
-`terms of service`, agy-next prints `agy refused access. Do not run it again until you have
+stream contains `401`, `403`, `permission denied` or `terms of service` (or `suspended` /
+`disabled` on a line that also mentions an account, access, user, project or permission), agy-next prints `agy refused access. Do not run it again until you have
 checked your account.`, exits `4`, and does not offer to publish (the worktree is left as it is).
 Like the usage-limit check it reads only stderr and error events, never the model's own text or
 your files. A usage limit (exit `3`) wins if both appear.
