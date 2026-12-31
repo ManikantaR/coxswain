@@ -357,3 +357,59 @@ def test_usage_line_html_and_css_wiring():
     assert "@media (max-width:699px){#uline{display:grid" in h
     assert "min-width:0" in h and "text-overflow:ellipsis" in h
     assert "syncTopBars();" in h
+
+
+def test_usage_line_parts_in_separate_spans_known():
+    ul = {
+        "claude": {
+            "five_hour": {"used_pct": 18, "resets_at": _U_SAME_DAY, "seen": _U_NOW},
+        },
+        "agy": {},
+        "agy_runs": {"five_hour": 0, "weekly": 0},
+    }
+    html = _ul_run(ul)
+    assert "<span class=up><b>18%</b></span>" in html
+    assert re.search(r"<span class=ur>resets [^<]+</span>", html)
+    assert "class=ua" not in html and "as of" not in html
+
+
+def test_usage_line_parts_in_separate_spans_old():
+    ul = {
+        "claude": {
+            "five_hour": {"used_pct": 91.5, "resets_at": _U_OTHER_DAY, "seen": _U_NOW - 3 * 3600},
+        },
+        "agy": {},
+        "agy_runs": {"five_hour": 0, "weekly": 0},
+    }
+    html = _ul_run(ul)
+    assert "<span class=up><b>91.5%</b></span>" in html
+    assert re.search(r"<span class=ur>resets [^<]+</span>", html)
+    assert "<span class=ua>as of 3h00m ago</span>" in html
+    txt = TAGS.sub("", html)
+    assert "91.5% \u00b7 resets Wed 9:50 AM \u00b7 as of 3h00m ago" in txt
+
+
+def test_usage_line_unknown_own_span():
+    ul = {
+        "claude": {
+            "five_hour": {"used_pct": None, "resets_at": None, "seen": _U_NOW},
+        },
+        "agy": {},
+        "agy_runs": {"five_hour": 0, "weekly": 0},
+    }
+    html = _ul_run(ul)
+    m = re.search(r"<span([^>]*)>not known yet</span>", html)
+    assert m and "ellipsis" not in m.group(1) and "trunc" not in m.group(1)
+    assert "<span class=utxt><span>not known yet</span></span>" in html
+
+
+def test_utxt_style_never_hides():
+    rules = re.findall(r"\.utxt[^{]*\{[^}]*\}", board._HTML)
+    utxt_rules = [r for r in rules if ".utxt{" in r or ".utxt " in r]
+    assert utxt_rules
+    for r in utxt_rules:
+        assert "ellipsis" not in r
+        assert "overflow:hidden" not in r
+        assert "nowrap" not in r
+    span_rules = [r for r in rules if r.startswith(".utxt>span{")]
+    assert span_rules and "white-space:nowrap" in span_rules[0]
