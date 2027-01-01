@@ -37,7 +37,10 @@ Afterwards: if nothing changed (agy can report success falsely) it prints
 "agy made no changes: agy finished but changed no files; the task stays waiting_agy. Re-run, or resume it in coxd with a note."
 and exits 1 without publishing. Otherwise leftovers are committed as
 `agy: <task_id> round <n>`, `git diff --stat` is shown, and you are asked y/N before the
-branch `coxd-agy/<task_id>` is pushed to origin. Token usage is printed and appended to
+branch `coxd-agy/<task_id>` is pushed to origin. Keys pressed while agy was working are dropped
+and never count as the answer. Only a clear `y` or `n` counts: anything else, also a bare Enter,
+is asked again, and after five unclear answers nothing is published. After a no, the script
+prints the command that publishes the kept work later. Token usage is printed and appended to
 `~/.local/state/agy-next.log`. Requires `bash`, `curl`, `git`, `python3` (and optionally `gh`
 for PR merge detection when pruning).
 

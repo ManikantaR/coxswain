@@ -415,6 +415,34 @@ if [ "$prune" = 1 ]; then
   exit 0
 fi
 
+# After agy has used the terminal: put its settings back and drop every key pressed
+# meanwhile, so that an old Enter or a stray key is never taken as an answer.
+settle_tty() { # [<settings from stty -g>]
+  [ -t 0 ] || return 0
+  if [ -n "${1:-}" ]; then stty "$1" 2>/dev/null || true; fi
+  python3 -I -c '
+import fcntl, os, termios
+fcntl.fcntl(0, fcntl.F_SETFL, fcntl.fcntl(0, fcntl.F_GETFL) & ~os.O_NONBLOCK)
+termios.tcflush(0, termios.TCIFLUSH)' 2>/dev/null || true
+}
+
+# 0 only for a clear yes. On a terminal an unclear answer (also a bare Enter) is asked
+# again, up to 5 times; without a terminal anything else is a no.
+ask_yes() { # <question>
+  local ans tries=0
+  while :; do
+    printf '%s [y/N] ' "$1"
+    read -r ans || { echo; return 1; }
+    case ${ans//[[:cntrl:][:space:]]/} in
+      y|Y|yes|YES|Yes) return 0 ;;
+      n|N|no|NO|No) return 1 ;;
+    esac
+    tries=$((tries + 1))
+    if [ ! -t 0 ] || [ "$tries" -ge 5 ]; then return 1; fi
+    echo "Please type y or n, then Enter."
+  done
+}
+
 run_next() {
   trap 'exit 130' INT TERM
   local count=0 rl_file="$tmp/rate-limit"
@@ -526,15 +554,12 @@ PY
 
     echo "$chosen_display"
     if [ "$count" -eq 0 ]; then
-      printf 'Run it? [y/N] '
+      question="Run it?"
     else
-      printf 'Run next %s? [y/N] ' "$chosen_id"
+      question="Run next $chosen_id?"
+      settle_tty
     fi
-    read -r ans || ans=n
-    case $ans in
-      y|Y|yes|YES) ;;
-      *) echo "stopped"; exit 0 ;;
-    esac
+    ask_yes "$question" || { echo "stopped"; exit 0; }
 
     rm -f "$rl_file"
     child_args=("$chosen_id" --model "$chosen_model")
@@ -1416,6 +1441,8 @@ PY
 sbx=(--settings "$tmp/session.json"); [ "$sandbox" = 1 ] && sbx+=(--sandbox)
 echo "agy-next: sandbox $([ "$sandbox" = 1 ] && echo on || echo OFF)"
 : > "$tmp/agy.err"
+tty_state=""
+if [ -t 0 ]; then tty_state=$(stty -g 2>/dev/null || true); fi
 agy -p "$(cat "$tmp/prompt.md")" ${sbx[@]+"${sbx[@]}"} --model "$model" --output-format stream-json --print-timeout 30m \
   2> "$tmp/agy.err" \
   | filter "$tmp/agy.out" "$tmp/usage.json" "$tmp/steps"
@@ -1489,13 +1516,14 @@ if [ "$batch_child" = 1 ]; then
   exit 0
 fi
 
-printf 'Publish %s to origin? [y/N] ' "$branch"
-read -r ans || ans=n
-case $ans in
-  y|Y|yes|YES)
-    git push origin "$branch"
-    post_usage
-    post_limits
-    ;;
-  *) echo "not published"; post_limits; exit 1 ;;
-esac
+settle_tty "$tty_state"
+if ask_yes "Publish $branch to origin?"; then
+  git push origin "$branch"
+  post_usage
+  post_limits
+else
+  echo "not published. The work is kept. To publish it later, run:"
+  echo "git -C '$wt' push origin $branch"
+  post_limits
+  exit 1
+fi
