@@ -182,9 +182,9 @@ assert "Escape" in sys_js and "aria-expanded" in sys_js
 assert "@media(max-width:640px){#nb{position:fixed" in H
 assert "min-height:44px" in H and "html{overflow-x:hidden}" in H
 assert "height:52px" in H.split("header{position:sticky")[1].split("}")[0]
-# spend: one-line strip + collapsed details; stale/live connection states; intake uses the board tz
-assert "id=spline" in H and "<details id=spdet hidden>" in H
-assert "<details id=spdet hidden open" not in H
+# spend: no spline/spdet; 3-tile spend view with closed details; stale/live states; tz intake
+assert "id=spline" not in H and "id=spdet" not in H
+assert "id=sptiles" in H and "id=spbar" in H and "<details class=spsec " in H
 assert "'stale '+age+'s'" in H and "tx='live'" in H and "tx='offline'" in H
 assert "Last checked '+fmt(" in H and "' of '+f.concurrency" in H
 print("ok test_board header/system sheet")

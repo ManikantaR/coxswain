@@ -284,14 +284,18 @@ check(
     "card and spend JS contain subscription label and title",
     "(subscription)" in html
     and 'title="≈ API price (paid by subscription)"' in html
-    and "agy subscription (est.)" in html
-    and "renderSpend(s.model_spend,s.phase_bars,s.cost_trend,s.agy_spend)" in html,
+    and "agy (subscription):" in html
+    and (
+        "renderSpend(s.model_spend,s.phase_bars,s.cost_trend,"
+        "s.agy_spend,s.outcomes,s.scorecard)"
+    )
+    in html,
 )
 check(
     "spend labels clarify Claude vs agy-lane spend",
-    "Claude on claude-lane tasks" in html
-    and "Claude on agy-lane tasks" in html
-    and "agy subscription (est.)" in html,
+    "Where Claude's part went" in html
+    and "agy about " in html
+    and "Not a bill. This is what the work would cost at pay-per-use prices." in html,
 )
 check(
     "scorecard tooltip clarifies agy subscription cost",
