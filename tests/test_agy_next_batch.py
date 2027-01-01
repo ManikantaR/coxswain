@@ -147,14 +147,15 @@ def run_tty(e, args, answer="y\n", env_extra=None, timeout=60):
 
 
 def run_full_tty(e, args, answers="y\n", env_extra=None, timeout=90):
-    """stdin AND stdout are a 24-line pseudo-terminal (so git would page); returns (rc, out)."""
+    """stdin AND stdout are a 24-line pseudo-terminal (so git would page); returns (rc, out).
+    Each line of `answers` is typed when its question is on the screen, not before."""
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
     env = {**e.env, **(env_extra or {})}
     p = subprocess.Popen([str(SCRIPT), *args], env=env, stdin=slave, stdout=slave,
                          stderr=subprocess.PIPE, text=True)
     os.close(slave)
-    os.write(master, answers.encode())
+    todo, asked = answers.splitlines(keepends=True), 0
     buf = b""
     try:
         while True:
@@ -168,6 +169,9 @@ def run_full_tty(e, args, answers="y\n", env_extra=None, timeout=90):
             if not d:
                 break
             buf += d
+            while todo and buf.count(b"[y/N] ") > asked:
+                asked += 1
+                os.write(master, todo.pop(0).encode())
         p.wait(timeout=timeout)
     finally:
         os.close(master)
